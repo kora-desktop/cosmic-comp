@@ -28,6 +28,7 @@ use crate::{
             halo_header::HaloHeaderState,
             image_capture_source::CosmicImageCaptureSourceState,
             keyboard_layout::KeyboardLayoutState,
+            kora_capture_clicks::CaptureClicksState,
             kora_capture_exclusion::CaptureExclusionState,
             kora_image_capture_size::CaptureSizeState,
             kora_toplevel_identity::IdentityState,
@@ -408,6 +409,7 @@ pub struct Common {
     pub realm_state: RealmState,
     pub toplevel_identity_state: IdentityState,
     pub capture_size_state: CaptureSizeState,
+    pub capture_clicks_state: CaptureClicksState,
     /// Lets a client leave its own surfaces out of screen captures.
     pub capture_exclusion_state: CaptureExclusionState,
     /// Tells shell components when a workspace switch is animating, so they can
@@ -856,6 +858,7 @@ impl State {
         let realm_state = RealmState::new::<Self>(dh);
         let toplevel_identity_state = IdentityState::new::<Self>(dh);
         let capture_size_state = CaptureSizeState::new::<Self>(dh);
+        let capture_clicks_state = CaptureClicksState::new::<Self, _>(dh, client_not_sandboxed);
         let capture_exclusion_state =
             CaptureExclusionState::new::<Self, _>(dh, client_not_sandboxed);
         let workspace_transition_state = WorkspaceTransitionState::new::<Self>(dh);
@@ -1041,6 +1044,7 @@ impl State {
                 realm_state,
                 toplevel_identity_state,
                 capture_size_state,
+                capture_clicks_state,
                 capture_exclusion_state,
                 workspace_transition_state,
                 edge_resize_state,
