@@ -1015,6 +1015,10 @@ impl State {
 
                 let mut pass_event = !seat.supressed_buttons().remove(button);
                 if event.state() == ButtonState::Pressed {
+                    crate::wayland::handlers::kora_capture_clicks::report_press(
+                        self, &seat, button,
+                    );
+
                     // Check for layer surface dismiss notifications
                     // Get the surface that was clicked and check if any armed dismiss controllers
                     // should be notified

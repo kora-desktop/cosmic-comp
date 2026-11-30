@@ -18,7 +18,7 @@ use smithay::{
         },
     },
     desktop::space::SpaceElement,
-    input::Seat,
+    input::{Seat, pointer::PointerHandle},
     output::{Output, OutputNoMode},
     reexports::wayland_server::protocol::wl_buffer::WlBuffer,
     utils::{
@@ -45,9 +45,9 @@ use crate::{
         wayland::SurfaceRenderElement,
         workspace_elements,
     },
-    shell::{CosmicMappedRenderElement, CosmicSurface, WorkspaceRenderElement},
+    shell::{CosmicMappedRenderElement, CosmicSurface, Shell, WorkspaceRenderElement},
     state::{Common, KmsNodes, State},
-    utils::prelude::{OutputExt, PointExt, PointGlobalExt, RectExt, RectLocalExt, SeatExt},
+    utils::prelude::{Global, OutputExt, PointExt, PointGlobalExt, RectExt, RectLocalExt, SeatExt},
     wayland::{
         handlers::image_copy_capture::{
             SessionData, SessionUserData, constraints_for_output_sized, constraints_for_toplevel,
@@ -738,6 +738,30 @@ smithay::render_elements! {
     DamageElement=DamageElement,
 }
 
+/// Where `toplevel`'s capture sits on screen, when it is the window under the
+/// pointer.
+pub fn pointed_window_geometry(
+    shell: &Shell,
+    toplevel: &CosmicSurface,
+    pointer: &PointerHandle<State>,
+) -> Option<Rectangle<i32, Global>> {
+    let element = shell.element_for_surface(toplevel)?;
+    if pointer
+        .current_focus()
+        .and_then(|f| f.toplevel(shell))
+        .as_ref()
+        != Some(toplevel)
+        || !element.has_active_window(toplevel)
+    {
+        return None;
+    }
+    let workspace = shell.space_for(element)?;
+    let geometry = workspace.element_geometry(element)?;
+    let mut surface_geo = element.active_window_geometry().as_local();
+    surface_geo.loc += geometry.loc;
+    Some(surface_geo.to_global(workspace.output()))
+}
+
 pub fn render_window_to_buffer(
     state: &mut State,
     session: &SessionRef,
@@ -813,24 +837,9 @@ pub fn render_window_to_buffer(
         let pointer = seat.get_pointer().unwrap();
         let pointer_loc = pointer.current_location().to_i32_round().as_global();
         let outputs = shell.outputs().map(|o| o.geometry()).collect::<Vec<_>>();
-        let mut location = None;
-        if let Some(element) = shell.element_for_surface(toplevel)
-            && pointer
-                .current_focus()
-                .and_then(|f| f.toplevel(&shell))
-                .as_ref()
-                == Some(toplevel)
-            && element.has_active_window(toplevel)
-            && let Some(workspace) = shell.space_for(element)
-            && let Some(geometry) = workspace.element_geometry(element)
-        {
-            let mut surface_geo = element.active_window_geometry().as_local();
-            surface_geo.loc += geometry.loc;
-            let global_geo = surface_geo.to_global(workspace.output());
-            if global_geo.contains(pointer_loc) {
-                location = Some((pointer_loc - global_geo.loc).as_logical().to_f64());
-            }
-        };
+        let location = pointed_window_geometry(&shell, toplevel, &pointer)
+            .filter(|global_geo| global_geo.contains(pointer_loc))
+            .map(|global_geo| (pointer_loc - global_geo.loc).as_logical().to_f64());
         std::mem::drop(shell);
 
         if let Some(location) = location {

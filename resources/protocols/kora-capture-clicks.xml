@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="kora_capture_clicks">
+  <copyright><![CDATA[
+    Copyright © 2026 Playtron
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  ]]></copyright>
+
+  <description summary="pointer presses inside a capture, for drawing them">
+    This protocol tells a client that is capturing a source where the pointer
+    was pressed inside it, so the client can mark those presses in what it
+    records, the way a screen recorder shows mouse clicks.
+
+    Presses are only reported to a client while it holds a live
+    ext_image_copy_capture_session_v1 of the same source, and only for
+    presses inside that source. A client sees the pointer's position in its
+    frames already; this adds when a button went down. Nothing is drawn on
+    the screen or into anyone's frames by this protocol.
+
+    Warning! The protocol described in this file is currently in the testing
+    phase. Backward compatible changes may be added together with the
+    corresponding interface version bump. Backward incompatible changes can
+    only be done by creating a new major version of the extension.
+  </description>
+
+  <interface name="kora_capture_clicks_manager_v1" version="1">
+    <description summary="click reports for image capture sources">
+      Creates click reports for capture sources.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager">
+        Informs the server that the client will no longer use this global.
+        Click reports already created stay in effect.
+      </description>
+    </request>
+
+    <request name="get_clicks">
+      <description summary="report presses inside a source">
+        Creates a kora_capture_clicks_v1 that reports pointer presses inside
+        source while this client captures it.
+
+        Output and toplevel sources are reported; any other kind of source
+        reports nothing.
+      </description>
+      <arg name="id" type="new_id" interface="kora_capture_clicks_v1"/>
+      <arg name="source" type="object" interface="ext_image_capture_source_v1" summary="the source to report presses inside"/>
+    </request>
+  </interface>
+
+  <interface name="kora_capture_clicks_v1" version="1">
+    <description summary="pointer presses inside one capture source">
+      Reports pointer button presses inside one capture source.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop reporting">
+        Stops the reports.
+      </description>
+    </request>
+
+    <event name="press">
+      <description summary="a pointer button went down inside the source">
+        A pointer button was pressed at x, y in the source's logical
+        coordinates: an output's own logical space with its origin at the
+        output's top-left corner as the user sees it, or a toplevel's window
+        geometry with its origin at the window's top-left corner.
+
+        For a toplevel, a press is reported only when the toplevel is the
+        window under the pointer.
+      </description>
+      <arg name="x" type="fixed" summary="horizontal position, logical"/>
+      <arg name="y" type="fixed" summary="vertical position, logical"/>
+      <arg name="button" type="uint" summary="the button, a Linux input event code"/>
+    </event>
+  </interface>
+</protocol>
