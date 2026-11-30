@@ -1,3 +1,26 @@
+# [2.7.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.6.2...v2.7.0) (2026-11-30)
+
+
+### Bug Fixes
+
+* **deps:** name the window once when its title ends with a vendor ([ac1cc78](https://github.com/kora-desktop/cosmic-comp/commit/ac1cc78a3e0740175b30b8866b81608a56501890))
+* **game-mode:** let clicks beside an app over the launcher reach it ([76d62f1](https://github.com/kora-desktop/cosmic-comp/commit/76d62f1f3b04cf1048ed2c9bbc780b3ee55c4333))
+* **game-mode:** put the launcher over apps carried onto its desktop ([a2fd10f](https://github.com/kora-desktop/cosmic-comp/commit/a2fd10f350a836552b9d2593168a811054f2ee56))
+* **header:** drop the app name from the window title beside it ([dc64f90](https://github.com/kora-desktop/cosmic-comp/commit/dc64f90ec6e3fe0154be8de46f43469e7a4a7eea))
+* **header:** fold minimize and fill behind ⋯ in a narrow window ([cf64c97](https://github.com/kora-desktop/cosmic-comp/commit/cf64c97371f7c218959c3a791b1b0042f63b332d))
+* **header:** keep the title and run status in a narrow window ([ea317ba](https://github.com/kora-desktop/cosmic-comp/commit/ea317ba0265613c2b150b83df243a1f829d8fb4e))
+* **header:** walk the controls the integrated header draws ([e30239d](https://github.com/kora-desktop/cosmic-comp/commit/e30239d882a16c0c305a1e57cfe067d564972b5c))
+* **input:** open the palette and Move to Desktop from the integrated header ([b4f3517](https://github.com/kora-desktop/cosmic-comp/commit/b4f35177f0346173f316ec2dd48a17e7c907f6db))
+* **layer-shell:** close a layer surface whose output is gone ([3897d7d](https://github.com/kora-desktop/cosmic-comp/commit/3897d7d90bb36c000d6e57348be08763a6c549c5))
+* **palette:** arrow keys move the highlight; the list fits the screen ([17145d9](https://github.com/kora-desktop/cosmic-comp/commit/17145d99c088ddd7eee687647ed43e097c02c10b))
+* **shell:** bring a window forward once its workspace comes on screen ([03d3c72](https://github.com/kora-desktop/cosmic-comp/commit/03d3c72d2b52403e2c96a49dff69768f9a59ac6a))
+* **shell:** keep what the overview or a capture preview covers hidden ([a2d33e9](https://github.com/kora-desktop/cosmic-comp/commit/a2d33e912618eaa716ed20e96bbd0a6d8d9a190b))
+
+
+### Features
+
+* **capture:** report presses to a client capturing the source ([5ce0801](https://github.com/kora-desktop/cosmic-comp/commit/5ce08012d0527c9de523865bf43648327526f016))
+
 ## [2.6.2](https://github.com/kora-desktop/cosmic-comp/compare/v2.6.1...v2.6.2) (2026-11-18)
 
 
