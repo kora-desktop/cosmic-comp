@@ -105,6 +105,7 @@ pub mod edge_reveal;
 pub mod element;
 pub mod focus;
 pub mod game_group;
+pub mod game_sessions;
 pub mod grabs;
 pub mod layer_cover;
 pub mod layer_open;
@@ -526,6 +527,10 @@ pub struct GameMode {
     /// Avoid repeatedly resizing clients that keep their own window size.
     pub spoof_requested: Option<crate::dbus::game_mode::RenderSizeRequest>,
     pub diagnostic_at: Option<Instant>,
+    /// Names the session in `Games`; 0 until it is first used.
+    pub session_id: u32,
+    /// The output the session was started for: a workspace has one session per output.
+    pub session_output: Option<String>,
 }
 
 #[derive(Debug)]
@@ -607,6 +612,8 @@ pub struct Shell {
     resize_indicator: Option<ResizeIndicator>,
     zoom_state: Option<ZoomState>,
     pub game_mode: GameMode,
+    /// The game sessions not on the focused output (`game_sessions`).
+    pub game_sessions: game_sessions::GameSessions,
     /// Where windows an app closed to reopen come back (`inc.kora.WindowPlaces1`).
     pub expected_places: crate::dbus::window_places::Expected,
     pub game_processes: Vec<std::sync::Arc<crate::dbus::game_mode::RegisteredGameProcess>>,
@@ -3852,6 +3859,7 @@ impl Shell {
             appearance_conf: config.cosmic_conf.appearance_settings,
             zoom_state: None,
             game_mode: GameMode::default(),
+            game_sessions: Default::default(),
             expected_places: Default::default(),
             game_processes: Vec::new(),
             tearing_allowed: false,
@@ -4131,11 +4139,138 @@ impl Shell {
     /// Whether `output` shows game mode, rather than a desktop workspace the user
     /// switched to while the game-mode app keeps running.
     pub fn game_mode_on_screen(&self, output: &Output) -> bool {
-        self.game_mode.active
-            && self.game_mode.output.as_ref() == Some(output)
+        self.game_session_shown(&self.game_mode, output)
+            || self
+                .game_sessions
+                .parked
+                .iter()
+                .any(|parked| self.game_session_shown(&parked.mode, output))
+    }
+
+    /// Whether `session`'s desktop is the one `output` shows.
+    pub fn game_session_shown(&self, session: &GameMode, output: &Output) -> bool {
+        session.active
+            && session.output.as_ref() == Some(output)
             && self
                 .active_space(output)
-                .is_some_and(|ws| self.game_mode.workspace == Some(ws.handle))
+                .is_some_and(|ws| session.workspace == Some(ws.handle))
+    }
+
+    /// The game session `output` shows, else the live one: what drawing `output` follows.
+    pub fn game_mode_for(&self, output: &Output) -> &GameMode {
+        self.parked_game_session_on(output)
+            .map_or(&self.game_mode, |idx| &self.game_sessions.parked[idx].mode)
+    }
+
+    /// The tunables of the game session `output` shows, else the live one's.
+    pub fn game_tunables_for(&self, output: &Output) -> game_sessions::GameTunables {
+        self.parked_game_session_on(output).map_or_else(
+            || self.game_tunables(),
+            |idx| self.game_sessions.parked[idx].tunables,
+        )
+    }
+
+    fn parked_game_session_on(&self, output: &Output) -> Option<usize> {
+        if self.game_session_shown(&self.game_mode, output) {
+            return None;
+        }
+        self.game_sessions
+            .parked
+            .iter()
+            .position(|parked| self.game_session_shown(&parked.mode, output))
+    }
+
+    pub fn game_tunables(&self) -> game_sessions::GameTunables {
+        game_sessions::GameTunables {
+            tearing: self.tearing_allowed,
+            fps_limit: self.game_mode_fps_limit,
+            vrr: self.game_mode_vrr,
+            scaling: self.game_mode_scaling,
+            sharpness: self.game_mode_sharpness,
+            filter: self.game_mode_filter,
+        }
+    }
+
+    fn set_game_tunables(&mut self, tunables: game_sessions::GameTunables) {
+        self.tearing_allowed = tunables.tearing;
+        self.game_mode_fps_limit = tunables.fps_limit;
+        self.game_mode_vrr = tunables.vrr;
+        self.game_mode_scaling = tunables.scaling;
+        self.game_mode_sharpness = tunables.sharpness;
+        self.game_mode_filter = tunables.filter;
+    }
+
+    /// Make parked session `idx` the live one, parking the live one in its place.
+    pub fn swap_game_session(&mut self, idx: usize) {
+        let tunables = self.game_tunables();
+        let parked = &mut self.game_sessions.parked[idx];
+        std::mem::swap(&mut self.game_mode, &mut parked.mode);
+        let incoming = std::mem::replace(&mut parked.tunables, tunables);
+        self.set_game_tunables(incoming);
+    }
+
+    /// Park the live session and start a new one for `workspace` on `output`, tuned as
+    /// the live one was.
+    pub fn start_game_session(&mut self, workspace: Option<String>, output: Option<String>) {
+        let tunables = self.game_tunables();
+        let mode = std::mem::take(&mut self.game_mode);
+        // The base-layer order is the X11 root's, the same for every session.
+        self.game_mode.baselayer_appids = mode.baselayer_appids.clone();
+        self.game_sessions
+            .parked
+            .push(game_sessions::ParkedSession { mode, tunables });
+        self.game_mode.session_id = self.game_sessions.next_id();
+        self.game_mode.controller_workspace = workspace;
+        self.game_mode.session_output = output;
+    }
+
+    /// Make session `id` the live one; false when there is none.
+    pub fn game_session_by_id(&mut self, id: u32) -> bool {
+        if self.game_mode.session_id == id {
+            return true;
+        }
+        match (self.game_sessions.parked.iter()).position(|parked| parked.mode.session_id == id) {
+            Some(idx) => {
+                self.swap_game_session(idx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Make the session a request from `workspace` acts on the live one.
+    pub fn route_game_session(
+        &mut self,
+        workspace: Option<String>,
+        focused: &Output,
+        starts_game: bool,
+    ) -> bool {
+        let focused = focused.name();
+        let route = {
+            let parked: Vec<_> = (self.game_sessions.parked.iter())
+                .map(|parked| game_sessions::SessionView::of(&parked.mode))
+                .collect();
+            game_sessions::route(
+                game_sessions::SessionView::of(&self.game_mode),
+                &parked,
+                workspace.as_deref(),
+                &focused,
+                starts_game,
+            )
+        };
+        match route {
+            game_sessions::Route::Live => {
+                // An unused session changes hands.
+                if workspace.is_some() && self.game_mode.controller_workspace != workspace {
+                    self.game_mode.controller_workspace = workspace;
+                    self.game_mode.controller_pid = None;
+                    self.game_mode.session_output = None;
+                }
+            }
+            game_sessions::Route::Parked(idx) => self.swap_game_session(idx),
+            game_sessions::Route::New => self.start_game_session(workspace, Some(focused)),
+        }
+        true
     }
 
     /// The desktop the launcher's `window` belongs on while a game has the

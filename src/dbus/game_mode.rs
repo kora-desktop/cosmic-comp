@@ -14,7 +14,7 @@
 //   * The compositor pushes state changes + signals back out through
 //     `GameModeBridge`.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,8 @@ pub struct RegisteredGameProcess {
     pub app_id: u32,
     pub pid: u32,
     pidfd: Arc<std::os::fd::OwnedFd>,
+    /// The Kora workspace the game runs in, read from its cgroup at registration.
+    pub workspace: Option<String>,
 }
 
 struct RegisteredGameTag(Mutex<std::sync::Weak<RegisteredGameProcess>>);
@@ -67,6 +69,12 @@ impl RegisteredGameProcess {
             .user_data()
             .get_or_insert(|| RegisteredGameTag(Mutex::default()));
         *tag.0.lock().unwrap() = Arc::downgrade(self);
+        // A game on the session's X server belongs to the workspace it runs in, not to
+        // the server's client, which serves every workspace.
+        if let (Some(x11), Some(workspace)) = (surface.x11_surface(), &self.workspace) {
+            x11.user_data()
+                .insert_if_missing_threadsafe(|| crate::xwayland::XwaylandRealm(workspace.clone()));
+        }
     }
 }
 
@@ -334,6 +342,38 @@ pub struct GameModeShared {
     pub display_refresh_rate: u32,
     /// Whether the game's output is an external display (vs the internal panel).
     pub display_external: bool,
+
+    /// Every game session, for `Games`.
+    pub games: Vec<GameSessionRow>,
+}
+
+/// A `Games` entry: session id, workspace ("" for none), app id, output name, whether its
+/// output shows it, and whether it is the focused one the other properties describe.
+pub type GameSessionRow = (u32, String, u32, String, bool, bool);
+
+fn game_session_rows(shell: &Shell) -> Vec<GameSessionRow> {
+    let row = |mode: &GameMode, focused: bool| {
+        let output = mode.output.as_ref();
+        (
+            mode.session_id,
+            mode.controller_workspace.clone().unwrap_or_default(),
+            mode.app_id.or(mode.pending_app_id).unwrap_or(0),
+            output.map(|output| output.name()).unwrap_or_default(),
+            output.is_some_and(|output| shell.game_session_shown(mode, output)),
+            focused,
+        )
+    };
+    std::iter::once(row(&shell.game_mode, true))
+        .chain(
+            shell
+                .game_sessions
+                .parked
+                .iter()
+                .map(|parked| row(&parked.mode, false)),
+        )
+        .filter(|(id, ..)| *id != 0)
+        .filter(|(.., app_id, _, _, _)| *app_id != 0)
+        .collect()
 }
 
 /// Shared I/O the interface uses: read state + send control commands.
@@ -345,7 +385,7 @@ pub struct GameModeIo {
     executor: Option<ThreadPool>,
     /// Authorization verdict per unique bus name. dbus-daemon never reuses a
     /// unique name, so a verdict stays valid for the life of that connection.
-    authorized: Mutex<std::collections::HashMap<String, bool>>,
+    authorized: Mutex<std::collections::HashMap<String, Option<u32>>>,
     /// The process a Kora workspace's bus bridge vouched for, per unique bus
     /// name: from here every call on such a connection is the bridge's.
     attested: Mutex<std::collections::HashMap<String, Arc<std::os::fd::OwnedFd>>>,
@@ -561,9 +601,13 @@ impl GameModeIo {
             warn!(target: GAMING_TARGET, "refusing a game-mode request with no sender");
             return;
         };
-        if let Some(authorized) = self.authorized.lock().unwrap().get(&sender).copied() {
-            if authorized {
-                self.send(cmd);
+        if let Some(verdict) = self.authorized.lock().unwrap().get(&sender).copied() {
+            if let Some(pid) = verdict {
+                self.send(GameModeCommand::Caller {
+                    pid,
+                    first: false,
+                    cmd: Box::new(cmd),
+                });
             }
             return;
         }
@@ -583,22 +627,20 @@ impl GameModeIo {
                 }
                 .await,
             };
-            let authorized = pid.is_some_and(client_binary_allowed);
+            let authorized = pid.filter(|pid| client_binary_allowed(*pid));
             io.authorized
                 .lock()
                 .unwrap()
                 .insert(sender.clone(), authorized);
-            if !authorized {
+            let Some(pid) = authorized else {
                 warn!(target: GAMING_TARGET, %sender, ?pid, "refused a game-mode request from an unauthorized client");
                 return;
-            }
-            // Authorized, and now we know which process it is: games it launches
-            // are its descendants, which is how their windows are recognized as
-            // game mode's the moment they map.
-            if let Some(pid) = pid {
-                io.send(GameModeCommand::SetControllerPid(pid));
-            }
-            io.send(cmd);
+            };
+            io.send(GameModeCommand::Caller {
+                pid,
+                first: true,
+                cmd: Box::new(cmd),
+            });
         });
     }
 
@@ -654,8 +696,15 @@ pub enum GameModeCommand {
     Enter {
         app_id: u32,
     },
-    /// The bus-reported pid of the client driving game mode.
-    SetControllerPid(u32),
+    /// A request from an authorized client, by its bus-reported pid; `first` on the
+    /// first request of its connection.
+    Caller {
+        pid: u32,
+        first: bool,
+        cmd: Box<GameModeCommand>,
+    },
+    /// Leave game mode in one session (`ExitGameSession`).
+    ExitSession(u32),
     RegisterGameProcess {
         app_id: u32,
         pidfd: Arc<std::os::fd::OwnedFd>,
@@ -920,6 +969,23 @@ impl GameModeBridge {
         });
     }
 
+    /// `Games` changed.
+    pub fn notify_games_changed(&self) {
+        let Some(conn) = self.conn.get().cloned() else {
+            return;
+        };
+        self.spawn(async move {
+            if let Ok(iref) = conn
+                .object_server()
+                .interface::<_, GameModeInterface>(OBJECT_PATH)
+                .await
+            {
+                let e = iref.signal_emitter().clone();
+                let _ = iref.get().await.games_changed(&e).await;
+            }
+        });
+    }
+
     /// Property changes for the tunables (fps limit / tearing / vrr / scaling).
     pub fn notify_tunables_changed(&self) {
         let Some(conn) = self.conn.get().cloned() else {
@@ -992,6 +1058,19 @@ impl GameModeInterface {
     async fn exit_game_mode(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
         let sender = header.sender().map(|name| name.to_string());
         self.io.send_from(GameModeCommand::Exit, sender);
+    }
+
+    /// Leave game mode in one session of `Games`.
+    async fn exit_game_session(&self, id: u32, #[zbus(header)] header: zbus::message::Header<'_>) {
+        let sender = header.sender().map(|name| name.to_string());
+        self.io.send_from(GameModeCommand::ExitSession(id), sender);
+    }
+
+    /// Every game session: (id, workspace, app id, output, shown on its output, focused).
+    /// The other properties describe the focused one.
+    #[zbus(property)]
+    async fn games(&self) -> Vec<GameSessionRow> {
+        self.io.with_shared(|s| s.games.clone())
     }
 
     /// Register a launch root without depending on the client's window protocol or PID namespace.
@@ -1452,6 +1531,7 @@ impl State {
                             app_id,
                             pid,
                             pidfd,
+                            workspace: crate::workspace_tag::of_pid(pid),
                         }));
                         shell.refresh_game_processes();
                     }
@@ -1459,11 +1539,60 @@ impl State {
                     self.refresh_game_mode_state();
                 }
             }
-            GameModeCommand::SetControllerPid(pid) => {
-                debug!(target: GAMING_TARGET, pid, "cmd: controller pid resolved");
-                let mut shell = self.common.shell.write();
-                shell.game_mode.controller_pid = Some(pid);
-                shell.game_mode.controller_workspace = crate::workspace_tag::of_pid(pid);
+            GameModeCommand::Caller { pid, first, cmd } => {
+                let caller = crate::workspace_tag::of_pid(pid);
+                // A game belongs to the workspace it runs in, whoever registers it.
+                let (workspace, starts_game) = match &*cmd {
+                    GameModeCommand::RegisterGameProcess { pidfd, .. } => (
+                        pid_of_pidfd(pidfd)
+                            .and_then(crate::workspace_tag::of_pid)
+                            .or_else(|| caller.clone()),
+                        true,
+                    ),
+                    GameModeCommand::Enter { app_id } => {
+                        (caller.clone(), *app_id != LAUNCHER_APP_ID)
+                    }
+                    _ => (caller.clone(), false),
+                };
+                if let GameModeCommand::ExitSession(id) = *cmd {
+                    self.with_game_session(
+                        |shell, _| shell.game_session_by_id(id),
+                        |state| {
+                            state.exit_game_mode();
+                            state.refresh_game_mode_state();
+                        },
+                    );
+                    return;
+                }
+                let route_workspace = workspace.clone();
+                self.with_game_session(
+                    move |shell, focused| {
+                        shell.route_game_session(route_workspace, focused, starts_game)
+                    },
+                    move |state| {
+                        // Games it launches are the controller's descendants, which is how
+                        // their windows are recognized the moment they map.
+                        let mut shell = state.common.shell.write();
+                        if caller == workspace
+                            && (first || shell.game_mode.controller_pid.is_none())
+                        {
+                            debug!(target: GAMING_TARGET, pid, "cmd: controller pid resolved");
+                            shell.game_mode.controller_pid = Some(pid);
+                            shell.game_mode.controller_workspace = caller;
+                        }
+                        drop(shell);
+                        state.handle_game_mode_command(*cmd);
+                    },
+                );
+            }
+            GameModeCommand::ExitSession(id) => {
+                self.with_game_session(
+                    |shell, _| shell.game_session_by_id(id),
+                    |state| {
+                        state.exit_game_mode();
+                        state.refresh_game_mode_state();
+                    },
+                );
             }
             GameModeCommand::Enter { app_id } => {
                 debug!(target: GAMING_TARGET, app_id, launcher = app_id == LAUNCHER_APP_ID, "cmd: enter game mode");
@@ -1661,6 +1790,29 @@ impl State {
             .write()
             .game_processes
             .retain(|process| process.alive());
+        if !self.common.shell.read().game_sessions.busy {
+            self.follow_focused_game_session();
+            let parked: Vec<u32> = (self.common.shell.read().game_sessions.parked.iter())
+                .map(|parked| parked.mode.session_id)
+                .collect();
+            for id in parked {
+                self.with_game_session(
+                    |shell, _| shell.game_session_by_id(id),
+                    |state| {
+                        state.common.shell.write().game_sessions.parked_tick = true;
+                        state.refresh_game_session();
+                        state.common.shell.write().game_sessions.parked_tick = false;
+                    },
+                );
+            }
+            self.common.shell.write().game_sessions.drop_unused();
+        }
+        self.refresh_game_session();
+        self.publish_game_mode_state();
+    }
+
+    /// Keep one session going: its app's window, fullscreen and focus.
+    fn refresh_game_session(&mut self) {
         let failed = {
             let shell = self.common.shell.read();
             shell.game_mode.active && shell.game_mode.presentation.timed_out()
@@ -1675,6 +1827,16 @@ impl State {
         // the launcher's quick-settings layer goes away under a raised keyboard.
         if self.common.shell.read().game_mode.overlay_asserted {
             self.refresh_overlay_visible();
+        }
+        self.refresh_missing_game_app();
+    }
+
+    /// Publish the live session, the one on the focused output, for single-session
+    /// clients, and every session in `Games`.
+    fn publish_game_mode_state(&mut self) {
+        // Mid-request another session may be live; `with_game_session` publishes after.
+        if self.common.shell.read().game_sessions.busy {
+            return;
         }
         let bridge = self.common.game_mode_bridge.clone();
         let shell = self.common.shell.read();
@@ -1702,7 +1864,8 @@ impl State {
                 .game_mode
                 .output
                 .as_ref()
-                .is_some_and(|output| shell.game_mode_on_screen(output));
+                .is_some_and(|output| shell.game_session_shown(&shell.game_mode, output));
+        let games = game_session_rows(&shell);
         let shown_app_id = shell
             .game_mode
             .input_grab
@@ -1744,7 +1907,7 @@ impl State {
         // HDR has no output pipeline yet, so it is never supported.
         let hdr_supported = false;
 
-        let (state_changed, focus_changed, caps_changed) = {
+        let (state_changed, focus_changed, caps_changed, games_changed) = {
             let mut s = bridge.shared().lock().unwrap();
             let state_changed = s.active != active || s.active_app_id != active_app_id;
             let focus_changed = s.focused_app_id != focused_app_id || s.on_screen != on_screen;
@@ -1765,8 +1928,10 @@ impl State {
             s.vrr_supported = vrr_supported;
             s.hdr_supported = hdr_supported;
             s.tearing_supported = tearing_supported;
+            let games_changed = s.games != games;
+            s.games = games;
 
-            (state_changed, focus_changed, caps_changed)
+            (state_changed, focus_changed, caps_changed, games_changed)
         };
 
         if state_changed {
@@ -1778,7 +1943,12 @@ impl State {
         if caps_changed {
             bridge.notify_capabilities_changed();
         }
+        if games_changed {
+            bridge.notify_games_changed();
+        }
+    }
 
+    fn refresh_missing_game_app(&mut self) {
         // Window replacement is not an app exit; keep the requested app until
         // the controller switches back to the launcher or explicitly exits.
         let missing_app = {
@@ -2025,7 +2195,9 @@ impl State {
                 })
                 .unwrap_or_else(|| ("none".into(), String::new()))
         };
-        let changed = {
+        let bridge = self.common.game_mode_bridge.clone();
+        // `AppliedScaling` describes the focused session only.
+        let changed = !self.common.shell.read().game_sessions.parked_tick && {
             let mut shared = bridge.shared().lock().unwrap();
             let changed = shared.applied_scaling != applied_scaling;
             shared.applied_scaling = applied_scaling;
@@ -2082,7 +2254,8 @@ impl State {
                 .flatten();
             match (base, focused) {
                 (Some(base), Some(focused))
-                    if focused != base
+                    if !shell.game_sessions.parked_tick
+                        && focused != base
                         && !shell.game_mode.children.contains(&focused)
                         && shell.game_mode.overlay_surface.as_ref() != Some(&focused)
                         && shell.game_mode.input_grab.as_ref() != Some(&focused)
@@ -2120,6 +2293,87 @@ impl State {
             self.release_game_mode_input_grab();
         }
         self.trace_game_mode_surface();
+    }
+
+    /// Run `f` with the session `pick` makes live, then give the focused output's session
+    /// back its place.
+    pub fn with_game_session(
+        &mut self,
+        pick: impl FnOnce(&mut Shell, &Output) -> bool,
+        f: impl FnOnce(&mut State),
+    ) {
+        let (previous, was_busy) = {
+            let mut shell = self.common.shell.write();
+            if shell.game_mode.session_id == 0 {
+                shell.game_mode.session_id = shell.game_sessions.next_id();
+            }
+            let focused = shell.seats.last_active().active_output();
+            let previous = shell.game_mode.session_id;
+            if !pick(&mut shell, &focused) {
+                return;
+            }
+            let was_busy = std::mem::replace(&mut shell.game_sessions.busy, true);
+            (previous, was_busy)
+        };
+        f(self);
+        {
+            let mut shell = self.common.shell.write();
+            shell.game_sessions.busy = was_busy;
+            let focused = shell.seats.last_active().active_output();
+            if shell.game_mode.session_id != previous
+                && !shell.game_session_shown(&shell.game_mode, &focused)
+            {
+                shell.game_session_by_id(previous);
+            }
+        }
+        if !was_busy {
+            self.follow_focused_game_session();
+            self.publish_game_mode_state();
+        }
+    }
+
+    /// The focused output's session becomes the live one, which the single-session
+    /// properties describe.
+    pub fn follow_focused_game_session(&mut self) {
+        {
+            let mut shell = self.common.shell.write();
+            let focused = shell.seats.last_active().active_output();
+            let live_shown = shell.game_session_shown(&shell.game_mode, &focused);
+            let parked_shown: Vec<bool> = (shell.game_sessions.parked.iter())
+                .map(|parked| shell.game_session_shown(&parked.mode, &focused))
+                .collect();
+            if let Some(idx) = crate::shell::game_sessions::follow_focus(live_shown, &parked_shown)
+            {
+                debug!(target: GAMING_TARGET, output = %focused.name(), "game mode follows focus to another session");
+                shell.swap_game_session(idx);
+            }
+        }
+        self.sync_shared_tunables();
+    }
+
+    fn sync_shared_tunables(&mut self) {
+        let tunables = self.common.shell.read().game_tunables();
+        let bridge = self.common.game_mode_bridge.clone();
+        let changed = {
+            let mut s = bridge.shared().lock().unwrap();
+            let (width, height, mode) = tunables.scaling;
+            let changed = s.fps_limit != tunables.fps_limit
+                || s.tearing != tunables.tearing
+                || s.vrr_mode != tunables.vrr
+                || (s.scale_width, s.scale_height, s.scale_mode) != (width, height, mode)
+                || s.scale_filter != tunables.filter
+                || s.sharpness != tunables.sharpness;
+            s.fps_limit = tunables.fps_limit;
+            s.tearing = tunables.tearing;
+            s.vrr_mode = tunables.vrr;
+            (s.scale_width, s.scale_height, s.scale_mode) = (width, height, mode);
+            s.scale_filter = tunables.filter;
+            s.sharpness = tunables.sharpness;
+            changed
+        };
+        if changed {
+            bridge.notify_tunables_changed();
+        }
     }
 
     fn trace_game_mode_surface(&self) {
@@ -2460,6 +2714,15 @@ impl State {
                 controller_pid: shell.game_mode.controller_pid,
                 controller_workspace: shell.game_mode.controller_workspace.take(),
                 baselayer_appids: std::mem::take(&mut shell.game_mode.baselayer_appids),
+                session_id: match shell.game_mode.session_id {
+                    0 => shell.game_sessions.next_id(),
+                    id => id,
+                },
+                session_output: shell
+                    .game_mode
+                    .session_output
+                    .take()
+                    .or_else(|| Some(output.name())),
                 workspace,
                 active: true,
                 app_id: Some(app_id),
@@ -2473,7 +2736,7 @@ impl State {
                 ..Default::default()
             };
             shell.refresh_game_scaling();
-            SHOWN_GAME.store(app_id, Ordering::Relaxed);
+            set_shown_game(shell.game_mode.session_id, app_id);
 
             focus
         };
@@ -2552,7 +2815,9 @@ impl State {
         }
 
         let mut game_mode = std::mem::take(&mut shell.game_mode);
-        SHOWN_GAME.store(0, Ordering::Relaxed);
+        set_shown_game(game_mode.session_id, 0);
+        shell.game_mode.session_id = game_mode.session_id;
+        shell.game_mode.session_output = game_mode.session_output.take();
         // Learned once per client and per root-window change, so the next game
         // still needs them.
         shell.game_mode.controller_pid = game_mode.controller_pid;
@@ -3027,12 +3292,25 @@ fn takes_render_size(surface: &CosmicSurface) -> bool {
 }
 
 /// The game game mode shows (0 for none), for decoration checks that run without the shell.
-static SHOWN_GAME: AtomicU32 = AtomicU32::new(0);
+/// The app each game session shows, by session id.
+static SHOWN_GAMES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 
-/// Whether `surface` is a window of the game that game mode is showing.
+fn set_shown_game(session: u32, app_id: u32) {
+    let mut shown = SHOWN_GAMES.lock().unwrap();
+    shown.retain(|(id, _)| *id != session);
+    if app_id != 0 {
+        shown.push((session, app_id));
+    }
+}
+
+/// Whether `surface` is a window of a game that game mode is showing.
 pub fn shows_game(surface: &CosmicSurface) -> bool {
-    let shown = SHOWN_GAME.load(Ordering::Relaxed);
-    shown != 0 && shown != LAUNCHER_APP_ID && app_id_of(surface) == shown
+    let shown = SHOWN_GAMES.lock().unwrap();
+    if shown.iter().all(|(_, app_id)| *app_id == LAUNCHER_APP_ID) {
+        return false;
+    }
+    let app_id = app_id_of(surface);
+    app_id != LAUNCHER_APP_ID && shown.iter().any(|(_, shown)| *shown == app_id)
 }
 
 /// The client of the launcher's window. Its overlay-layer surface, quick
