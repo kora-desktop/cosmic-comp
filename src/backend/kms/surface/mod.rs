@@ -1519,14 +1519,16 @@ impl SurfaceThreadState {
             // checks happen below.
             let output = self.mirroring.as_ref().unwrap_or(&self.output);
             let game_mode_active = shell.game_mode_on_screen(output);
+            // The tunables of the session this output shows.
+            let tunables = shell.game_tunables_for(output);
             let game_mode_tearing =
-                game_mode_active && shell.tearing_allowed && !shell.game_mode.overlay_active;
+                game_mode_active && tunables.tearing && !shell.game_mode_for(output).overlay_active;
             let fps_limit = if game_mode_active {
-                shell.game_mode_fps_limit
+                tunables.fps_limit
             } else {
                 0
             };
-            let game_mode_vrr = shell.game_mode_vrr;
+            let game_mode_vrr = tunables.vrr;
             if let Some((_, workspace)) = shell.workspaces().active(output) {
                 let seat = shell.seats.last_active();
                 if let Some(fullscreen_surface) = workspace.get_fullscreen(seat) {
@@ -2297,7 +2299,8 @@ impl SurfaceThreadState {
                         // return-to-launcher (paused game still the scanned-out primary).
                         let (overlay_active, game_app_id) = {
                             let shell = self.shell.read();
-                            (shell.game_mode.overlay_active, shell.game_mode.app_id)
+                            let gm = shell.game_mode_for(&self.output);
+                            (gm.overlay_active, gm.app_id)
                         };
                         info!(
                             target: GAMING_TARGET,

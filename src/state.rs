@@ -1912,16 +1912,17 @@ impl Common {
         // on its OWN workspace, not the active one, so the walk below never reaches
         // it — it would composite over the game frozen, with no scrolling and no
         // caret. Drive it explicitly while it is being shown.
-        if shell.game_mode.overlay_active
-            && shell.game_mode.output.as_ref() == Some(output)
-            && let Some(overlay) = shell.game_mode.overlay_surface.as_ref()
+        let gm = shell.game_mode_for(output);
+        if gm.overlay_active
+            && gm.output.as_ref() == Some(output)
+            && let Some(overlay) = gm.overlay_surface.as_ref()
         {
             overlay.send_frame(output, time, throttle(overlay), should_send);
         }
 
-        if shell.game_mode.output.as_ref() == Some(output)
-            && shell.game_mode.presentation.waiting()
-            && let Some(game) = shell.game_mode.game_surface.as_ref()
+        if gm.output.as_ref() == Some(output)
+            && gm.presentation.waiting()
+            && let Some(game) = gm.game_surface.as_ref()
         {
             game.send_frame(output, time, None, |_, _| Some(output.clone()));
         }
