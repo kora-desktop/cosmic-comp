@@ -919,6 +919,34 @@ fn a_palette_taller_than_its_room_caps_its_rows() {
     assert_eq!(fit.page, 1);
 }
 
+/// A menu that would leave the output slides back onto it, and one larger
+/// than the output keeps its top-left corner on screen.
+#[test]
+fn menus_stay_on_the_output() {
+    let output = Rectangle::<i32, Global>::new((1920, 0).into(), (1280, 720).into());
+    let menu = |x, y, w, h| Rectangle::<i32, Global>::new((x, y).into(), (w, h).into());
+    assert_eq!(
+        keep_inside(menu(2000, 100, 200, 300), output),
+        (2000, 100).into(),
+        "inside: unmoved"
+    );
+    assert_eq!(
+        keep_inside(menu(3100, 600, 200, 300), output),
+        (3000, 420).into(),
+        "past the bottom-right corner"
+    );
+    assert_eq!(
+        keep_inside(menu(1800, -50, 200, 300), output),
+        (1920, 0).into(),
+        "past the top-left corner"
+    );
+    assert_eq!(
+        keep_inside(menu(2000, 300, 200, 900), output),
+        (2000, 0).into(),
+        "taller than the output"
+    );
+}
+
 /// Page Down moves the highlight a page and scrolls it into view; Page Up
 /// brings it back.
 #[test]

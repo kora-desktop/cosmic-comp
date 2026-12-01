@@ -828,8 +828,8 @@ impl Program for ContextMenu {
                                     .intersection(**rect)
                                     .map(|rect| rect.size.w * rect.size.h)
                             })
-                            .unwrap()
-                            .loc;
+                            .map(|rect| keep_inside(*rect, output.geometry()))
+                            .unwrap();
                             element.output_enter(&output, element.bbox());
                             element.set_additional_scale(*grab_state.scale.lock().unwrap());
 
@@ -2007,8 +2007,8 @@ impl MenuGrab {
                         .intersection(**rect)
                         .map(|rect| rect.size.w * rect.size.h)
                 })
+                .map(|rect| keep_inside(*rect, output.geometry()))
                 .unwrap()
-                .loc
         };
 
         element.output_enter(&output, element.bbox());
@@ -2147,6 +2147,22 @@ fn palette_rows_fit(element: &IcedElement<ContextMenu>, card: i32) -> Option<Row
     // Headings take a share of every page, so count the rows a box holds on average.
     let page = (height * count as f32 / rows).floor().max(1.0) as usize;
     Some(RowsFit { height, page })
+}
+
+/// Where `rect` goes once slid into `bounds`, its top-left corner kept on
+/// screen when it is larger than them.
+fn keep_inside(rect: Rectangle<i32, Global>, bounds: Rectangle<i32, Global>) -> Point<i32, Global> {
+    let x = rect
+        .loc
+        .x
+        .min(bounds.loc.x + bounds.size.w - rect.size.w)
+        .max(bounds.loc.x);
+    let y = rect
+        .loc
+        .y
+        .min(bounds.loc.y + bounds.size.h - rect.size.h)
+        .max(bounds.loc.y);
+    Point::from((x, y))
 }
 
 /// The palette's search field, named so the grab can focus it on open.
