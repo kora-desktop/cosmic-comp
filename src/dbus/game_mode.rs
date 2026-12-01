@@ -385,7 +385,8 @@ pub struct GameModeIo {
     executor: Option<ThreadPool>,
     /// Authorization verdict per unique bus name. dbus-daemon never reuses a
     /// unique name, so a verdict stays valid for the life of that connection.
-    authorized: Mutex<std::collections::HashMap<String, Option<u32>>>,
+    /// The pid and workspace of an authorized caller, read while it is surely alive.
+    authorized: Mutex<std::collections::HashMap<String, Option<(u32, Option<String>)>>>,
     /// The process a Kora workspace's bus bridge vouched for, per unique bus
     /// name: from here every call on such a connection is the bridge's.
     attested: Mutex<std::collections::HashMap<String, Arc<std::os::fd::OwnedFd>>>,
@@ -596,15 +597,36 @@ impl GameModeIo {
     /// this task (asking the bus from inside a method handler deadlocks the
     /// interface) and cached per unique bus name; the request is applied once the
     /// answer arrives, or dropped if it is refused.
-    fn send_from(self: &Arc<Self>, cmd: GameModeCommand, sender: Option<String>) {
+    ///
+    /// The reply waits for the verdict: a client that exits on the reply, as `busctl`
+    /// does, would otherwise be gone before its process could be looked up.
+    fn send_from(
+        self: &Arc<Self>,
+        cmd: GameModeCommand,
+        sender: Option<String>,
+    ) -> impl std::future::Future<Output = ()> + use<> {
+        let (done, verdict) = futures_channel::oneshot::channel::<()>();
+        self.forward_from(cmd, sender, done);
+        async move {
+            let _ = verdict.await;
+        }
+    }
+
+    fn forward_from(
+        self: &Arc<Self>,
+        cmd: GameModeCommand,
+        sender: Option<String>,
+        done: futures_channel::oneshot::Sender<()>,
+    ) {
         let Some(sender) = sender else {
             warn!(target: GAMING_TARGET, "refusing a game-mode request with no sender");
             return;
         };
-        if let Some(verdict) = self.authorized.lock().unwrap().get(&sender).copied() {
-            if let Some(pid) = verdict {
+        if let Some(verdict) = self.authorized.lock().unwrap().get(&sender).cloned() {
+            if let Some((pid, workspace)) = verdict {
                 self.send(GameModeCommand::Caller {
                     pid,
+                    workspace,
                     first: false,
                     cmd: Box::new(cmd),
                 });
@@ -617,6 +639,7 @@ impl GameModeIo {
         let io = self.clone();
         let attested = self.attested.lock().unwrap().get(&sender).cloned();
         executor.spawn_ok(async move {
+            let _done = done;
             let pid = match attested {
                 Some(pidfd) => pid_of_pidfd(&pidfd),
                 None => async {
@@ -627,17 +650,20 @@ impl GameModeIo {
                 }
                 .await,
             };
-            let authorized = pid.filter(|pid| client_binary_allowed(*pid));
+            let authorized = pid
+                .filter(|pid| client_binary_allowed(*pid))
+                .map(|pid| (pid, crate::workspace_tag::of_pid(pid)));
             io.authorized
                 .lock()
                 .unwrap()
-                .insert(sender.clone(), authorized);
-            let Some(pid) = authorized else {
+                .insert(sender.clone(), authorized.clone());
+            let Some((pid, workspace)) = authorized else {
                 warn!(target: GAMING_TARGET, %sender, ?pid, "refused a game-mode request from an unauthorized client");
                 return;
             };
             io.send(GameModeCommand::Caller {
                 pid,
+                workspace,
                 first: true,
                 cmd: Box::new(cmd),
             });
@@ -700,6 +726,7 @@ pub enum GameModeCommand {
     /// first request of its connection.
     Caller {
         pid: u32,
+        workspace: Option<String>,
         first: bool,
         cmd: Box<GameModeCommand>,
     },
@@ -1034,7 +1061,9 @@ impl GameModeInterface {
         // task making it, which deadlocks the whole interface; the resolution is
         // done off-thread on a separate connection instead.
         let sender = header.sender().map(|name| name.to_string());
-        self.io.send_from(GameModeCommand::Enter { app_id }, sender);
+        self.io
+            .send_from(GameModeCommand::Enter { app_id }, sender)
+            .await;
     }
 
     /// Vouch for the process behind this connection: only a Kora workspace's
@@ -1057,13 +1086,15 @@ impl GameModeInterface {
     /// Leave game mode and return to the launcher.
     async fn exit_game_mode(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
         let sender = header.sender().map(|name| name.to_string());
-        self.io.send_from(GameModeCommand::Exit, sender);
+        self.io.send_from(GameModeCommand::Exit, sender).await;
     }
 
     /// Leave game mode in one session of `Games`.
     async fn exit_game_session(&self, id: u32, #[zbus(header)] header: zbus::message::Header<'_>) {
         let sender = header.sender().map(|name| name.to_string());
-        self.io.send_from(GameModeCommand::ExitSession(id), sender);
+        self.io
+            .send_from(GameModeCommand::ExitSession(id), sender)
+            .await;
     }
 
     /// Every game session: (id, workspace, app id, output, shown on its output, focused).
@@ -1092,20 +1123,24 @@ impl GameModeInterface {
                 "expected a game id and a process owned by this user".into(),
             ));
         }
-        self.io.send_from(
-            GameModeCommand::RegisterGameProcess {
-                app_id,
-                pidfd: Arc::new(pidfd),
-            },
-            header.sender().map(|name| name.to_string()),
-        );
+        self.io
+            .send_from(
+                GameModeCommand::RegisterGameProcess {
+                    app_id,
+                    pidfd: Arc::new(pidfd),
+                },
+                header.sender().map(|name| name.to_string()),
+            )
+            .await;
         Ok(())
     }
 
     /// Cap the in-game frame rate (0 = uncapped).
     async fn set_fps_limit(&self, fps: u32, #[zbus(header)] header: zbus::message::Header<'_>) {
         let sender = header.sender().map(|name| name.to_string());
-        self.io.send_from(GameModeCommand::SetFpsLimit(fps), sender);
+        self.io
+            .send_from(GameModeCommand::SetFpsLimit(fps), sender)
+            .await;
     }
 
     /// Set the game's render resolution + how it scales to the output.
@@ -1126,14 +1161,16 @@ impl GameModeInterface {
             zbus::fdo::Error::InvalidArgs(format!("unknown scaling mode {mode:?}"))
         })?;
         let sender = header.sender().map(|name| name.to_string());
-        self.io.send_from(
-            GameModeCommand::SetScaling {
-                width,
-                height,
-                mode,
-            },
-            sender,
-        );
+        self.io
+            .send_from(
+                GameModeCommand::SetScaling {
+                    width,
+                    height,
+                    mode,
+                },
+                sender,
+            )
+            .await;
         Ok(())
     }
 
@@ -1145,10 +1182,12 @@ impl GameModeInterface {
     ) -> zbus::fdo::Result<()> {
         let filter = ScalingFilter::parse(filter)
             .ok_or_else(|| zbus::fdo::Error::InvalidArgs("unknown scaling filter".into()))?;
-        self.io.send_from(
-            GameModeCommand::SetScalingFilter(filter),
-            header.sender().map(|name| name.to_string()),
-        );
+        self.io
+            .send_from(
+                GameModeCommand::SetScalingFilter(filter),
+                header.sender().map(|name| name.to_string()),
+            )
+            .await;
         Ok(())
     }
 
@@ -1165,10 +1204,12 @@ impl GameModeInterface {
             ));
         }
         let sender = header.sender().map(|name| name.to_string());
-        self.io.send_from(
-            GameModeCommand::SetSharpness(sharpness.clamp(0.0, 1.0) as f32),
-            sender,
-        );
+        self.io
+            .send_from(
+                GameModeCommand::SetSharpness(sharpness.clamp(0.0, 1.0) as f32),
+                sender,
+            )
+            .await;
         Ok(())
     }
 
@@ -1176,7 +1217,8 @@ impl GameModeInterface {
     async fn set_tearing(&self, enabled: bool, #[zbus(header)] header: zbus::message::Header<'_>) {
         let sender = header.sender().map(|name| name.to_string());
         self.io
-            .send_from(GameModeCommand::SetTearing(enabled), sender);
+            .send_from(GameModeCommand::SetTearing(enabled), sender)
+            .await;
     }
 
     /// Set the VRR policy: `off|on|auto`.
@@ -1188,7 +1230,9 @@ impl GameModeInterface {
         let mode = VrrMode::parse(mode)
             .ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("unknown vrr mode {mode:?}")))?;
         let sender = header.sender().map(|name| name.to_string());
-        self.io.send_from(GameModeCommand::SetVrr(mode), sender);
+        self.io
+            .send_from(GameModeCommand::SetVrr(mode), sender)
+            .await;
         Ok(())
     }
 
@@ -1196,7 +1240,9 @@ impl GameModeInterface {
     /// has no HDR pipeline yet) — present for interface completeness.
     async fn set_hdr(&self, enabled: bool, #[zbus(header)] header: zbus::message::Header<'_>) {
         let sender = header.sender().map(|name| name.to_string());
-        self.io.send_from(GameModeCommand::SetHdr(enabled), sender);
+        self.io
+            .send_from(GameModeCommand::SetHdr(enabled), sender)
+            .await;
     }
 
     /// Show/hide the launcher overlay over the game. `blocking` routes pointer
@@ -1209,7 +1255,8 @@ impl GameModeInterface {
     ) {
         let sender = header.sender().map(|name| name.to_string());
         self.io
-            .send_from(GameModeCommand::SetOverlay { visible, blocking }, sender);
+            .send_from(GameModeCommand::SetOverlay { visible, blocking }, sender)
+            .await;
     }
 
     /// Whether the overlay up is an on-screen keyboard typing into the game:
@@ -1222,7 +1269,8 @@ impl GameModeInterface {
     ) {
         let sender = header.sender().map(|name| name.to_string());
         self.io
-            .send_from(GameModeCommand::SetOverlayKeyboard(on), sender);
+            .send_from(GameModeCommand::SetOverlayKeyboard(on), sender)
+            .await;
     }
 
     /// Write the window game mode shows, the game or the launcher, into `file`
@@ -1239,7 +1287,8 @@ impl GameModeInterface {
         let (tx, rx) = futures_channel::oneshot::channel();
         let request = ScreenshotRequest(Arc::new(std::sync::Mutex::new(Some((file, tx)))));
         self.io
-            .send_from(GameModeCommand::Screenshot(request), sender);
+            .send_from(GameModeCommand::Screenshot(request), sender)
+            .await;
         match rx.await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(zbus::fdo::Error::Failed(error)),
@@ -1539,8 +1588,12 @@ impl State {
                     self.refresh_game_mode_state();
                 }
             }
-            GameModeCommand::Caller { pid, first, cmd } => {
-                let caller = crate::workspace_tag::of_pid(pid);
+            GameModeCommand::Caller {
+                pid,
+                workspace: caller,
+                first,
+                cmd,
+            } => {
                 // A game belongs to the workspace it runs in, whoever registers it.
                 let (workspace, starts_game) = match &*cmd {
                     GameModeCommand::RegisterGameProcess { pidfd, .. } => (
@@ -2965,6 +3018,12 @@ impl State {
         let Some((app_id, shown)) = shown_desktop_app(&self.common.shell.read()) else {
             return;
         };
+        // Another session's game is that session's to show.
+        if (self.common.shell.read().game_sessions.parked.iter())
+            .any(|parked| parked.mode.active && parked.mode.workspace == Some(shown))
+        {
+            return;
+        }
         info!(target: GAMING_TARGET, app_id, "switched to the app's desktop; game mode follows");
         self.enter_game_mode_by(app_id, Entry::Shown(shown));
         self.refresh_overlay_visible();
