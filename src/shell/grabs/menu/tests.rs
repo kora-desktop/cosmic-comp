@@ -648,8 +648,7 @@ fn the_palette_draws_an_apps_settings_and_recent_files() {
         menu.palette =
             Some(Palette::new("palette-snapshot", "Terminal", list.clone()).max_height(room));
         let iced = IcedElement::new(menu, Size::default(), event_loop.handle(), theme.clone());
-        let cap = palette_rows_cap(&iced, size.h).expect("half the room overflows");
-        iced.with_program(|p| *p.palette.as_ref().unwrap().rows_cap.lock().unwrap() = Some(cap));
+        fit_rows(&iced).0.expect("half the room overflows");
         for _ in 0..8 {
             iced.queue_message(Message::Step(1));
         }
@@ -791,13 +790,22 @@ fn arrow_keys_move_the_highlight_and_enter_runs_it() {
 
 #[test]
 fn up_down_and_tab_step_the_palette() {
-    assert_eq!(palette_step(Keysym::Down), Some(1));
-    assert_eq!(palette_step(Keysym::KP_Down), Some(1));
-    assert_eq!(palette_step(Keysym::Tab), Some(1));
-    assert_eq!(palette_step(Keysym::Up), Some(-1));
-    assert_eq!(palette_step(Keysym::KP_Up), Some(-1));
-    assert_eq!(palette_step(Keysym::ISO_Left_Tab), Some(-1));
+    use PaletteStep::{Pages, Rows};
+    assert_eq!(palette_step(Keysym::Down), Some(Rows(1)));
+    assert_eq!(palette_step(Keysym::KP_Down), Some(Rows(1)));
+    assert_eq!(palette_step(Keysym::Tab), Some(Rows(1)));
+    assert_eq!(palette_step(Keysym::Up), Some(Rows(-1)));
+    assert_eq!(palette_step(Keysym::KP_Up), Some(Rows(-1)));
+    assert_eq!(palette_step(Keysym::ISO_Left_Tab), Some(Rows(-1)));
+    assert_eq!(palette_step(Keysym::Page_Down), Some(Pages(1)));
+    assert_eq!(palette_step(Keysym::KP_Page_Down), Some(Pages(1)));
+    assert_eq!(palette_step(Keysym::Page_Up), Some(Pages(-1)));
+    assert_eq!(palette_step(Keysym::KP_Page_Up), Some(Pages(-1)));
     assert_eq!(palette_step(Keysym::a), None);
+    assert_eq!(Pages(1).rows(6), 6);
+    assert_eq!(Pages(-1).rows(6), -6);
+    // A list that fits has one page: the key goes to its end.
+    assert_eq!(Pages(1).rows(usize::MAX), isize::MAX);
 }
 
 fn long_palette(rows: usize, room: Option<f32>) -> ContextMenu {
@@ -827,50 +835,144 @@ fn long_palette(rows: usize, room: Option<f32>) -> ContextMenu {
     menu
 }
 
-/// A palette taller than its room caps its rows so the card fits; one that
-/// fits, or has no room set, keeps growing to its rows.
+/// Fit `menu`'s rows as the grab does, and return the card's height.
+fn fit_rows(iced: &IcedElement<ContextMenu>) -> (Option<RowsFit>, i32) {
+    let fit = palette_rows_fit(iced, iced.minimum_size().h);
+    if let Some(fit) = fit {
+        iced.with_program(|p| {
+            let palette = p.palette.as_ref().unwrap();
+            *palette.rows_cap.lock().unwrap() = Some(fit.height);
+            *palette.page.lock().unwrap() = fit.page;
+        });
+    }
+    (fit, iced.minimum_size().h)
+}
+
+/// A long list scrolls in the design's box rather than growing the card down
+/// the screen; a short one grows to its rows.
+#[test]
+fn a_long_palette_scrolls_in_the_designs_box() {
+    let event_loop = calloop::EventLoop::<State>::try_new().unwrap();
+    let theme = CompTheme::default();
+    let element = |rows, room| {
+        IcedElement::new(
+            long_palette(rows, room),
+            Size::default(),
+            event_loop.handle(),
+            theme.clone(),
+        )
+    };
+
+    let natural = element(30, None).minimum_size().h;
+    let (fit, card) = fit_rows(&element(30, Some(2000.0)));
+    let fit = fit.expect("30 rows overflow the box");
+    assert_eq!(
+        fit.height, PALETTE_ROWS_HEIGHT,
+        "plenty of room: the design's box"
+    );
+    assert!(card < natural - 400, "{card} stays short of {natural}");
+    // About seven 34px rows show at once; a page moves one fewer.
+    assert!((5..=7).contains(&fit.page), "a page is {} rows", fit.page);
+
+    let (fit, card) = fit_rows(&element(3, Some(2000.0)));
+    assert_eq!(fit, None, "three rows fit");
+    assert_eq!(card, element(3, None).minimum_size().h);
+}
+
+/// On a short output the box shrinks so the card still fits its room.
 #[test]
 fn a_palette_taller_than_its_room_caps_its_rows() {
     let event_loop = calloop::EventLoop::<State>::try_new().unwrap();
     let theme = CompTheme::default();
-
-    let free = IcedElement::new(
-        long_palette(30, None),
+    let roomy = IcedElement::new(
+        long_palette(30, Some(2000.0)),
         Size::default(),
         event_loop.handle(),
         theme.clone(),
     );
-    let natural = free.minimum_size().h;
-    assert_eq!(palette_rows_cap(&free, natural), None, "no room set");
+    let (_, designed) = fit_rows(&roomy);
 
-    let room = (natural / 2) as f32;
-    let tall = IcedElement::new(
+    let room = (designed - 100) as f32;
+    let tight = IcedElement::new(
         long_palette(30, Some(room)),
         Size::default(),
         event_loop.handle(),
         theme.clone(),
     );
-    let cap = palette_rows_cap(&tall, natural).expect("the card overflows its room");
-    tall.with_program(|p| *p.palette.as_ref().unwrap().rows_cap.lock().unwrap() = Some(cap));
-    let capped = tall.minimum_size().h;
-    assert!(capped as f32 <= room, "{capped} fits in {room}");
-    assert!(
-        capped as f32 > room - 2.0,
-        "{capped} uses its room of {room}"
-    );
+    let (fit, card) = fit_rows(&tight);
+    let fit = fit.expect("the card overflows its room");
+    assert!(fit.height < PALETTE_ROWS_HEIGHT);
+    assert!(card as f32 <= room, "{card} fits in {room}");
+    assert!(card as f32 > room - 2.0, "{card} uses its room of {room}");
+    assert!(fit.page >= 1);
 
-    let short = IcedElement::new(
-        long_palette(2, Some(room)),
+    // No room for a single row: the box closes rather than running off screen.
+    let none = IcedElement::new(
+        long_palette(30, Some(10.0)),
         Size::default(),
         event_loop.handle(),
         theme,
     );
-    let natural = short.minimum_size().h;
-    assert_eq!(
-        palette_rows_cap(&short, natural),
-        None,
-        "a short palette fits"
+    let (fit, _) = fit_rows(&none);
+    let fit = fit.unwrap();
+    assert_eq!(fit.height, 0.0);
+    assert_eq!(fit.page, 1);
+}
+
+/// Page Down moves the highlight a page and scrolls it into view; Page Up
+/// brings it back.
+#[test]
+fn page_keys_move_a_page_and_scroll_it_into_view() {
+    let event_loop = calloop::EventLoop::<State>::try_new().unwrap();
+    let iced = IcedElement::new(
+        long_palette(30, Some(2000.0)),
+        Size::default(),
+        event_loop.handle(),
+        CompTheme::default(),
     );
+    let (fit, _) = fit_rows(&iced);
+    let page = fit.unwrap().page;
+    iced.resize(iced.minimum_size());
+    let active = || iced.with_program(|m| *m.palette.as_ref().unwrap().active.lock().unwrap());
+
+    iced.queue_message(Message::Step(PaletteStep::Pages(1).rows(page)));
+    iced.queue_operation(reveal_active_row());
+    assert_eq!(active(), page);
+    let offset = scroll_offset(&iced);
+    assert!(offset > 0.0, "the page scrolled into view ({offset})");
+
+    iced.queue_message(Message::Step(PaletteStep::Pages(3).rows(page)));
+    assert_eq!(active(), (4 * page).min(29));
+    iced.queue_message(Message::Step(PaletteStep::Pages(1).rows(usize::MAX)));
+    assert_eq!(active(), 29, "past the end: the last row");
+    iced.queue_message(Message::Step(PaletteStep::Pages(-1).rows(usize::MAX)));
+    assert_eq!(active(), 0);
+}
+
+/// The rows' scroll offset.
+fn scroll_offset(iced: &IcedElement<ContextMenu>) -> f32 {
+    use iced_core::widget::Operation;
+
+    #[derive(Clone, Default)]
+    struct Scrolled(Arc<Mutex<Option<f32>>>);
+    impl Operation<()> for Scrolled {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+        fn scrollable(
+            &mut self,
+            _id: Option<&iced_core::widget::Id>,
+            _bounds: IcedRectangle<f32>,
+            _content_bounds: IcedRectangle<f32>,
+            translation: iced_core::Vector,
+            _state: &mut dyn iced_core::widget::operation::Scrollable,
+        ) {
+            *self.0.lock().unwrap() = Some(translation.y);
+        }
+    }
+    let scrolled = Scrolled::default();
+    iced.queue_operation(scrolled.clone());
+    scrolled.0.lock().unwrap().expect("the rows scroll")
 }
 
 /// Stepping past the bottom of a capped list scrolls it so the highlighted
@@ -905,9 +1007,7 @@ fn stepping_scrolls_the_highlighted_row_into_view() {
         event_loop.handle(),
         theme,
     );
-    let card = iced.minimum_size().h;
-    let cap = palette_rows_cap(&iced, card).unwrap();
-    iced.with_program(|p| *p.palette.as_ref().unwrap().rows_cap.lock().unwrap() = Some(cap));
+    fit_rows(&iced).0.unwrap();
     iced.resize(iced.minimum_size());
 
     let scrolled = Scrolled::default();
