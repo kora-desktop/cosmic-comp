@@ -493,6 +493,8 @@ pub struct GameMode {
     pub pending_app_id: Option<u32>,
     /// Since when the game's window has been gone, waiting for a replacement.
     pub missing_since: Option<Instant>,
+    /// The Wayland client of the game's window, to tell a closed game from a replaced window.
+    pub game_client: Option<smithay::reexports::wayland_server::backend::ClientId>,
     /// Whether a gaming overlay is currently up over the game — either a real
     /// overlay window (`STEAM_OVERLAY`/`GAMESCOPE_EXTERNAL_OVERLAY`) or a client
     /// `SetOverlay(true)` assertion. Maintained by `refresh_overlay_visible`;

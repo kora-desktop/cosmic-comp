@@ -133,13 +133,56 @@ pub fn route(
     }
 }
 
-/// The session to make live when `focused` shows a parked one and the live one is
-/// not shown there.
-pub fn follow_focus(live_shown_on_focused: bool, parked_shown: &[bool]) -> Option<usize> {
-    if live_shown_on_focused {
+/// Whether asking for `app_id` can start a session. Play's launcher is an ordinary app:
+/// its window alone is no game, so it never holds a session or turns game mode on.
+pub fn starts_session(app_id: u32) -> bool {
+    app_id != crate::dbus::game_mode::LAUNCHER_APP_ID
+}
+
+/// The session to make live when `focused` shows a parked one and the live one is not
+/// shown there, or, when the live one is unused, a session with a game elsewhere.
+/// Each entry is (shown on the focused output, in use).
+pub fn follow_focus(live: (bool, bool), parked: &[(bool, bool)]) -> Option<usize> {
+    let (live_shown, live_in_use) = live;
+    if live_shown {
         return None;
     }
-    parked_shown.iter().position(|shown| *shown)
+    (parked.iter().position(|(shown, _)| *shown)).or_else(|| {
+        (!live_in_use)
+            .then(|| parked.iter().position(|(_, in_use)| *in_use))
+            .flatten()
+    })
+}
+
+/// What happens to a session whose game window is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameGone {
+    /// Start waiting for a replacement window.
+    Wait,
+    /// Still waiting.
+    Waiting,
+    /// The session ends.
+    End,
+}
+
+/// A game may replace its window, so its session waits for one, unless what ran it is
+/// gone: its registered process exited (`running`), or, for a game nobody registered,
+/// its Wayland client disconnected.
+pub fn game_gone(
+    running: Option<bool>,
+    client_gone: bool,
+    waited: Option<std::time::Duration>,
+    wait: std::time::Duration,
+) -> GameGone {
+    if running.unwrap_or(!client_gone) {
+        match waited {
+            None => GameGone::Wait,
+            Some(waited) if waited < wait => GameGone::Waiting,
+            Some(_) => GameGone::End,
+        }
+    } else {
+        GameGone::End
+    }
 }
 
 #[cfg(test)]
@@ -207,9 +250,87 @@ mod tests {
 
     #[test]
     fn focus_moves_to_the_session_shown_on_the_focused_output() {
-        assert_eq!(follow_focus(true, &[true]), None);
-        assert_eq!(follow_focus(false, &[false, true]), Some(1));
+        assert_eq!(follow_focus((true, true), &[(true, true)]), None);
+        assert_eq!(
+            follow_focus((false, true), &[(false, true), (true, true)]),
+            Some(1)
+        );
         // Nothing shown there: the compatibility properties keep the last session.
-        assert_eq!(follow_focus(false, &[false]), None);
+        assert_eq!(follow_focus((false, true), &[(false, true)]), None);
+    }
+
+    #[test]
+    fn game_mode_stays_active_while_a_game_plays_on_another_output() {
+        // The focused output's game quit; the other output's game is still a session.
+        assert_eq!(
+            follow_focus((false, false), &[(false, false), (false, true)]),
+            Some(1)
+        );
+        assert_eq!(follow_focus((false, false), &[(false, false)]), None);
+    }
+
+    #[test]
+    fn a_launcher_only_session_leaves_game_mode_inactive() {
+        use crate::dbus::game_mode::LAUNCHER_APP_ID;
+        assert!(!starts_session(LAUNCHER_APP_ID));
+        assert!(starts_session(1_237_320));
+        // So the launcher's session is unused: a game takes it over rather than parking
+        // it, and it is dropped when parked.
+        let mode = GameMode::default();
+        let launcher = SessionView::of(&mode);
+        assert!(!launcher.in_use);
+        assert_eq!(route(launcher, &[], Some("a"), "DP-1", true), Route::Live);
+        let mut sessions = GameSessions::default();
+        sessions.parked.push(ParkedSession {
+            mode: GameMode::default(),
+            tunables: GameTunables::default(),
+        });
+        sessions.drop_unused();
+        assert!(sessions.parked.is_empty());
+    }
+
+    #[test]
+    fn restarting_play_three_times_leaves_one_session_at_most() {
+        use crate::dbus::game_mode::LAUNCHER_APP_ID;
+        let mut live = GameMode::default();
+        let mut sessions = GameSessions::default();
+        for _ in 0..3 {
+            // Each new Play asks to be shown, as playserve does when it connects.
+            let view = SessionView::of(&live);
+            match route(view, &[], None, "DP-1", false) {
+                Route::Live => {
+                    if live.session_id == 0 {
+                        live.session_id = sessions.next_id();
+                    }
+                    if starts_session(LAUNCHER_APP_ID) {
+                        live.active = true;
+                        live.app_id = Some(LAUNCHER_APP_ID);
+                    }
+                }
+                other => panic!("a launcher request routed to {other:?}"),
+            }
+            sessions.drop_unused();
+        }
+        assert!(!live.active);
+        assert!(sessions.parked.is_empty());
+    }
+
+    #[test]
+    fn a_session_ends_with_its_game() {
+        let wait = std::time::Duration::from_secs(8);
+        let secs = std::time::Duration::from_secs;
+        // The client disconnected and nothing registered the game: it is gone now.
+        assert_eq!(game_gone(None, true, None, wait), GameGone::End);
+        // Its registered process exited: gone, whatever the client does.
+        assert_eq!(game_gone(Some(false), false, None, wait), GameGone::End);
+        // Still running, or nothing to tell: a replacement window may come.
+        assert_eq!(game_gone(Some(true), true, None, wait), GameGone::Wait);
+        assert_eq!(game_gone(None, false, None, wait), GameGone::Wait);
+        assert_eq!(
+            game_gone(None, false, Some(secs(2)), wait),
+            GameGone::Waiting
+        );
+        // None came: the session ends rather than becoming the launcher's.
+        assert_eq!(game_gone(None, false, Some(secs(8)), wait), GameGone::End);
     }
 }
