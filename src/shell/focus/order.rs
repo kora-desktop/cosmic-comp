@@ -423,28 +423,9 @@ fn render_input_order_internal<R: 'static>(
     // this is more hacky than I would like..
     let seat = shell.seats.last_active();
     let fullscreen = workspace.get_fullscreen(seat);
-    let is_active_workspace = seat.focused_output().is_some_and(|output| {
-        shell
-            .active_space(&output)
-            .is_some_and(|w| w.handle == workspace.handle)
-    });
-    let focus_stack_is_valid_fullscreen = workspace
-        .focus_stack
-        .get(seat)
-        .last()
-        .zip(fullscreen)
-        .is_some_and(|(target, fullscreen)| target == &fullscreen.surface);
     let overview_is_open = workspace_overview_is_open(output);
-    let has_focused_fullscreen = game_owns_screen
-        || if is_active_workspace {
-            let current_focus = seat.get_keyboard().unwrap().current_focus();
-            matches!(current_focus, Some(KeyboardFocusTarget::Fullscreen(_)))
-                || (current_focus.is_none()
-                    && focus_stack_is_valid_fullscreen
-                    && !workspace_overview_is_open(output))
-        } else {
-            focus_stack_is_valid_fullscreen && !overview_is_open
-        };
+    let has_focused_fullscreen =
+        crate::shell::fullscreen_holds_screen(workspace, seat, output, game_owns_screen);
     let has_fullscreen = game_mode_exclusive || (fullscreen.is_some() && !overview_is_open);
 
     let outgoing_on_top = previous
