@@ -1208,6 +1208,59 @@ fn desktop_choices(
         .collect()
 }
 
+/// Whether the desktop an output showed comes on screen where it moves when the output goes:
+/// in place of an empty desktop, or when it holds a fullscreen window the user was looking at.
+fn moved_desktop_comes_on_screen(was_shown: bool, shown_is_empty: bool, fullscreen: bool) -> bool {
+    was_shown && (shown_is_empty || fullscreen)
+}
+
+/// Put `workspace`'s fullscreen window on top for `seat`, so the focus fixup hands it the
+/// keyboard and nothing of the shell is drawn over it.
+fn raise_fullscreen_for(workspace: &mut Workspace, seat: &Seat<State>, output: &Output) {
+    if let Some(surface) = workspace.get_fullscreen(seat).map(|f| f.surface.clone()) {
+        workspace.focus_stack.get_mut(seat).append(surface);
+    }
+    // A seat on another screen keeps it.
+    if &seat.active_output() == output {
+        seat.set_focused_output(Some(output));
+        seat.set_window_output(Some(output));
+    }
+}
+
+/// Whether `workspace`'s fullscreen window owns `output`'s screen, for the Top layer and
+/// for auto-hide alike, so the shell is never drawn over a window that hides the panel.
+pub(crate) fn fullscreen_holds_screen(
+    workspace: &Workspace,
+    seat: &Seat<State>,
+    output: &Output,
+    game_mode_exclusive: bool,
+) -> bool {
+    let Some(fullscreen) = workspace.get_fullscreen(seat) else {
+        return game_mode_exclusive;
+    };
+    let focus = seat
+        .get_keyboard()
+        .and_then(|keyboard| keyboard.current_focus());
+    let focus_held = matches!(
+        &focus,
+        Some(KeyboardFocusTarget::Fullscreen(surface)) if surface == &fullscreen.surface
+    );
+    let shell_grabs_keyboard = matches!(&focus, Some(KeyboardFocusTarget::LayerSurface(layer)) if {
+        let data = layer.cached_state();
+        data.layer != Layer::Overlay
+            && data.keyboard_interactivity == KeyboardInteractivity::Exclusive
+            && layer_map_for_output(output).layers().any(|l| l == layer)
+    });
+    auto_hide::ScreenOwnership {
+        game_mode_exclusive,
+        focus_held,
+        fullscreen_on_top: workspace.fullscreen_on_top(seat),
+        shell_grabs_keyboard,
+        overview_is_open: crate::utils::quirks::workspace_overview_is_open(output),
+    }
+    .fullscreen_holds_screen()
+}
+
 /// Only sessions that run workspaces give fullscreen a desktop of its own.
 fn fullscreen_moves_to_own_desktop(workspaces: bool, game_here: bool) -> bool {
     workspaces && !game_here
@@ -2266,15 +2319,16 @@ impl Workspaces {
                         // update mapping
                         workspace.set_output(&new_output, false);
                         workspace.refresh();
+                        let holds_fullscreen = workspace.get_fullscreen_surfaces().next().is_some();
                         new_set.workspaces.push(workspace);
 
-                        // If workspace was active, and the new set's active workspace is empty, make this workspace
-                        // active on the new set. Instead of leaving an empty workspace active, and a previously active
-                        // workspace hidden. A stream output's always comes to the screen: it holds the game the
-                        // user just stopped streaming.
-                        if i == set.active
-                            && (streamed || new_set.workspaces[new_set.active].is_empty())
-                        {
+                        if moved_desktop_comes_on_screen(
+                            i == set.active,
+                            // A stream output's desktop always comes to the screen: it holds the game the user
+                            // just stopped streaming.
+                            streamed || new_set.workspaces[new_set.active].is_empty(),
+                            holds_fullscreen,
+                        ) {
                             workspace_state.remove_workspace_state(
                                 &new_set.workspaces[new_set.active].handle,
                                 WState::Active,
@@ -2284,6 +2338,12 @@ impl Workspaces {
                                 &new_set.workspaces[new_set.active].handle,
                                 WState::Active,
                             );
+                            if holds_fullscreen {
+                                let shown = &mut new_set.workspaces[new_set.active];
+                                for seat in &seats {
+                                    raise_fullscreen_for(shown, seat, &new_output);
+                                }
+                            }
                         }
                     }
                 }
@@ -6161,11 +6221,8 @@ impl Shell {
 
     /// Whether a fullscreen window currently holds the screen on `output`.
     ///
-    /// Merely existing is not enough. Focusing another window on the same
-    /// output puts the shell back on top, and the render path stops
-    /// suppressing the Top layer at that moment (`has_focused_fullscreen` in
-    /// `focus::order`). Auto-hide has to agree with it, or the panel stays
-    /// hidden behind a window that is no longer covering it.
+    /// Merely existing is not enough: a window raised over it puts the shell
+    /// back on top. Auto-hide and the render path share [`fullscreen_holds_screen`].
     pub fn output_has_focused_fullscreen(&self, output: &Output) -> bool {
         let Some(workspace) = self.active_space(output) else {
             return false;
@@ -6181,48 +6238,13 @@ impl Shell {
         let Some(seat) = self.seats.last_active_checked() else {
             return false;
         };
-        // Already filtered to a live, un-ended fullscreen on this workspace.
-        let Some(fullscreen) = workspace.get_fullscreen(seat) else {
-            return false;
-        };
-        // Live focus speaks only for the workspace that holds it.
-        let on_focused_workspace = seat.focused_output().is_some_and(|focused| {
-            self.active_space(&focused)
-                .is_some_and(|active| active.handle == workspace.handle)
-        });
-        let focus = match seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
-        {
-            // A fullscreen surface holds focus — but it must be this output's.
-            Some(KeyboardFocusTarget::Fullscreen(surface)) => {
-                if surface == fullscreen.surface {
-                    auto_hide::FullscreenFocus::Held
-                } else {
-                    auto_hide::FullscreenFocus::Elsewhere
-                }
-            }
-            // Another window, a layer surface or a popup has it.
-            Some(_) => auto_hide::FullscreenFocus::Elsewhere,
-            None => auto_hide::FullscreenFocus::Unfocused,
-        };
-        auto_hide::ScreenOwnership {
-            // A settled fullscreen game holds the output whatever has focus.
-            game_mode_exclusive: self.game_mode_shows_game()
-                && workspace
-                    .fullscreen_surfaces
-                    .iter()
-                    .any(|f| !f.is_animating()),
-            focus,
-            on_focused_workspace,
-            focus_stack_top_is_fullscreen: workspace
-                .focus_stack
-                .get(seat)
-                .last()
-                .is_some_and(|target| target == &fullscreen.surface),
-            overview_is_open: crate::utils::quirks::workspace_overview_is_open(output),
-        }
-        .fullscreen_holds_screen()
+        // A settled fullscreen game holds the output whatever has focus.
+        let game_mode_exclusive = self.game_mode_shows_game()
+            && workspace
+                .fullscreen_surfaces
+                .iter()
+                .any(|f| !f.is_animating());
+        fullscreen_holds_screen(workspace, seat, output, game_mode_exclusive)
     }
 
     /// Check whether any toplevel on an output is maximized or fullscreen.

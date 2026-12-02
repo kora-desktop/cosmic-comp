@@ -6,7 +6,7 @@ use crate::{
 };
 use indexmap::IndexSet;
 use smithay::{
-    desktop::{PopupUngrabStrategy, layer_map_for_output},
+    desktop::{LayerSurface, PopupUngrabStrategy, layer_map_for_output},
     input::{Seat, pointer::MotionEvent},
     output::Output,
     reexports::wayland_server::{Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
@@ -913,6 +913,7 @@ fn focus_target_is_valid(
             // (the exclusive arm above and update_focus_target already check this).
             layer_map_for_output(output).layers().any(|l| l == &layer)
                 && shell.is_layer_focusable(&layer.wl_surface().id())
+                && !hidden_under_fullscreen(shell, seat, output, &layer)
         }
         KeyboardFocusTarget::Group(WindowGroup { node, .. }) => shell
             .workspaces()
@@ -930,6 +931,20 @@ fn focus_target_is_valid(
         KeyboardFocusTarget::Popup(_) => true,
         KeyboardFocusTarget::LockSurface(_) => false,
     }
+}
+
+/// A shell surface below the Overlay layer is not drawn over a fullscreen window that holds
+/// the screen, so it must not keep the keyboard from it either.
+fn hidden_under_fullscreen(
+    shell: &Shell,
+    seat: &Seat<State>,
+    output: &Output,
+    layer: &LayerSurface,
+) -> bool {
+    layer.cached_state().layer != Layer::Overlay
+        && shell.active_space(output).is_some_and(|workspace| {
+            crate::shell::fullscreen_holds_screen(workspace, seat, output, false)
+        })
 }
 
 pub(crate) fn update_focus_target(
