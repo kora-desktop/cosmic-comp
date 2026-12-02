@@ -576,7 +576,15 @@ impl State {
     fn send_initial_configure_and_map(&mut self, surface: &WlSurface) -> bool {
         // Check for pending windows first
         {
-            let shell = self.common.shell.write();
+            let mut shell = self.common.shell.write();
+            if let Some(window) = shell
+                .pending_windows
+                .iter()
+                .find(|pending| pending.surface.wl_surface().as_deref() == Some(surface))
+                .map(|pending| pending.surface.clone())
+            {
+                shell.place_pending_on_stream(&window);
+            }
 
             if let Some(pending) = shell
                 .pending_windows

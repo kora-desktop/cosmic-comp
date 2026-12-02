@@ -551,6 +551,24 @@ impl GameMode {
     pub fn tears(&self, tearing: bool) -> bool {
         tearing && !self.overlay_active
     }
+
+    /// Moves the session with its game to `workspace` on `output`. Left behind, the old
+    /// desktop would still draw as the game's, showing its last frame as "missing".
+    pub fn follow_to(&mut self, workspace: WorkspaceHandle, output: &Output) {
+        let new_output = self.output.as_ref() != Some(output);
+        self.workspace = Some(workspace);
+        if new_output {
+            self.output = Some(output.clone());
+            self.presentation.forget();
+            // The render size it was told was the old output's.
+            self.spoof_requested = None;
+            // Routing keys a workspace's sessions by output: a game started on the old one
+            // must get a session of its own, not this one.
+            if self.session_output.is_some() {
+                self.session_output = Some(output.name());
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -609,6 +627,13 @@ pub struct Shell {
     pub pending_activations: HashMap<ActivationKey, ActivationContext>,
     pub realm_activation: RealmActivation<WlSurface>,
     pub override_redirect_windows: Vec<X11Surface>,
+    /// The stream outputs whose stream clients claimed a game's windows.
+    pub stream_places: crate::stream_place::StreamPlaces,
+    /// Stream outputs showing a realm other than the screens': each one's set is kept in the
+    /// active realm's map, swapped with the bound realm's, so drawing and input find it.
+    stream_realms: Vec<(Output, String)>,
+    /// Override-redirect windows of a placed game, with the stream output they draw on.
+    pub stream_overrides: Vec<(X11Surface, Output)>,
     pub session_lock: Option<SessionLock>,
     pub seats: Seats,
     pub previous_workspace_idx: Option<(Serial, WeakOutput, usize)>,
@@ -1927,6 +1952,35 @@ impl WorkspaceSet {
     }
 }
 
+/// Swap `output`'s desktop set between realms `a` and `b`, with the fullscreen desktops
+/// minted in each.
+fn swap_realm_sets(realms: &mut IndexMap<String, Workspaces>, output: &Output, a: &str, b: &str) {
+    if a == b {
+        return;
+    }
+    let mut pair = (realms.iter_mut())
+        .filter(|(id, _)| id.as_str() == a || id.as_str() == b)
+        .map(|(_, realm)| realm);
+    let (Some(x), Some(y)) = (pair.next(), pair.next()) else {
+        return;
+    };
+    let (Some(x_set), Some(y_set)) = (x.sets.get_mut(output), y.sets.get_mut(output)) else {
+        return;
+    };
+    std::mem::swap(x_set, y_set);
+    let in_set = |set: Option<&WorkspaceSet>, desktop: &FullscreenDesktop| {
+        set.is_some_and(|set| set.workspaces.iter().any(|w| w.handle == desktop.desktop))
+    };
+    let (to_y, keep_x): (Vec<_>, Vec<_>) = std::mem::take(&mut x.fullscreen_desktops)
+        .into_iter()
+        .partition(|d| in_set(y.sets.get(output), d));
+    let (to_x, keep_y): (Vec<_>, Vec<_>) = std::mem::take(&mut y.fullscreen_desktops)
+        .into_iter()
+        .partition(|d| in_set(x.sets.get(output), d));
+    x.fullscreen_desktops = keep_x.into_iter().chain(to_x).collect();
+    y.fullscreen_desktops = keep_y.into_iter().chain(to_y).collect();
+}
+
 #[derive(Debug)]
 pub struct Workspaces {
     pub sets: IndexMap<Output, WorkspaceSet>,
@@ -2168,6 +2222,7 @@ impl Workspaces {
         }
 
         let seats = seats.cloned().collect::<Vec<_>>();
+        let streamed = crate::backend::virtual_output::is_virtual(output);
 
         if let Some(set) = self.sets.shift_remove(output) {
             {
@@ -2233,8 +2288,11 @@ impl Workspaces {
 
                         // If workspace was active, and the new set's active workspace is empty, make this workspace
                         // active on the new set. Instead of leaving an empty workspace active, and a previously active
-                        // workspace hidden.
-                        if i == set.active && new_set.workspaces[new_set.active].is_empty() {
+                        // workspace hidden. A stream output's always comes to the screen: it holds the game the
+                        // user just stopped streaming.
+                        if i == set.active
+                            && (streamed || new_set.workspaces[new_set.active].is_empty())
+                        {
                             workspace_state.remove_workspace_state(
                                 &new_set.workspaces[new_set.active].handle,
                                 WState::Active,
@@ -2877,9 +2935,8 @@ impl Drop for OutputId {
 impl Common {
     pub fn add_output(&mut self, output: &Output) {
         let mut shell = self.shell.write();
-        shell
-            .workspaces_mut()
-            .add_output(output, &mut self.workspace_state.update());
+        // Every realm, as KMS does: a switch to a realm without the output panics in send_frames.
+        shell.add_output(output, &mut self.workspace_state.update());
 
         output
             .user_data()
@@ -3158,7 +3215,7 @@ impl Shell {
     ) -> Option<(WorkspaceHandle, usize, WorkspaceDelta)> {
         let transition = self.realm_transition.as_ref()?;
         let duration = realm_transition_duration(transition.animation, self.theme().motion);
-        if transition.started.elapsed() >= duration {
+        if transition.started.elapsed() >= duration || self.stream_realm(output).is_some() {
             return None;
         }
         let realm = self.realms.get(&transition.from)?;
@@ -3420,6 +3477,13 @@ impl Shell {
         let doomed = Self::doomed_realms(self.realms.keys(), known, &self.active_realm);
 
         for id in doomed {
+            let bound = (self.stream_realms.iter())
+                .filter(|(_, realm)| *realm == id)
+                .map(|(output, _)| output.clone())
+                .collect::<Vec<_>>();
+            for output in bound {
+                self.unbind_stream_realm(&output, workspace_state);
+            }
             let Some(realm) = self.realms.shift_remove(&id) else {
                 continue;
             };
@@ -3510,6 +3574,7 @@ impl Shell {
                     .get(&self.active_realm)
                     .into_iter()
                     .flat_map(|realm| realm.sets.keys().cloned())
+                    .filter(|output| self.stream_realm(output).is_none())
                     .map(|output| {
                         (
                             output,
@@ -3529,6 +3594,11 @@ impl Shell {
             for (output, set) in &realm.sets {
                 workspace_state.remove_group_output(&set.group, output);
             }
+        }
+        // A bound stream output keeps its realm's set: back home, then into the new realm.
+        for (output, realm) in &self.stream_realms {
+            swap_realm_sets(&mut self.realms, output, &previous, realm);
+            swap_realm_sets(&mut self.realms, output, &self.active_realm, realm);
         }
         if let Some(realm) = self.realms.get(&self.active_realm) {
             for (output, set) in &realm.sets {
@@ -3565,7 +3635,9 @@ impl Shell {
                     .chain(space.minimized_windows.iter().flat_map(|m| m.windows()))
                     .map(move |window| (space.handle, space.output().clone(), window))
             })
-            .filter(|(_, _, window)| self.client_workspace(window).is_none())
+            .filter(|(_, output, window)| {
+                self.client_workspace(window).is_none() && self.stream_realm(output).is_none()
+            })
             .collect::<Vec<_>>();
         for (from, output, window) in carried {
             let Some(to) = self.active_space(&output).map(|space| space.handle) else {
@@ -3607,6 +3679,68 @@ impl Shell {
         }
         if added {
             self.follow_focus_to_outputs();
+        }
+    }
+
+    /// The realm stream output `output` is bound to, if any.
+    pub fn stream_realm(&self, output: &Output) -> Option<&str> {
+        (self.stream_realms.iter())
+            .find(|(bound, _)| bound == output)
+            .map(|(_, realm)| realm.as_str())
+    }
+
+    /// Show `realm`'s desktops on stream output `output` from now on, whatever realm the
+    /// screens show; the realm on screen does not change.
+    pub fn bind_stream_realm(
+        &mut self,
+        output: &Output,
+        realm: &str,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) {
+        if self.stream_realm(output) == Some(realm) {
+            return;
+        }
+        self.unbind_stream_realm(output, workspace_state);
+        self.ensure_realm(realm, workspace_state);
+        self.exchange_stream_set(output, realm, workspace_state);
+        self.stream_realms.push((output.clone(), realm.to_owned()));
+        tracing::info!(
+            output = output.name(),
+            realm,
+            "stream output bound to realm"
+        );
+    }
+
+    /// Give stream output `output` back to the realm on screen.
+    pub fn unbind_stream_realm(
+        &mut self,
+        output: &Output,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) {
+        let Some(at) = self.stream_realms.iter().position(|(o, _)| o == output) else {
+            return;
+        };
+        let (_, realm) = self.stream_realms.remove(at);
+        self.exchange_stream_set(output, &realm, workspace_state);
+    }
+
+    /// Swap `output`'s set between the realm on screen and `realm`; only the active realm's
+    /// groups carry outputs.
+    fn exchange_stream_set(
+        &mut self,
+        output: &Output,
+        realm: &str,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) {
+        if realm == self.active_realm {
+            return;
+        }
+        if let Some(set) = self.workspaces().sets.get(output) {
+            workspace_state.remove_group_output(&set.group, output);
+        }
+        swap_realm_sets(&mut self.realms, output, &self.active_realm, realm);
+        if let Some(set) = self.workspaces().sets.get(output) {
+            workspace_state.add_group_output(&set.group, output);
         }
     }
 
@@ -3877,6 +4011,9 @@ impl Shell {
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
         xdg_activation_state: &XdgActivationState,
     ) {
+        // A bound set goes home first, so its windows stay in their own realm.
+        self.unbind_stream_realm(output, workspace_state);
+        self.stream_overrides.retain(|(_, stream)| stream != output);
         let present = self.workspaces().sets.contains_key(output);
         for realm in self.realms.values_mut() {
             realm.remove_output(
@@ -3952,6 +4089,9 @@ impl Shell {
             pending_activations: HashMap::new(),
             realm_activation: RealmActivation::default(),
             override_redirect_windows: Vec::new(),
+            stream_places: Default::default(),
+            stream_realms: Vec::new(),
+            stream_overrides: Vec::new(),
             session_lock: None,
             previous_workspace_idx: None,
             xwayland_keyboard_grab: None,
@@ -5010,6 +5150,62 @@ impl Shell {
         None
     }
 
+    /// The stream output `window`'s process was placed on, while that output exists.
+    pub fn stream_output_for(&self, window: &CosmicSurface) -> Option<Output> {
+        if self.stream_places.is_empty() {
+            return None;
+        }
+        let (_, name) = self.stream_places.for_pid(window.pid()?)?;
+        self.outputs().find(|output| output.name() == name).cloned()
+    }
+
+    /// A placed game's own windows open fullscreen on its stream output, so their first
+    /// configure already has its size; its dialogs open there over them.
+    pub fn place_pending_on_stream(&mut self, surface: &CosmicSurface) {
+        let Some(pending) = self.pending_windows.iter().find(|p| &p.surface == surface) else {
+            return;
+        };
+        if pending.surface.has_parent() || layout::is_dialog(&pending.surface) {
+            return;
+        }
+        let Some(stream) = self.stream_output_for(surface) else {
+            return;
+        };
+        if let Some(pending) = self
+            .pending_windows
+            .iter_mut()
+            .find(|p| &p.surface == surface)
+        {
+            pending.fullscreen = Some(stream);
+        }
+    }
+
+    /// Where override-redirect window `or` at `rect` is drawn and takes input: a placed
+    /// game's goes onto its stream output.
+    pub fn override_redirect_rect(
+        &self,
+        or: &X11Surface,
+        rect: Rectangle<i32, Global>,
+    ) -> Rectangle<i32, Global> {
+        let Some((_, stream)) = self.stream_overrides.iter().find(|(s, _)| s == or) else {
+            return rect;
+        };
+        let centre = rect.loc + rect.size.downscale(2).to_point();
+        let screen = (self.outputs())
+            .filter(|output| *output != stream)
+            .map(Output::geometry)
+            .find(|geometry| geometry.contains(centre))
+            .map(|geometry| geometry.as_logical());
+        crate::stream_place::onto_stream(rect.as_logical(), screen, stream.geometry().as_logical())
+            .as_global()
+    }
+
+    /// Whether override-redirect window `or` is drawn: a placed game's always, on its
+    /// stream output, whatever realm the screens show; any other in its realm only.
+    pub fn override_redirect_shown(&self, or: &X11Surface) -> bool {
+        self.stream_overrides.iter().any(|(s, _)| s == or) || self.x11_in_active_workspace(or)
+    }
+
     pub fn visible_output_for_surface(&self, surface: &WlSurface) -> Option<&Output> {
         if let Some(session_lock) = &self.session_lock {
             return session_lock
@@ -5043,8 +5239,7 @@ impl Shell {
                 self.outputs().find(|o| {
                     self.override_redirect_windows.iter().any(|or| {
                         if or.wl_surface().as_ref() == Some(surface) {
-                            or.geometry()
-                                .as_global()
+                            self.override_redirect_rect(or, or.geometry().as_global())
                                 .intersection(o.geometry())
                                 .is_some()
                         } else {
@@ -8734,6 +8929,7 @@ impl Shell {
         }
 
         self.override_redirect_windows.retain(|or| or.alive());
+        self.stream_overrides.retain(|(or, _)| or.alive());
         self.override_redirect_windows
             .iter()
             .for_each(|or| or.refresh());
@@ -9001,6 +9197,24 @@ impl Shell {
         } = self.pending_windows.remove(pos);
 
         self.tag_game_surface(&window);
+        // A placed game's windows open on its stream output, never on a screen first.
+        let streamed = self.stream_output_for(&window);
+        if let Some(stream) = &streamed {
+            // Its stream output shows the game's workspace, whichever one the screens show.
+            let realm = crate::workspace_tag::realm_for(
+                self.client_workspace(&window).as_deref(),
+                &self.active_realm,
+            );
+            self.bind_stream_realm(stream, &realm, &mut workspace_state.update());
+        }
+        let output = match &streamed {
+            Some(stream)
+                if output.is_some() || !(window.has_parent() || layout::is_dialog(&window)) =>
+            {
+                Some(stream.clone())
+            }
+            _ => output,
+        };
         // A window of the game shown around a fixed-size window is drawn where the game put
         // it, through the game's transform (`Workspace::placed_child`).
         let game_child_at = self
@@ -9185,7 +9399,8 @@ impl Shell {
             .game_mode_claims(&window)
             .then(|| self.game_mode.output.clone())
             .flatten()
-            .or_else(|| pending_game.then(|| seat.active_output()));
+            .or_else(|| pending_game.then(|| seat.active_output()))
+            .map(|output| streamed.clone().unwrap_or(output));
         // A desktop launch must stay offscreen until adoption installs its presentation.
         let staging = if pending_game && !self.game_mode.active {
             game_mode_output.as_ref().and_then(|output| {
@@ -9240,20 +9455,29 @@ impl Shell {
                 .then(|| self.game_mode.output.clone())
                 .flatten()
         });
-        let placed_elsewhere = game_mode_output.is_some() || embed_parent_output.is_some();
+        let placed_elsewhere =
+            game_mode_output.is_some() || embed_parent_output.is_some() || streamed.is_some();
         // For embedded windows, use the parent's output; otherwise use fullscreen output or active output
         let mut output = game_mode_output
             .or(output)
             .or(embed_parent_output)
             .or(transient_parent_output)
             .unwrap_or_else(|| seat.active_output());
+        if let Some(stream) = &streamed {
+            output = stream.clone();
+        }
 
         // A window belongs to the workspace its process runs in, on screen or
         // not; mapped into a realm that is not showing, it waits there.
-        let realm = crate::workspace_tag::realm_for(
-            self.client_workspace(&window).as_deref(),
-            &self.active_realm,
-        );
+        // A streamed window's set is bound into the realm on screen, where it is stored.
+        let realm = if streamed.is_some() {
+            self.active_realm.clone()
+        } else {
+            crate::workspace_tag::realm_for(
+                self.client_workspace(&window).as_deref(),
+                &self.active_realm,
+            )
+        };
         if realm != self.active_realm {
             let mut guard = workspace_state.update();
             self.ensure_realm(&realm, &mut guard);
@@ -9269,7 +9493,13 @@ impl Shell {
                 )
             })
             .flatten();
-        let workspace_handle = off_game.or(workspace_handle);
+        let workspace_handle = off_game.or(workspace_handle).filter(|handle| {
+            streamed.as_ref().is_none_or(|stream| {
+                self.workspaces()
+                    .space_for_handle(handle)
+                    .is_some_and(|ws| &ws.output == stream)
+            })
+        });
 
         // this is beyond stupid, just to make the borrow checker happy
         let workspace = if let Some(handle) = workspace_handle.filter(|handle| {
@@ -9847,7 +10077,13 @@ impl Shell {
     }
 
     pub fn map_override_redirect(&mut self, window: X11Surface) {
-        let geo = window.geometry();
+        // A placed game's splash never shows on a screen: it is drawn on its stream output.
+        if let Some(stream) = self.stream_output_for(&CosmicSurface::from(window.clone())) {
+            self.stream_overrides.push((window.clone(), stream));
+        }
+        let geo = self
+            .override_redirect_rect(&window, window.geometry().as_global())
+            .as_logical();
         for (output, overlap) in self.outputs().cloned().filter_map(|o| {
             o.geometry()
                 .as_logical()
@@ -10194,6 +10430,21 @@ impl Shell {
 
                 Ok(None)
             }
+            Some(KeyboardFocusTarget::Fullscreen(surface))
+                if &from_output != to_output
+                    && self.game_mode.active
+                    && self.game_mode.game_surface.as_ref() == Some(&surface) =>
+            {
+                Ok(self.move_game_to_output(
+                    seat,
+                    &surface,
+                    from,
+                    (&from_output, to_output),
+                    direction,
+                    workspace_state,
+                    evlh,
+                ))
+            }
             Some(KeyboardFocusTarget::Fullscreen(surface)) => Ok(self.move_window(
                 Some(seat),
                 &surface,
@@ -10215,6 +10466,52 @@ impl Shell {
             )),
             _ => Ok(None),
         }
+    }
+
+    /// Game mode's game goes to a desktop of its own on `to_output` and shows there, as on
+    /// entry; the output it left shows the desktop game mode was entered from again.
+    #[allow(clippy::too_many_arguments)]
+    fn move_game_to_output(
+        &mut self,
+        seat: &Seat<State>,
+        game: &CosmicSurface,
+        from: WorkspaceHandle,
+        (from_output, to_output): (&Output, &Output),
+        direction: Option<Direction>,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+        evlh: &LoopHandle<'static, State>,
+    ) -> Option<(KeyboardFocusTarget, Point<i32, Global>)> {
+        let shown = self.active_space(to_output).map(|ws| ws.handle);
+        let to = self
+            .workspaces()
+            .spaces_for_output(to_output)
+            .find(|ws| ws.is_empty())
+            .or_else(|| self.workspaces().spaces_for_output(to_output).last())
+            .map(|ws| ws.handle)?;
+        let left_home = self.game_mode.home_workspace.filter(|home| *home != from);
+        let moved = self.move_window(
+            Some(seat),
+            game,
+            &from,
+            &to,
+            true,
+            direction,
+            workspace_state,
+            evlh,
+        );
+        // Leaving game mode returns to what this output showed before the game came.
+        self.game_mode.home_workspace = shown;
+        if let Some(idx) =
+            left_home.and_then(|home| self.workspaces().idx_for_handle(from_output, &home))
+        {
+            let _ = self.activate(
+                from_output,
+                idx,
+                WorkspaceDelta::new_shortcut(),
+                workspace_state,
+            );
+        }
+        moved
     }
 
     #[must_use]
@@ -10434,6 +10731,20 @@ impl Shell {
 
         // Re-evaluate auto-hide — window moved between outputs/workspaces.
         self.refresh_auto_hide();
+
+        if self.game_mode.active && self.game_mode.game_surface.as_ref() == Some(window) {
+            self.game_mode.follow_to(*to, &to_output);
+            self.refresh_game_scaling();
+        }
+        // Moved off its stream output, a game is the screen's again, new windows too.
+        let left_stream = window
+            .pid()
+            .and_then(|pid| self.stream_places.for_pid(pid))
+            .filter(|(_, stream)| *stream != to_output.name())
+            .map(|(unit, _)| unit.to_owned());
+        if let Some(unit) = left_stream {
+            self.stream_places.clear_unit(&unit);
+        }
 
         new_pos.map(|pos| (focus_target, pos))
     }
@@ -13036,11 +13347,15 @@ mod assign_desktop_tests;
 #[cfg(test)]
 mod desktop_choice_tests;
 #[cfg(test)]
+mod game_follow_tests;
+#[cfg(test)]
 mod layer_output_tests;
 #[cfg(test)]
 mod output_return_tests;
 #[cfg(test)]
 mod remove_desktop_tests;
+#[cfg(test)]
+mod stream_realm_tests;
 
 #[cfg(test)]
 mod realm_transition_tests {

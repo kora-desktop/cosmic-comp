@@ -711,6 +711,12 @@ impl GamePresentation {
         }
     }
 
+    /// Drops the frames kept for a crossfade or a missing window: they were drawn for another output.
+    pub fn forget(&self) {
+        *self.last.lock().unwrap() = None;
+        *self.handoff.lock().unwrap() = None;
+    }
+
     pub fn has_backdrop(&self) -> bool {
         self.handoff
             .lock()

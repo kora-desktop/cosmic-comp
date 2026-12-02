@@ -535,7 +535,7 @@ fn allow_any_client() -> bool {
 /// path string can be pointed at an impostor via a symlink or a bind-mount in a
 /// private mount namespace, whereas the identity of the file cannot be forged
 /// without write access to the real binary.
-fn client_binary_allowed(pid: u32) -> bool {
+pub(crate) fn client_binary_allowed(pid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
 
     if allow_any_client() {
@@ -2687,7 +2687,12 @@ impl State {
         let (output, is_fullscreen, relocate_fullscreen) = {
             let shell = self.common.shell.read();
             match shell.game_mode.output.clone() {
-                Some(current) if shell.game_mode.active && current != output => {
+                // A game placed on a stream output stays there; game mode comes to it.
+                Some(current)
+                    if shell.game_mode.active
+                        && current != output
+                        && shell.stream_output_for(&game).is_none() =>
+                {
                     info!(
                         target: GAMING_TARGET,
                         app_id,

@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! `inc.kora.StreamOutput1`: outputs that show on no screen, at a stream client's
+//! size and rate. Each lives as long as the connection that asked for it.
+
+use std::{
+    collections::HashSet,
+    os::fd::AsRawFd,
+    sync::{Mutex, OnceLock},
+};
+
+use calloop::{LoopHandle, channel::Sender};
+use futures_channel::oneshot;
+use futures_executor::ThreadPool;
+use futures_util::StreamExt;
+use tracing::{debug, info, warn};
+
+use crate::{backend::virtual_output::StreamMode, state::State};
+
+pub const NAME: &str = "inc.kora.StreamOutput1";
+pub const PATH: &str = "/inc/kora/StreamOutput1";
+
+pub enum Command {
+    Create {
+        mode: StreamMode,
+        owner: String,
+        reply: oneshot::Sender<String>,
+    },
+    Remove {
+        name: String,
+        owner: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Place {
+        name: String,
+        unit: String,
+        owner: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// The connection left the bus, so its outputs go too.
+    Gone { owner: String },
+}
+
+/// Only what may drive game mode may add outputs: the same allow-list.
+async fn allowed(sender: String) -> bool {
+    let credentials = async {
+        // Not the serving connection: a call on it from here would wait on itself.
+        let conn = zbus::Connection::session().await.ok()?;
+        let proxy = zbus::fdo::DBusProxy::new(&conn).await.ok()?;
+        let name = zbus::names::BusName::try_from(sender).ok()?;
+        proxy.get_connection_credentials(name).await.ok()
+    }
+    .await;
+    let Some(credentials) = credentials else {
+        return false;
+    };
+    // Read through the pidfd when the bus gives one, so a reused pid cannot pass.
+    let pid = match credentials.process_fd() {
+        Some(fd) => std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+            .ok()
+            .and_then(|info| crate::dbus::game_mode::pid_in_fdinfo(&info)),
+        None => credentials.process_id(),
+    };
+    pid.is_some_and(crate::dbus::game_mode::client_binary_allowed)
+}
+
+/// Wait until `owner` has left the bus.
+async fn owner_left(owner: &str) -> zbus::Result<()> {
+    let conn = zbus::Connection::session().await?;
+    let dbus = zbus::fdo::DBusProxy::new(&conn).await?;
+    // Subscribed first, so leaving in between is not missed.
+    let mut changes = dbus
+        .receive_name_owner_changed_with_args(&[(0, owner)])
+        .await?;
+    if !dbus
+        .name_has_owner(zbus::names::BusName::try_from(owner)?)
+        .await?
+    {
+        return Ok(());
+    }
+    while let Some(change) = changes.next().await {
+        if change.args().is_ok_and(|args| args.new_owner.is_none()) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+struct Interface {
+    cmd: Mutex<Sender<Command>>,
+    executor: ThreadPool,
+    watched: Mutex<HashSet<String>>,
+}
+
+impl Interface {
+    async fn allow(
+        &self,
+        header: &zbus::message::Header<'_>,
+        method: &str,
+    ) -> zbus::fdo::Result<String> {
+        let sender = header
+            .sender()
+            .map(ToString::to_string)
+            .ok_or_else(|| zbus::fdo::Error::AuthFailed("no sender".into()))?;
+        let (done, answer) = oneshot::channel();
+        let asked = sender.clone();
+        self.executor.spawn_ok(async move {
+            let _ = done.send(allowed(asked).await);
+        });
+        if answer.await.unwrap_or(false) {
+            Ok(sender)
+        } else {
+            warn!(%sender, "Refused {NAME}.{method} from a client not allowed to drive game mode");
+            Err(zbus::fdo::Error::AccessDenied(format!(
+                "not allowed to call {NAME}"
+            )))
+        }
+    }
+
+    fn send(&self, cmd: Command) -> zbus::fdo::Result<()> {
+        self.cmd
+            .lock()
+            .unwrap()
+            .send(cmd)
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))
+    }
+
+    /// Remove `owner`'s outputs once it leaves the bus; one watch per connection.
+    fn watch(&self, owner: String) {
+        if !self.watched.lock().unwrap().insert(owner.clone()) {
+            return;
+        }
+        let cmd = self.cmd.lock().unwrap().clone();
+        self.executor.spawn_ok(async move {
+            if let Err(err) = owner_left(&owner).await {
+                warn!(%owner, ?err, "Cannot follow a stream client; removing its outputs");
+            }
+            let _ = cmd.send(Command::Gone { owner });
+        });
+    }
+}
+
+#[zbus::interface(name = "inc.kora.StreamOutput1")]
+impl Interface {
+    /// Add an output of `width`x`height` at `refresh_mhz` that shows on no screen,
+    /// removed when the caller's connection closes. Returns its name.
+    async fn create_stream_output(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_mhz: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<String> {
+        let mode =
+            StreamMode::new(width, height, refresh_mhz).map_err(zbus::fdo::Error::InvalidArgs)?;
+        let owner = self.allow(&header, "CreateStreamOutput").await?;
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Create {
+            mode,
+            owner: owner.clone(),
+            reply,
+        })?;
+        let name = answer
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))?;
+        self.watch(owner);
+        Ok(name)
+    }
+
+    /// Open every window of the processes in systemd unit `unit` (a game's scope) on
+    /// this connection's stream output `name`, fullscreen, from now until the output
+    /// goes or the game is moved off it. Call it before the game starts.
+    async fn place_on_stream_output(
+        &self,
+        name: String,
+        unit: String,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        crate::stream_place::valid_unit(&unit).map_err(zbus::fdo::Error::InvalidArgs)?;
+        let owner = self.allow(&header, "PlaceOnStreamOutput").await?;
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Place {
+            name,
+            unit,
+            owner,
+            reply,
+        })?;
+        answer
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))?
+            .map_err(zbus::fdo::Error::InvalidArgs)
+    }
+
+    /// Remove an output this connection added.
+    async fn remove_stream_output(
+        &self,
+        name: String,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let owner = header
+            .sender()
+            .map(ToString::to_string)
+            .ok_or_else(|| zbus::fdo::Error::AuthFailed("no sender".into()))?;
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Remove { name, owner, reply })?;
+        answer
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))?
+            .map_err(zbus::fdo::Error::InvalidArgs)
+    }
+}
+
+/// Kept for the session: dropping it would give the name up.
+static CONNECTION: OnceLock<zbus::Connection> = OnceLock::new();
+
+pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool) {
+    let (tx, rx) = calloop::channel::channel();
+    if let Err(err) = handle.insert_source(rx, |event, _, state| {
+        if let calloop::channel::Event::Msg(cmd) = event {
+            // Adding or removing an output drops elements whose Drop unregisters
+            // loop sources, which cannot happen while this source is dispatched.
+            state
+                .common
+                .event_loop_handle
+                .insert_idle(move |state| state.handle_stream_output(cmd));
+        }
+    }) {
+        warn!(?err, "Failed to register the stream output channel");
+        return;
+    }
+    let interface = Interface {
+        cmd: Mutex::new(tx),
+        executor: executor.clone(),
+        watched: Mutex::new(HashSet::new()),
+    };
+    executor.spawn_ok(async move {
+        let served = async {
+            let conn = zbus::connection::Builder::session()?
+                .serve_at(PATH, interface)?
+                .build()
+                .await?;
+            conn.request_name(NAME).await?;
+            zbus::Result::Ok(conn)
+        };
+        match served.await {
+            Ok(conn) => {
+                let _ = CONNECTION.set(conn);
+                debug!("Serving {NAME}");
+            }
+            Err(err) => warn!(?err, "Failed to serve {NAME}; no stream outputs"),
+        }
+    });
+}
+
+impl State {
+    pub fn handle_stream_output(&mut self, cmd: Command) {
+        match cmd {
+            Command::Create { mode, owner, reply } => {
+                let name = self.create_virtual_output(mode, owner);
+                let _ = reply.send(name);
+            }
+            Command::Remove { name, owner, reply } => {
+                let result = match self.common.virtual_outputs.owner_of(&name) {
+                    Some(o) if o == owner => {
+                        self.remove_virtual_output(&name);
+                        Ok(())
+                    }
+                    _ => Err(format!("no stream output {name} of this connection")),
+                };
+                let _ = reply.send(result);
+            }
+            Command::Place {
+                name,
+                unit,
+                owner,
+                reply,
+            } => {
+                let result = match self.common.virtual_outputs.owner_of(&name) {
+                    Some(o) if o == owner => {
+                        info!(%name, %unit, "windows of the unit open on the stream output");
+                        self.common.shell.write().stream_places.place(&unit, &name);
+                        Ok(())
+                    }
+                    _ => Err(format!("no stream output {name} of this connection")),
+                };
+                let _ = reply.send(result);
+            }
+            Command::Gone { owner } => self.remove_virtual_outputs_of(&owner),
+        }
+    }
+}
