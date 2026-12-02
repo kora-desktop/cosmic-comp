@@ -758,6 +758,11 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
         let focus = self
             .keyboard_focus
             .map(|control| (control, !self.menu_open));
+        let controls = Controls {
+            focus,
+            menu_open: self.menu_open,
+            fullscreen: self.fullscreen,
+        };
         let (name, selection) = self.identity();
         let name = name.to_owned();
         let selection = selection.map(str::to_owned);
@@ -766,12 +771,15 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             bytes: icons::APP_WINDOW.bytes,
             symbolic: true,
         });
-        let mark = app_mark(
-            &app_icon,
-            theme.spacing_5(),
-            integrated_mark_tone(self.app_identity, theme),
-            Some(theme.icon_stroke()),
-        );
+        let mark = match self.app_identity.filter(|_| kora::draws(theme)) {
+            Some(identity) => kora::app_mark(identity, theme.spacing_5(), theme),
+            None => app_mark(
+                &app_icon,
+                theme.spacing_5(),
+                integrated_mark_tone(self.app_identity, theme),
+                Some(theme.icon_stroke()),
+            ),
+        };
         // At the narrowest tier a live run takes the glyph as its status action.
         let glyph = match self.run.as_ref().filter(|_| tier == 4) {
             Some((run, message)) => ringed(
@@ -881,15 +889,14 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             .clone()
             .filter(|_| self.shows(HaloControl::NewWindow))
         {
-            let button = halo_button(
+            optional = optional.push(window_control(
+                HaloControl::NewWindow,
                 icons::PLUS,
-                Some(message),
+                message,
                 fl!("halo-new-window", app = name.as_str()),
-                HaloButtonRole::Window,
-                self.menu_open,
+                controls,
                 theme,
-            );
-            optional = optional.push(ringed(focus, HaloControl::NewWindow, button, theme));
+            ));
             any_optional = true;
         }
 
@@ -933,13 +940,9 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             ),
         ] {
             if let Some(message) = message.filter(|_| self.shows(control)) {
-                let role = if control == HaloControl::Close {
-                    HaloButtonRole::Close
-                } else {
-                    HaloButtonRole::Window
-                };
-                let button = halo_button(icon, Some(message), label, role, self.menu_open, theme);
-                actions = actions.push(ringed(focus, control, button, theme));
+                actions = actions.push(window_control(
+                    control, icon, message, label, controls, theme,
+                ));
             }
         }
 
@@ -1012,13 +1015,22 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
         let focus = self
             .keyboard_focus
             .map(|control| (control, !(self.menu_open || self.commands_open)));
-        let glyph = halo_glyph(
-            app_mark(
+        let controls = Controls {
+            focus,
+            menu_open: self.menu_open,
+            fullscreen: self.fullscreen,
+        };
+        let mark = match self.app_identity.filter(|_| kora::draws(theme)) {
+            Some(identity) => kora::app_mark(identity, metrics.glyph_icon_size, theme),
+            None => app_mark(
                 &app_icon,
                 metrics.glyph_icon_size,
                 theme.halo_accent(),
                 Some(theme.icon_stroke_emphasis()),
             ),
+        };
+        let glyph = halo_glyph(
+            mark,
             self.on_commands.clone(),
             self.commands_open,
             self.menu_open || self.commands_open,
@@ -1148,15 +1160,14 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             .clone()
             .filter(|_| self.shows(HaloControl::NewWindow))
         {
-            let button = halo_button(
+            trailing = trailing.push(window_control(
+                HaloControl::NewWindow,
                 icons::PLUS,
-                Some(message),
+                message,
                 fl!("halo-new-window", app = name.as_str()),
-                HaloButtonRole::Window,
-                self.menu_open,
+                controls,
                 theme,
-            );
-            trailing = trailing.push(ringed(focus, HaloControl::NewWindow, button, theme));
+            ));
         }
         header = header.trailing(trailing);
 
@@ -1192,27 +1203,20 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             ),
         ] {
             if let Some(message) = message.filter(|_| self.shows(control)) {
-                let button = halo_button(
-                    icon,
-                    Some(message),
-                    label,
-                    HaloButtonRole::Window,
-                    self.menu_open,
-                    theme,
-                );
-                actions = actions.push(ringed(focus, control, button, theme));
+                actions = actions.push(window_control(
+                    control, icon, message, label, controls, theme,
+                ));
             }
         }
         if let Some(message) = self.on_close.clone() {
-            let button = halo_button(
+            actions = actions.push(window_control(
+                HaloControl::Close,
                 icons::X,
-                Some(message),
+                message,
                 fl!("halo-close"),
-                HaloButtonRole::Close,
-                self.menu_open,
+                controls,
                 theme,
-            );
-            actions = actions.push(ringed(focus, HaloControl::Close, button, theme));
+            ));
         }
         header = header.action_buttons(actions);
 
@@ -1356,11 +1360,19 @@ fn halo_glyph<'a, Message: Clone + 'static>(
     if let Some(state) = status {
         // The prototype's `.kora-halo__sdot`: 6px, 1px outside the glyph's corner.
         let dot = run_dot(state, HALO_STATUS_DOT_PX, theme);
+        // The set's mark sits centred in a 14px slot hung 2px past the glyph's corner.
+        let (x, y) = if kora::draws(theme) {
+            let center = KORA_STATUS_SLOT_PX / 2.0 - 2.0;
+            (
+                size - center - kora::WORK_DOT_PX / 2.0,
+                center - kora::WORK_DOT_PX / 2.0,
+            )
+        } else {
+            (size - HALO_STATUS_DOT_PX + 1.0, -1.0)
+        };
         content = container(iced_widget::stack![
             content.width(Length::Fill).height(Length::Fill),
-            iced_widget::pin(dot)
-                .x(size - HALO_STATUS_DOT_PX + 1.0)
-                .y(-1.0),
+            iced_widget::pin(dot).x(x).y(y),
         ]);
     }
     let Some(message) = on_press else {
@@ -1440,8 +1452,21 @@ fn halo_chip<'a, Message: Clone + 'static>(
     theme: &'a CompTheme,
 ) -> Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> {
     let size = header_control_metrics(&**theme).control_size;
-    let color = run_color(run.state, theme);
+    let kora = kora::draws(theme);
+    // The set's chip reads in the text colour; its dot carries the state.
+    let color = if kora {
+        theme.text_primary()
+    } else {
+        run_color(run.state, theme)
+    };
     let dot = run_dot(run.state, HALO_CHIP_DOT_PX, theme);
+    let dot: Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> = if kora {
+        container(dot)
+            .center(Length::Fixed(KORA_STATUS_SLOT_PX))
+            .into()
+    } else {
+        dot
+    };
     let content: Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> = if bare {
         container(dot).center(Length::Fixed(size)).into()
     } else {
@@ -1485,11 +1510,14 @@ fn run_color(state: RunState, theme: &CompTheme) -> iced_core::Color {
 }
 
 /// A queued run's dot holds still: nothing is being spent on it yet.
-fn run_dot(
+fn run_dot<'a, Message: 'a>(
     state: RunState,
     diameter: f32,
     theme: &CompTheme,
-) -> crate::utils::iced::pulse::PulsingDot {
+) -> Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> {
+    if kora::draws(theme) {
+        return kora::work_dot(state, theme);
+    }
     crate::utils::iced::pulse::PulsingDot::new(
         diameter,
         run_color(state, theme),
@@ -1498,11 +1526,14 @@ fn run_dot(
     )
     .period(HALO_RUN_PULSE)
     .still(theme.reduced_motion || state == RunState::Queued)
+    .into()
 }
 
 const HALO_CHIP_DOT_PX: f32 = 4.0;
 const HALO_CHIP_GAP: f32 = 5.0;
 const HALO_STATUS_DOT_PX: f32 = 6.0;
+/// The set's run marks are drawn in a 14px glyph slot.
+const KORA_STATUS_SLOT_PX: f32 = 14.0;
 const HALO_RUN_PULSE: std::time::Duration = std::time::Duration::from_millis(1800);
 
 /// The glyph's hover ring, from the design's `1.5px` at 50% accent.
@@ -1520,6 +1551,43 @@ enum HaloButtonRole {
     },
     Window,
     Close,
+}
+
+/// What every window control in one header shares.
+#[derive(Clone, Copy)]
+struct Controls {
+    /// The focused control, and whether its ring shows.
+    focus: Option<(HaloControl, bool)>,
+    menu_open: bool,
+    fullscreen: bool,
+}
+
+/// A window control in the theme's set: Kora's artwork where it has a cut, else the Lucide glyph.
+fn window_control<'a, Message: Clone + 'static>(
+    control: HaloControl,
+    icon: icetron_p::icetron_themes::Icon,
+    message: Message,
+    label: String,
+    controls: Controls,
+    theme: &'a CompTheme,
+) -> Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> {
+    let close = control == HaloControl::Close;
+    if !kora::draws(theme) {
+        let role = if close {
+            HaloButtonRole::Close
+        } else {
+            HaloButtonRole::Window
+        };
+        let button = halo_button(icon, Some(message), label, role, controls.menu_open, theme);
+        return ringed(controls.focus, control, button, theme);
+    }
+    let glyph = kora::control_art(control, controls.fullscreen)
+        .map_or(kora::ControlGlyph::Line(icon), kora::ControlGlyph::Art);
+    let focused = controls
+        .focus
+        .is_some_and(|(focused, shown)| shown && focused == control);
+    let button = kora::control_button(glyph, Some(message), close, focused, theme);
+    control_tooltip(button, label, controls.menu_open, theme)
 }
 
 fn halo_button<'a, Message: Clone + 'static>(
@@ -1601,6 +1669,15 @@ fn halo_button<'a, Message: Clone + 'static>(
                 ..Default::default()
             }
         });
+    control_tooltip(button, label, menu_open, theme)
+}
+
+fn control_tooltip<'a, Message: Clone + 'static>(
+    button: impl Into<Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer>>,
+    label: impl ToString,
+    menu_open: bool,
+    theme: &'a CompTheme,
+) -> Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> {
     animated_tooltip(button, label, &**theme)
         .position(tooltip::Position::Bottom)
         .enabled(!menu_open)
@@ -1669,6 +1746,7 @@ pub(crate) fn hidden_files(on: bool) -> Vec<TrayEntry<()>> {
     }]
 }
 
+mod kora;
 #[cfg(test)]
 mod snapshot_tests;
 
