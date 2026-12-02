@@ -750,6 +750,23 @@ mod tests {
         assert_eq!(only, 1.0);
     }
 
+    // Logical places are whole, so at 150% the stream starts at 1707 (the screen's rounded width)
+    // and X, which scales that to pixels, puts it at 2561 beside a 2560 wide screen. Never worse.
+    #[test]
+    fn x_sees_a_stream_output_at_most_a_pixel_from_the_screen_edge() {
+        let mode = StreamMode::new(2400, 1080, 120_000).unwrap();
+        for step in 0..=40 {
+            let scale = 1.0 + f64::from(step) * 0.05;
+            let screen = screen_at(scale);
+            let stream = new_output("VIRTUAL-1", mode, (0, 0), scale);
+            place_virtual_outputs([&screen, &stream]);
+            let logical_edge = screen.geometry().loc.x + screen.geometry().size.w;
+            assert_eq!(stream.current_location().x, logical_edge, "scale {scale}");
+            let in_x = (f64::from(stream.current_location().x) * scale).round() as i32;
+            assert!((in_x - 2560).abs() <= 1, "scale {scale}: X at {in_x}");
+        }
+    }
+
     // A laptop screen going from 150% to 100% grew from 1707 to 2560 wide, over the stream.
     #[test]
     fn a_screen_that_grows_or_arrives_never_overlaps_a_stream_output() {
