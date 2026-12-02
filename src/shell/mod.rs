@@ -544,6 +544,11 @@ impl GameMode {
             self.presentation.forget();
             // The render size it was told was the old output's.
             self.spoof_requested = None;
+            // Routing keys a workspace's sessions by output: a game started on the old one
+            // must get a session of its own, not this one.
+            if self.session_output.is_some() {
+                self.session_output = Some(output.name());
+            }
         }
     }
 }

@@ -81,6 +81,19 @@ fn game_mode_follows_its_game_to_another_output() {
     });
 }
 
+/// A game started later on the output it left would otherwise take over its session.
+#[test]
+fn the_session_moves_with_its_game_to_the_new_output() {
+    with_two_outputs(|stream, on_stream, screen, on_screen| {
+        let mut game_mode = playing_on(on_screen.workspaces[0].handle, screen);
+        game_mode.session_output = Some(screen.name());
+
+        game_mode.follow_to(on_stream.workspaces[0].handle, stream);
+
+        assert_eq!(game_mode.session_output, Some(stream.name()));
+    });
+}
+
 #[test]
 fn another_desktop_on_the_same_output_keeps_the_game_s_frames() {
     with_two_outputs(|stream, on_stream, _, _| {
