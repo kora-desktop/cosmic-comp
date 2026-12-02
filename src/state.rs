@@ -442,6 +442,7 @@ pub struct Common {
     pub toplevel_capture_source_state: ToplevelCaptureSourceState,
     pub image_copy_capture_state: ImageCopyCaptureState,
     pub parked_workspace_captures: ParkedWorkspaceCaptures,
+    pub virtual_outputs: crate::backend::virtual_output::VirtualOutputs,
     pub surface_embed_state: SurfaceEmbedManagerState,
     /// Pending PID-based embed requests waiting for matching toplevels
     pub pending_pid_embeds: std::collections::HashMap<u32, Vec<crate::wayland::protocols::surface_embed::zcosmic_embedded_surface_v1::ZcosmicEmbeddedSurfaceV1>>,
@@ -560,6 +561,9 @@ impl BackendData {
     }
 
     pub fn schedule_render(&mut self, output: &Output) {
+        if crate::backend::virtual_output::schedule_render(output) {
+            return;
+        }
         match self {
             BackendData::Winit(_) => {} // We cannot do this on the winit backend.
             // Winit has a very strict render-loop and skipping frames breaks atleast the wayland winit-backend.
@@ -996,6 +1000,7 @@ impl State {
         crate::dbus::display_grants::init(&handle, &async_executor);
         crate::dbus::runs::init(&handle, &async_executor);
         crate::dbus::window_places::init(&handle, &async_executor);
+        crate::dbus::stream_output::init(&handle, &async_executor);
         let speech_to_text =
             crate::dbus::speech_to_text::SpeechToText::init(&handle, &async_executor);
         // Share the frame-time slot so the KMS surface thread (via Shell) can feed
@@ -1070,6 +1075,7 @@ impl State {
                 toplevel_capture_source_state,
                 image_copy_capture_state,
                 parked_workspace_captures: ParkedWorkspaceCaptures::default(),
+                virtual_outputs: Default::default(),
                 surface_embed_state,
                 pending_pid_embeds: std::collections::HashMap::new(),
                 embedded_surfaces: std::collections::HashMap::new(),

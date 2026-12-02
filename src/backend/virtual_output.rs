@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Outputs with no connector, for streaming at a remote screen's size and rate.
+//!
+//! One shows on no screen: it ticks on its own timer and is drawn only into the
+//! buffers of the clients capturing it, so it works the same on every backend.
+
+use std::{
+    cell::RefCell,
+    fmt,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+use calloop::{
+    RegistrationToken,
+    timer::{TimeoutAction, Timer},
+};
+use cosmic_comp_config::output::comp::{OutputConfig, OutputState, TransformDef};
+use smithay::{
+    backend::{
+        allocator::{Buffer as _, Fourcc},
+        renderer::{
+            damage::OutputDamageTracker,
+            element::{RenderElement, RenderElementStates},
+        },
+    },
+    desktop::{layer_map_for_output, utils::OutputPresentationFeedback},
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+    reexports::{
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
+        wayland_server::backend::GlobalId,
+    },
+    utils::{Monotonic, Time, Transform},
+    wayland::{
+        dmabuf::get_dmabuf,
+        image_copy_capture::{CaptureFailureReason, Frame, SessionRef},
+        presentation::Refresh,
+    },
+};
+use tracing::{debug, info, warn};
+
+use crate::{
+    backend::{
+        kms::Timings,
+        render::{
+            CursorMode, GlMultiRenderer, RendererRef,
+            capture_exclusion::CapturePass,
+            element::{AsGlowRenderer, CosmicElement},
+            output_elements,
+        },
+    },
+    shell::{CosmicMappedRenderElement, WorkspaceRenderElement},
+    state::{BackendData, Common, KmsNodes, State},
+    utils::{global::remove_global_with_timer, prelude::OutputExt},
+    wayland::handlers::image_copy_capture::{FrameHolder, render_output_capture},
+};
+
+const NAME_PREFIX: &str = "VIRTUAL-";
+
+/// Kept in a virtual output's user data, where any backend's render request finds it.
+#[derive(Debug, Default)]
+struct VirtualMarker {
+    dirty: AtomicBool,
+}
+
+pub fn is_virtual(output: &Output) -> bool {
+    output.user_data().get::<VirtualMarker>().is_some()
+}
+
+/// Has a virtual output draw at its next tick; false for any other output.
+pub fn schedule_render(output: &Output) -> bool {
+    match output.user_data().get::<VirtualMarker>() {
+        Some(marker) => {
+            marker.dirty.store(true, Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The size and rate a stream client asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+}
+
+impl StreamMode {
+    const MAX_SIDE: u32 = 8192;
+    // A tick must come within a second for the frame clock.
+    const MIN_REFRESH_MHZ: u32 = 2_000;
+    const MAX_REFRESH_MHZ: u32 = 500_000;
+
+    pub fn new(width: u32, height: u32, refresh_mhz: u32) -> Result<Self, String> {
+        if !(1..=Self::MAX_SIDE).contains(&width) || !(1..=Self::MAX_SIDE).contains(&height) {
+            return Err(format!(
+                "size {width}x{height} is outside 1x1 to {0}x{0}",
+                Self::MAX_SIDE
+            ));
+        }
+        if !(Self::MIN_REFRESH_MHZ..=Self::MAX_REFRESH_MHZ).contains(&refresh_mhz) {
+            return Err(format!(
+                "refresh {refresh_mhz} mHz is outside {} to {} mHz",
+                Self::MIN_REFRESH_MHZ,
+                Self::MAX_REFRESH_MHZ
+            ));
+        }
+        Ok(StreamMode {
+            width,
+            height,
+            refresh_mhz,
+        })
+    }
+
+    pub fn interval(&self) -> Duration {
+        Duration::from_nanos(1_000_000_000_000 / u64::from(self.refresh_mhz))
+    }
+}
+
+/// The deadline after `deadline` on its grid of `interval`s that is still ahead of `now`.
+fn next_deadline(deadline: Duration, interval: Duration, now: Duration) -> Duration {
+    let next = deadline + interval;
+    if next > now {
+        return next;
+    }
+    let missed = (now - deadline).as_nanos() / interval.as_nanos();
+    deadline + interval * (missed as u32 + 1)
+}
+
+struct VirtualOutput {
+    output: Output,
+    /// The D-Bus connection that asked for it; it goes when that one does.
+    owner: String,
+    global: GlobalId,
+    timer: RegistrationToken,
+    timings: Timings,
+    damage_tracker: OutputDamageTracker,
+    deadline: Duration,
+    sequence: u64,
+    feedback: Option<OutputPresentationFeedback>,
+}
+
+#[derive(Default)]
+pub struct VirtualOutputs {
+    outputs: Vec<VirtualOutput>,
+    next_id: u32,
+}
+
+impl fmt::Debug for VirtualOutputs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.outputs.iter().map(|v| (v.output.name(), &v.owner)))
+            .finish()
+    }
+}
+
+impl VirtualOutputs {
+    fn take(&mut self, name: &str) -> Option<VirtualOutput> {
+        let index = self.outputs.iter().position(|v| v.output.name() == name)?;
+        Some(self.outputs.swap_remove(index))
+    }
+
+    pub fn owner_of(&self, name: &str) -> Option<&str> {
+        self.outputs
+            .iter()
+            .find(|v| v.output.name() == name)
+            .map(|v| v.owner.as_str())
+    }
+
+    pub fn owned_by(&self, owner: &str) -> Vec<String> {
+        self.outputs
+            .iter()
+            .filter(|v| v.owner == owner)
+            .map(|v| v.output.name())
+            .collect()
+    }
+}
+
+fn new_output(name: &str, mode: StreamMode, position: (i32, i32)) -> Output {
+    let output = Output::new(
+        name.to_string(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "COSMIC".to_string(),
+            model: "Stream".to_string(),
+            serial_number: name.to_string(),
+        },
+    );
+    let size = (mode.width as i32, mode.height as i32);
+    let wl_mode = Mode {
+        size: size.into(),
+        refresh: mode.refresh_mhz as i32,
+    };
+    output.add_mode(wl_mode);
+    output.set_preferred(wl_mode);
+    output.change_current_state(
+        Some(wl_mode),
+        Some(Transform::Normal),
+        Some(Scale::Integer(1)),
+        Some(position.into()),
+    );
+    output.user_data().insert_if_missing(VirtualMarker::default);
+    output.user_data().insert_if_missing(|| {
+        RefCell::new(OutputConfig {
+            mode: (size, Some(mode.refresh_mhz)),
+            transform: TransformDef::Normal,
+            position: (position.0.max(0) as u32, position.1.max(0) as u32),
+            scale: 1.0,
+            enabled: OutputState::Enabled,
+            ..Default::default()
+        })
+    });
+    output
+}
+
+impl State {
+    /// Add an output that shows on no screen, owned by the D-Bus connection `owner`.
+    pub fn create_virtual_output(&mut self, mode: StreamMode, owner: String) -> String {
+        let virtuals = &mut self.common.virtual_outputs;
+        virtuals.next_id += 1;
+        let name = format!("{NAME_PREFIX}{}", virtuals.next_id);
+
+        // Right of everything, so it overlaps no screen.
+        let x = self
+            .common
+            .shell
+            .read()
+            .outputs()
+            .map(|o| {
+                let geometry = o.geometry();
+                geometry.loc.x + geometry.size.w
+            })
+            .max()
+            .unwrap_or(0);
+        let output = new_output(&name, mode, (x, 0));
+        // Its own global rather than an output-configuration head: settings must not save it.
+        let global = output.create_global::<State>(&self.common.display_handle);
+        self.common.add_output(&output);
+        layer_map_for_output(&output).arrange();
+
+        let interval = mode.interval();
+        let deadline = Duration::from(self.common.clock.now()) + interval;
+        let tick_name = name.clone();
+        let timer = self
+            .common
+            .event_loop_handle
+            .insert_source(Timer::from_duration(interval), move |_, _, state| {
+                state.tick_virtual_output(&tick_name)
+            })
+            .expect("a timer source can always be added");
+
+        self.common.virtual_outputs.outputs.push(VirtualOutput {
+            output: output.clone(),
+            owner,
+            global,
+            timer,
+            timings: Timings::fixed(interval),
+            damage_tracker: OutputDamageTracker::from_output(&output),
+            deadline,
+            sequence: 0,
+            feedback: None,
+        });
+        info!(
+            %name,
+            width = mode.width,
+            height = mode.height,
+            refresh_mhz = mode.refresh_mhz,
+            "virtual output created"
+        );
+        name
+    }
+
+    /// Remove a virtual output; its windows move to a remaining output.
+    pub fn remove_virtual_output(&mut self, name: &str) -> bool {
+        let Some(virt) = self.common.virtual_outputs.take(name) else {
+            return false;
+        };
+        self.common.event_loop_handle.remove(virt.timer);
+        for (_, frame) in virt.output.take_pending_frames() {
+            frame.fail(CaptureFailureReason::Stopped);
+        }
+        self.common.remove_output(&virt.output);
+        remove_global_with_timer::<State>(
+            &self.common.display_handle,
+            &self.common.event_loop_handle,
+            virt.global,
+        );
+        self.keep_pointers_on_outputs();
+        let outputs = self
+            .common
+            .shell
+            .read()
+            .outputs()
+            .cloned()
+            .collect::<Vec<_>>();
+        for output in &outputs {
+            self.backend.schedule_render(output);
+        }
+        info!(%name, "virtual output removed");
+        true
+    }
+
+    /// Remove every virtual output `owner` made, once it left the bus.
+    pub fn remove_virtual_outputs_of(&mut self, owner: &str) {
+        for name in self.common.virtual_outputs.owned_by(owner) {
+            self.remove_virtual_output(&name);
+        }
+    }
+
+    /// One refresh of a virtual output: what was drawn last tick counts as shown now,
+    /// as at a vblank, then frame callbacks go out and pending captures are drawn.
+    fn tick_virtual_output(&mut self, name: &str) -> TimeoutAction {
+        let Some(mut virt) = self.common.virtual_outputs.take(name) else {
+            return TimeoutAction::Drop;
+        };
+        let output = virt.output.clone();
+        let deadline = virt.deadline;
+        let interval = virt.timings.refresh_interval();
+
+        if virt.timings.pending_frame.is_some() {
+            virt.timings.presented(Time::from(deadline));
+            if let Some(mut feedback) = virt.feedback.take() {
+                feedback.presented::<Time<Monotonic>, Monotonic>(
+                    Time::from(deadline),
+                    Refresh::Fixed(interval),
+                    virt.sequence,
+                    wp_presentation_feedback::Kind::Vsync,
+                );
+            }
+        }
+        virt.sequence += 1;
+        self.common
+            .send_frames(&output, Some(virt.sequence as usize));
+
+        let frames = output.take_pending_frames();
+        let dirty = output
+            .user_data()
+            .get::<VirtualMarker>()
+            .is_some_and(|marker| marker.dirty.swap(false, Ordering::Relaxed));
+        if !frames.is_empty() || dirty {
+            virt.timings.start_render(&self.common.clock);
+            match draw(&mut self.backend, &self.common, &mut virt, frames) {
+                Some(states) => {
+                    self.common.update_primary_output(&output, &states);
+                    self.common.send_dmabuf_feedback(&output, &states, |_| None);
+                    virt.feedback = Some(
+                        self.common
+                            .shell
+                            .read()
+                            .take_presentation_feedback(&output, &states),
+                    );
+                    virt.timings.submitted_for_presentation(&self.common.clock);
+                }
+                None => virt.timings.discard_current_frame(),
+            }
+        }
+        if virt.sequence.is_multiple_of(600) {
+            debug!(%name, fps = virt.timings.avg_fps(), "virtual output frame rate");
+        }
+
+        let now = Duration::from(self.common.clock.now());
+        virt.deadline = next_deadline(deadline, interval, now);
+        let wait = virt.deadline - now;
+        self.common.virtual_outputs.outputs.push(virt);
+        TimeoutAction::ToDuration(wait)
+    }
+}
+
+/// Collect the output's elements once and draw them straight into each pending
+/// capture buffer; the states say which surfaces were shown.
+fn draw(
+    backend: &mut BackendData,
+    common: &Common,
+    virt: &mut VirtualOutput,
+    frames: Vec<(SessionRef, Frame)>,
+) -> Option<RenderElementStates> {
+    let target = frames
+        .first()
+        .and_then(|(_, frame)| get_dmabuf(&frame.buffer()).ok().cloned());
+    let renderer = backend.offscreen_renderer(|kms| {
+        let render_node = (*kms.primary_node.read().unwrap())?;
+        Some(KmsNodes {
+            render_node,
+            target_node: target
+                .as_ref()
+                .and_then(|dmabuf| dmabuf.node())
+                .unwrap_or(render_node),
+            copy_format: target
+                .as_ref()
+                .map(|dmabuf| dmabuf.format().code)
+                .unwrap_or(Fourcc::Abgr8888),
+        })
+    });
+    match renderer {
+        Ok(RendererRef::Glow(renderer)) => draw_with(renderer, common, virt, frames),
+        Ok(RendererRef::GlMulti(mut renderer)) => {
+            draw_with::<GlMultiRenderer<'_>>(&mut renderer, common, virt, frames)
+        }
+        Err(err) => {
+            warn!(?err, "No renderer for a virtual output");
+            for (_, frame) in frames {
+                frame.fail(CaptureFailureReason::Unknown);
+            }
+            None
+        }
+    }
+}
+
+fn draw_with<R>(
+    renderer: &mut R,
+    common: &Common,
+    virt: &mut VirtualOutput,
+    frames: Vec<(SessionRef, Frame)>,
+) -> Option<RenderElementStates>
+where
+    R: AsGlowRenderer,
+    R::TextureId: Send + Clone + 'static,
+    CosmicElement<R>: RenderElement<R>,
+    CosmicMappedRenderElement<R>: RenderElement<R>,
+    WorkspaceRenderElement<R>: RenderElement<R>,
+{
+    let output = &virt.output;
+    // Everything it shows is a capture, so surfaces left out of captures never are.
+    let elements = {
+        let _capture = CapturePass::begin();
+        output_elements(
+            None,
+            renderer,
+            &common.shell,
+            common.clock.now(),
+            output,
+            CursorMode::All,
+            None,
+            None,
+        )
+    };
+    let elements = match elements {
+        Ok(elements) => elements,
+        Err(err) => {
+            warn!(?err, "Failed to collect a virtual output's elements");
+            for (_, frame) in frames {
+                frame.fail(CaptureFailureReason::Unknown);
+            }
+            return None;
+        }
+    };
+    virt.timings.elements_done(&common.clock);
+    let states = match virt.damage_tracker.damage_output(1, &elements) {
+        Ok((_, states)) => states,
+        Err(err) => {
+            warn!(?err, "A virtual output lost its mode");
+            for (_, frame) in frames {
+                frame.fail(CaptureFailureReason::Unknown);
+            }
+            return None;
+        }
+    };
+
+    let transform = output.current_transform();
+    for (session, frame) in frames {
+        match render_output_capture(renderer, &session, frame, transform, &elements) {
+            Ok(Some(pending)) => pending.send_success_when_ready(
+                transform,
+                &common.event_loop_handle,
+                common.clock.now(),
+            ),
+            Ok(None) => {}
+            Err(err) => warn!(?err, "Failed to draw a virtual output's capture"),
+        }
+    }
+    virt.timings.draw_done(&common.clock);
+    Some(states)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mode_is_refused_outside_what_the_clock_and_renderer_take() {
+        assert!(StreamMode::new(2400, 1080, 120_000).is_ok());
+        assert!(StreamMode::new(0, 1080, 120_000).is_err());
+        assert!(StreamMode::new(2400, 9000, 120_000).is_err());
+        assert!(StreamMode::new(2400, 1080, 1_000).is_err());
+        assert!(StreamMode::new(2400, 1080, 600_000).is_err());
+    }
+
+    #[test]
+    fn a_120_hz_mode_ticks_every_8_3_ms() {
+        let mode = StreamMode::new(2400, 1080, 120_000).unwrap();
+        assert_eq!(mode.interval(), Duration::from_nanos(8_333_333));
+    }
+
+    #[test]
+    fn a_late_tick_keeps_to_the_grid_and_skips_missed_slots() {
+        let ms = Duration::from_millis;
+        assert_eq!(next_deadline(ms(100), ms(10), ms(101)), ms(110));
+        assert_eq!(next_deadline(ms(100), ms(10), ms(110)), ms(120));
+        assert_eq!(next_deadline(ms(100), ms(10), ms(135)), ms(140));
+    }
+
+    #[test]
+    fn only_a_virtual_output_takes_its_render_request() {
+        let mode = StreamMode::new(640, 480, 60_000).unwrap();
+        let virt = new_output("VIRTUAL-1", mode, (1920, 0));
+        assert!(is_virtual(&virt));
+        assert!(schedule_render(&virt));
+        let marker = virt.user_data().get::<VirtualMarker>().unwrap();
+        assert!(marker.dirty.load(Ordering::Relaxed));
+
+        let screen = Output::new(
+            "DP-1".into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: String::new(),
+                model: String::new(),
+                serial_number: String::new(),
+            },
+        );
+        assert!(!is_virtual(&screen));
+        assert!(!schedule_render(&screen));
+    }
+
+    #[test]
+    fn a_virtual_output_carries_the_asked_mode() {
+        let mode = StreamMode::new(2400, 1080, 120_000).unwrap();
+        let output = new_output("VIRTUAL-1", mode, (1920, 0));
+        let current = output.current_mode().unwrap();
+        assert_eq!(current.size, (2400, 1080).into());
+        assert_eq!(current.refresh, 120_000);
+        assert_eq!(output.current_location(), (1920, 0).into());
+        assert_eq!(output.config().mode, ((2400, 1080), Some(120_000)));
+    }
+}
