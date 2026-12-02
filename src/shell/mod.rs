@@ -528,6 +528,21 @@ pub struct GameMode {
     pub diagnostic_at: Option<Instant>,
 }
 
+impl GameMode {
+    /// Moves the session with its game to `workspace` on `output`. Left behind, the old
+    /// desktop would still draw as the game's, showing its last frame as "missing".
+    pub fn follow_to(&mut self, workspace: WorkspaceHandle, output: &Output) {
+        let new_output = self.output.as_ref() != Some(output);
+        self.workspace = Some(workspace);
+        if new_output {
+            self.output = Some(output.clone());
+            self.presentation.forget();
+            // The render size it was told was the old output's.
+            self.spoof_requested = None;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Shell {
     /// Private on purpose. A *realm* — the user-facing "workspace", the vertical
@@ -9948,6 +9963,21 @@ impl Shell {
 
                 Ok(None)
             }
+            Some(KeyboardFocusTarget::Fullscreen(surface))
+                if &from_output != to_output
+                    && self.game_mode.active
+                    && self.game_mode.game_surface.as_ref() == Some(&surface) =>
+            {
+                Ok(self.move_game_to_output(
+                    seat,
+                    &surface,
+                    from,
+                    (&from_output, to_output),
+                    direction,
+                    workspace_state,
+                    evlh,
+                ))
+            }
             Some(KeyboardFocusTarget::Fullscreen(surface)) => Ok(self.move_window(
                 Some(seat),
                 &surface,
@@ -9969,6 +9999,52 @@ impl Shell {
             )),
             _ => Ok(None),
         }
+    }
+
+    /// Game mode's game goes to a desktop of its own on `to_output` and shows there, as on
+    /// entry; the output it left shows the desktop game mode was entered from again.
+    #[allow(clippy::too_many_arguments)]
+    fn move_game_to_output(
+        &mut self,
+        seat: &Seat<State>,
+        game: &CosmicSurface,
+        from: WorkspaceHandle,
+        (from_output, to_output): (&Output, &Output),
+        direction: Option<Direction>,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+        evlh: &LoopHandle<'static, State>,
+    ) -> Option<(KeyboardFocusTarget, Point<i32, Global>)> {
+        let shown = self.active_space(to_output).map(|ws| ws.handle);
+        let to = self
+            .workspaces()
+            .spaces_for_output(to_output)
+            .find(|ws| ws.is_empty())
+            .or_else(|| self.workspaces().spaces_for_output(to_output).last())
+            .map(|ws| ws.handle)?;
+        let left_home = self.game_mode.home_workspace.filter(|home| *home != from);
+        let moved = self.move_window(
+            Some(seat),
+            game,
+            &from,
+            &to,
+            true,
+            direction,
+            workspace_state,
+            evlh,
+        );
+        // Leaving game mode returns to what this output showed before the game came.
+        self.game_mode.home_workspace = shown;
+        if let Some(idx) =
+            left_home.and_then(|home| self.workspaces().idx_for_handle(from_output, &home))
+        {
+            let _ = self.activate(
+                from_output,
+                idx,
+                WorkspaceDelta::new_shortcut(),
+                workspace_state,
+            );
+        }
+        moved
     }
 
     #[must_use]
@@ -10188,6 +10264,11 @@ impl Shell {
 
         // Re-evaluate auto-hide — window moved between outputs/workspaces.
         self.refresh_auto_hide();
+
+        if self.game_mode.active && self.game_mode.game_surface.as_ref() == Some(window) {
+            self.game_mode.follow_to(*to, &to_output);
+            self.refresh_game_scaling();
+        }
 
         new_pos.map(|pos| (focus_target, pos))
     }
@@ -12789,6 +12870,8 @@ mod fullscreen_desktop_tests;
 mod assign_desktop_tests;
 #[cfg(test)]
 mod desktop_choice_tests;
+#[cfg(test)]
+mod game_follow_tests;
 #[cfg(test)]
 mod layer_output_tests;
 #[cfg(test)]
