@@ -185,7 +185,8 @@ fn game_popup(
     windows: &[Placement],
     or: &X11Surface,
 ) -> Option<Placement> {
-    (game_override_role(view.base, shell.game_mode.app_id, or) == OverrideRole::Game
+    let app_id = shell.game_mode_for(workspace.output()).app_id;
+    (game_override_role(view.base, app_id, or) == OverrideRole::Game
         && shell.override_redirect_shown(or))
     .then(|| {
         let rect = shell.override_redirect_rect(or, or.last_configure().as_global());
@@ -261,6 +262,8 @@ fn render_input_order_internal<R: 'static>(
     element_filter: ElementFilter,
     mut callback: impl FnMut(Stage) -> ControlFlow<Result<R, OutputNoMode>, ()>,
 ) -> ControlFlow<Result<R, OutputNoMode>, ()> {
+    // Each output draws the game session it shows.
+    let gm = shell.game_mode_for(output);
     // Create home visibility context once for all layer surface filtering.
     // Relative to the realm being drawn: a preview of another workspace
     // must show that workspace's own layer surfaces, not the active one's.
@@ -271,36 +274,37 @@ fn render_input_order_internal<R: 'static>(
 
     // Ownership survives fullscreen animations and gaps between client windows.
     // Other desktop workspaces and outputs remain available.
-    let game_mode_exclusive = shell.game_mode.active
-        && shell.game_mode.output.as_ref() == Some(output)
-        && (shell.game_mode.workspace == Some(current.0)
+    let game_mode_exclusive = gm.active
+        && gm.output.as_ref() == Some(output)
+        && (gm.workspace == Some(current.0)
             || shell
                 .workspaces()
                 .sets
                 .get(output)
                 .and_then(|set| set.workspaces.iter().find(|w| w.handle == current.0))
                 .is_some_and(|w| !w.fullscreen_surfaces.is_empty()));
-    if shell.game_mode.active {
+    if gm.active {
         trace!(target: GAMING_TARGET, output = %output.name(), game_mode_exclusive, "gm: exclusivity resolved");
     }
     // Over the launcher the shell's layers behave as over any fullscreen app.
-    let game_owns_screen = game_mode_exclusive && shell.game_mode_shows_game();
+    let game_owns_screen = game_mode_exclusive
+        && crate::shell::edge_reveal::game_mode_shows_game(gm.active, gm.app_id);
     let gaming_crossfade = game_mode_exclusive
-        && shell.game_mode.presentation.has_backdrop()
+        && gm.presentation.has_backdrop()
         && previous
             .as_ref()
             .is_some_and(|(_, _, delta)| matches!(delta, WorkspaceDelta::Crossfade(_)));
 
     // Keep unrelated windows hidden even after the controlled surface unmaps.
-    let game_mode_controlled: Option<GameModeView<'_>> = (shell.game_mode.active
-        && shell.game_mode.output.as_ref() == Some(output))
-    .then_some(shell.game_mode.game_surface.as_ref())
+    let game_mode_controlled: Option<GameModeView<'_>> = (gm.active
+        && gm.output.as_ref() == Some(output))
+    .then_some(gm.game_surface.as_ref())
     .flatten()
-    .filter(|_| shell.game_mode.workspace == Some(current.0))
+    .filter(|_| gm.workspace == Some(current.0))
     .map(|base| GameModeView {
         base,
-        children: &shell.game_mode.children,
-        presentation: Some(&shell.game_mode.presentation),
+        children: &gm.children,
+        presentation: Some(&gm.presentation),
     });
 
     if shell
@@ -590,7 +594,7 @@ fn render_input_order_internal<R: 'static>(
                 let Some(view) = game_mode_controlled else {
                     return Some((or, rect, None));
                 };
-                match game_override_role(view.base, shell.game_mode.app_id, or) {
+                match game_override_role(view.base, gm.app_id, or) {
                     OverrideRole::Unrelated => None,
                     OverrideRole::Overlay => Some((or, rect, None)),
                     // The game's menus and tooltips go with the window they opened from.
@@ -758,30 +762,30 @@ fn render_input_order_internal<R: 'static>(
         // the game. Emitted first (topmost) so it stacks over the game workspace;
         // its own per-pixel alpha lets the game show through the transparent part.
         // Only on the game's own output (game mode is single-output).
-        if shell.game_mode.active
-            && shell.game_mode.overlay_active
-            && shell.game_mode.output.as_ref() == Some(output)
+        if gm.active
+            && gm.overlay_active
+            && gm.output.as_ref() == Some(output)
             // Over the game's own desktop only: switched to another, the user
             // has left it, and its overlay with it.
-            && shell.game_mode.workspace.is_none_or(|ws| ws == current.0)
-            && let Some(surface) = shell.game_mode.overlay_surface.as_ref()
+            && gm.workspace.is_none_or(|ws| ws == current.0)
+            && let Some(surface) = gm.overlay_surface.as_ref()
             // Wait for a frame drawn since it was shown; see `overlay_shown_at_commit`.
-            && shell.game_mode.overlay_shown_at_commit.is_none_or(|shown| {
+            && gm.overlay_shown_at_commit.is_none_or(|shown| {
                 crate::dbus::game_mode::surface_commit(surface) != Some(shown)
             })
         {
             trace!(target: GAMING_TARGET, output = %output.name(), overlay_app_id = %surface.app_id(), "overlay stage: EMITTED topmost over game");
             callback(Stage::OverlaySurface { surface })?;
-        } else if shell.game_mode.active {
+        } else if gm.active {
             // BUG 2: the QAM was asserted but the 4-way gate dropped it — surface
             // exactly which sub-condition failed (output mismatch, overlay_active
             // false, or overlay_surface None). Only in game mode so it's not spam.
             trace!(
                 target: GAMING_TARGET,
                 output = %output.name(),
-                overlay_active = shell.game_mode.overlay_active,
-                output_match = shell.game_mode.output.as_ref() == Some(output),
-                has_surface = shell.game_mode.overlay_surface.is_some(),
+                overlay_active = gm.overlay_active,
+                output_match = gm.output.as_ref() == Some(output),
+                has_surface = gm.overlay_surface.is_some(),
                 "overlay stage: GATED OUT"
             );
         }
