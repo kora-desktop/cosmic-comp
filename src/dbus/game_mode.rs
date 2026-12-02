@@ -78,6 +78,18 @@ impl RegisteredGameProcess {
     }
 }
 
+/// Whether the process registered for `surface`'s game still runs; `None` when none was.
+fn registered_game_running(surface: &CosmicSurface) -> Option<bool> {
+    let tag = surface.user_data().get::<RegisteredGameTag>()?;
+    Some(
+        tag.0
+            .lock()
+            .unwrap()
+            .upgrade()
+            .is_some_and(|process| process.alive()),
+    )
+}
+
 struct ClientFullscreen(AtomicBool);
 
 pub fn note_client_fullscreen(window: &X11Surface, fullscreen: bool) {
@@ -119,11 +131,6 @@ const QUICK_ACCESS_APP_IDS: &[&str] = &["inc.kora.grid.qam", "one.playtron.grid.
 /// How long game mode waits for a replacement once the game's window is gone,
 /// before giving the screen back to the launcher or the desktop.
 const REPLACEMENT_WAIT: Duration = Duration::from_secs(8);
-
-/// How long game mode waits for the launcher to come back once its window is
-/// gone. Short, because a launcher that quit for good leaves an empty screen
-/// for this long.
-const LAUNCHER_RESTART_WAIT: Duration = Duration::from_secs(4);
 
 /// Whether `window` is the launcher's own.
 pub fn is_launcher_window(window: &CosmicSurface) -> bool {
@@ -1939,9 +1946,8 @@ impl State {
             shell.game_mode.active && shell.game_mode.presentation.timed_out()
         };
         if failed {
-            warn!(target: GAMING_TARGET, "game presentation did not become ready; returning to the launcher");
+            warn!(target: GAMING_TARGET, "game presentation did not become ready; leaving game mode");
             self.exit_game_mode();
-            self.enter_game_mode(LAUNCHER_APP_ID);
         }
         self.follow_shown_desktop();
         // What the overlay composites changes without a new assertion, as when
@@ -2082,56 +2088,37 @@ impl State {
                 }))
             .then_some((gm.app_id, gm.pending_app_id))
         };
-        if let Some((Some(app_id), pending)) = missing_app {
-            let no_launcher =
-                || find_game_surface(&self.common.shell.read(), LAUNCHER_APP_ID).is_none();
-            if app_id == LAUNCHER_APP_ID {
-                // A launcher that restarts (a crash, an update) maps a new
-                // window within moments; leaving at once dropped game mode
-                // under it. The new window is adopted as a pending enter.
-                let since = self.common.shell.read().game_mode.missing_since;
-                match (pending, since) {
-                    (None, _) | (Some(LAUNCHER_APP_ID), None) => {
-                        info!(target: GAMING_TARGET, "launcher window gone; waiting for it to come back");
-                        let mut shell = self.common.shell.write();
-                        shell.game_mode.pending_app_id = Some(LAUNCHER_APP_ID);
-                        shell.game_mode.missing_since = Some(Instant::now());
-                    }
-                    (Some(LAUNCHER_APP_ID), Some(since))
-                        if since.elapsed() >= LAUNCHER_RESTART_WAIT =>
-                    {
-                        info!(target: GAMING_TARGET, "launcher did not come back; leaving game mode");
-                        self.exit_game_mode();
-                    }
-                    _ => {}
+        if let Some((Some(app_id), pending)) = missing_app
+            && pending.is_none_or(|pending| pending == app_id)
+        {
+            let gone = {
+                let shell = self.common.shell.read();
+                let gm = &shell.game_mode;
+                let running = gm.game_surface.as_ref().and_then(registered_game_running);
+                let client_gone = gm.game_client.clone().is_some_and(|client| {
+                    (self.common.display_handle.backend_handle())
+                        .get_client_data(client)
+                        .is_err()
+                });
+                let waited = pending.and(gm.missing_since).map(|since| since.elapsed());
+                crate::shell::game_sessions::game_gone(
+                    running,
+                    client_gone,
+                    waited,
+                    REPLACEMENT_WAIT,
+                )
+            };
+            match gone {
+                crate::shell::game_sessions::GameGone::Wait => {
+                    info!(target: GAMING_TARGET, app_id, "waiting for the app's replacement window");
+                    let mut shell = self.common.shell.write();
+                    shell.game_mode.pending_app_id = Some(app_id);
+                    shell.game_mode.missing_since = Some(Instant::now());
                 }
-            } else if pending == Some(LAUNCHER_APP_ID) && no_launcher() {
-                // A game started from the desktop, without the launcher, has ended.
-                info!(target: GAMING_TARGET, app_id, "app gone and no launcher to return to; leaving game mode");
-                self.exit_game_mode();
-            } else if pending.is_none() {
-                info!(target: GAMING_TARGET, app_id, "waiting for the app's replacement window");
-                let mut shell = self.common.shell.write();
-                shell.game_mode.pending_app_id = Some(app_id);
-                shell.game_mode.missing_since = Some(Instant::now());
-            } else if pending == Some(app_id)
-                && self
-                    .common
-                    .shell
-                    .read()
-                    .game_mode
-                    .missing_since
-                    .is_some_and(|since| since.elapsed() >= REPLACEMENT_WAIT)
-            {
-                // Nothing replaced it, and nothing said it ended: the app died,
-                // likely along with its controller. Its desktop is empty, so
-                // never leave it on screen.
-                if no_launcher() {
-                    info!(target: GAMING_TARGET, app_id, "app gone, not replaced, no launcher; leaving game mode");
+                crate::shell::game_sessions::GameGone::Waiting => {}
+                crate::shell::game_sessions::GameGone::End => {
+                    info!(target: GAMING_TARGET, app_id, "app gone; its game session ends");
                     self.exit_game_mode();
-                } else {
-                    info!(target: GAMING_TARGET, app_id, "app gone, not replaced; back to the launcher");
-                    self.enter_game_mode(LAUNCHER_APP_ID);
                 }
             }
         }
@@ -2459,12 +2446,17 @@ impl State {
         {
             let mut shell = self.common.shell.write();
             let focused = shell.seats.last_active().active_output();
-            let live_shown = shell.game_session_shown(&shell.game_mode, &focused);
-            let parked_shown: Vec<bool> = (shell.game_sessions.parked.iter())
-                .map(|parked| shell.game_session_shown(&parked.mode, &focused))
+            let view = |mode: &GameMode| {
+                (
+                    shell.game_session_shown(mode, &focused),
+                    crate::shell::game_sessions::SessionView::of(mode).in_use,
+                )
+            };
+            let live = view(&shell.game_mode);
+            let parked: Vec<(bool, bool)> = (shell.game_sessions.parked.iter())
+                .map(|parked| view(&parked.mode))
                 .collect();
-            if let Some(idx) = crate::shell::game_sessions::follow_focus(live_shown, &parked_shown)
-            {
+            if let Some(idx) = crate::shell::game_sessions::follow_focus(live, &parked) {
                 debug!(target: GAMING_TARGET, output = %focused.name(), "game mode follows focus to another session");
                 shell.swap_game_session(idx);
             }
@@ -2604,6 +2596,12 @@ impl State {
     }
 
     fn enter_game_mode_by(&mut self, app_id: u32, entry: Entry) {
+        if !crate::shell::game_sessions::starts_session(app_id) {
+            if entry == Entry::Asked {
+                self.show_launcher();
+            }
+            return;
+        }
         let loop_handle = self.common.event_loop_handle.clone();
         // Preserve any client overlay assertion across a cross-app rebuild (the
         // GameMode literal below would otherwise reset it via `..Default`).
@@ -2847,6 +2845,7 @@ impl State {
                 workspace,
                 active: true,
                 app_id: Some(app_id),
+                game_client: game.wl_surface().and_then(|s| s.client()).map(|c| c.id()),
                 game_surface: Some(game),
                 output: Some(output),
                 home_workspace,
@@ -3057,6 +3056,55 @@ impl State {
 
     /// Brings the game-mode workspace back on screen and focuses its app, if the
     /// user had switched to the desktop.
+    /// Play's launcher has no session: asking for it drops a game still waiting for its
+    /// window, or takes the game off screen as a desktop switch would. The game keeps its session.
+    fn show_launcher(&mut self) {
+        if !self.common.shell.read().game_mode.active {
+            self.exit_game_mode();
+            return;
+        }
+        let (seat, launcher) = {
+            let mut shell = self.common.shell.write();
+            let gm = &mut shell.game_mode;
+            if gm.pending_app_id != gm.app_id {
+                gm.pending_app_id = None;
+            }
+            let (Some(output), Some(game_ws)) = (gm.output.clone(), gm.workspace) else {
+                return;
+            };
+            if !shell.game_session_shown(&shell.game_mode, &output) {
+                return;
+            }
+            // The launcher's desktop on this output, else the one game mode was entered from.
+            let launcher = find_game_surface(&shell, LAUNCHER_APP_ID)
+                .filter(|(_, ws, on, _)| *on == output && *ws != game_ws);
+            let target = (launcher.as_ref().map(|(_, ws, ..)| *ws))
+                .or(shell.game_mode.home_workspace.filter(|ws| *ws != game_ws))
+                .and_then(|ws| shell.workspaces().idx_for_handle(&output, &ws))
+                .or_else(|| {
+                    (shell.workspaces().spaces_for_output(&output))
+                        .position(|ws| ws.handle != game_ws)
+                });
+            let Some(idx) = target else {
+                return;
+            };
+            let _ = shell.activate(
+                &output,
+                idx,
+                WorkspaceDelta::new_shortcut(),
+                &mut self.common.workspace_state.update(),
+            );
+            let launcher = launcher
+                .and_then(|(surface, ..)| shell.element_for_surface(&surface).cloned())
+                .map(KeyboardFocusTarget::Element);
+            (shell.seats.last_active().clone(), launcher)
+        };
+        info!(target: GAMING_TARGET, "launcher asked for; the game leaves the screen");
+        if let Some(target) = launcher {
+            Shell::set_focus(self, Some(&target), &seat, None, true);
+        }
+    }
+
     fn show_game_mode_workspace(&mut self) {
         let (seat, game) = {
             let mut shell = self.common.shell.write();
@@ -3530,14 +3578,14 @@ fn shown_desktop_app(shell: &Shell) -> Option<(u32, WorkspaceHandle)> {
 }
 
 /// Which of a desktop's fullscreen apps game mode should follow to: the first
-/// game-mode one, unless it is already the one shown.
+/// game, unless it is already the one shown. The launcher's desktop is any desktop.
 fn followed_app(
     shown_app_id: Option<u32>,
     fullscreen: impl IntoIterator<Item = u32>,
 ) -> Option<u32> {
     fullscreen
         .into_iter()
-        .find(|&app_id| app_id != 0)
+        .find(|&app_id| crate::shell::game_sessions::starts_session(app_id) && app_id != 0)
         .filter(|&app_id| Some(app_id) != shown_app_id)
 }
 
@@ -3932,7 +3980,7 @@ mod tests {
     fn game_mode_follows_to_another_app_s_desktop_only() {
         assert_eq!(
             followed_app(Some(105_600), [LAUNCHER_APP_ID]),
-            Some(LAUNCHER_APP_ID),
+            None,
             "the launcher's, from a game"
         );
         assert_eq!(
@@ -3941,9 +3989,9 @@ mod tests {
             "a game's, from the launcher"
         );
         assert_eq!(
-            followed_app(Some(105_600), [0, LAUNCHER_APP_ID]),
-            Some(LAUNCHER_APP_ID),
-            "past an untagged window"
+            followed_app(Some(105_600), [0, LAUNCHER_APP_ID, 2_000]),
+            Some(2_000),
+            "past an untagged window and the launcher"
         );
         assert_eq!(followed_app(Some(105_600), [105_600]), None, "the same app");
         assert_eq!(followed_app(Some(105_600), [0]), None, "a desktop app's");
