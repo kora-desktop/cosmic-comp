@@ -2235,6 +2235,19 @@ impl Workspace {
             })
     }
 
+    /// Whether `seat`'s fullscreen window is drawn above everything else here: `render`
+    /// raises it over the desktop's other windows only while it tops the focus stack.
+    pub fn fullscreen_on_top(&self, seat: &Seat<State>) -> bool {
+        let Some(fullscreen) = self.get_fullscreen(seat) else {
+            return false;
+        };
+        self.focus_stack
+            .get(seat)
+            .last()
+            .is_some_and(|target| target == &fullscreen.surface)
+            || self.mapped().next().is_none()
+    }
+
     pub fn get_fullscreen_surfaces(&self) -> impl Iterator<Item = &FullscreenSurface> {
         self.fullscreen_surfaces
             .iter()
