@@ -533,6 +533,24 @@ pub struct GameMode {
     pub session_output: Option<String>,
 }
 
+impl GameMode {
+    /// Records a `SetOverlay` assertion.
+    pub fn assert_overlay(&mut self, visible: bool, blocking: bool) {
+        self.overlay_asserted = visible;
+        self.overlay_blocking = visible && blocking;
+    }
+
+    /// Whether an overlay is up over the game, given whether an overlay window is present.
+    pub fn overlay_up(&self, window_present: bool) -> bool {
+        self.active && (window_present || self.overlay_asserted)
+    }
+
+    /// Whether the game may tear: never under an overlay, which must composite above it.
+    pub fn tears(&self, tearing: bool) -> bool {
+        tearing && !self.overlay_active
+    }
+}
+
 #[derive(Debug)]
 pub struct Shell {
     /// Private on purpose. A *realm* — the user-facing "workspace", the vertical
@@ -4404,7 +4422,7 @@ impl Shell {
             && !window.is_useless()
             && !window.is_overlay()
             && crate::dbus::game_mode::app_id_of(window) == 0
-            && !crate::dbus::game_mode::is_quick_access_window(window)
+            && !crate::dbus::game_mode::is_session_quick_access(self, window)
             && !self.game_mode_claims(window)
             && gm
                 .game_surface
@@ -9191,13 +9209,16 @@ impl Shell {
         // The quick-access menu floats on the launcher's own desktop: it is drawn
         // over the game from there, and the game's desktop stays as it is.
         let quick_access =
-            self.game_mode.active && crate::dbus::game_mode::is_quick_access_window(&window);
+            self.game_mode.active && crate::dbus::game_mode::is_session_quick_access(self, &window);
+        // A launcher in a workspace is an ordinary window there, not fullscreen.
         let launcher_desktop = quick_access
             .then(|| {
+                let launcher =
+                    |w: &CosmicSurface| crate::dbus::game_mode::is_session_launcher_window(self, w);
                 self.workspaces().spaces().find_map(|ws| {
-                    ws.get_fullscreen_surfaces()
-                        .any(|f| crate::dbus::game_mode::is_launcher_window(&f.surface))
-                        .then_some(ws.handle)
+                    (ws.get_fullscreen_surfaces().any(|f| launcher(&f.surface))
+                        || ws.mapped().any(|m| m.windows().any(|(w, _)| launcher(&w))))
+                    .then_some(ws.handle)
                 })
             })
             .flatten();
