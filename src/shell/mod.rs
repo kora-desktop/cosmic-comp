@@ -2151,6 +2151,7 @@ impl Workspaces {
         }
 
         let seats = seats.cloned().collect::<Vec<_>>();
+        let streamed = crate::backend::virtual_output::is_virtual(output);
 
         if let Some(set) = self.sets.shift_remove(output) {
             {
@@ -2213,8 +2214,11 @@ impl Workspaces {
 
                         // If workspace was active, and the new set's active workspace is empty, make this workspace
                         // active on the new set. Instead of leaving an empty workspace active, and a previously active
-                        // workspace hidden.
-                        if i == set.active && new_set.workspaces[new_set.active].is_empty() {
+                        // workspace hidden. A stream output's always comes to the screen: it holds the game the
+                        // user just stopped streaming.
+                        if i == set.active
+                            && (streamed || new_set.workspaces[new_set.active].is_empty())
+                        {
                             workspace_state.remove_workspace_state(
                                 &new_set.workspaces[new_set.active].handle,
                                 WState::Active,
