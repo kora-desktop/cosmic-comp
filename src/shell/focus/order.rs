@@ -23,8 +23,7 @@ use crate::{
     backend::render::{ElementFilter, LayerVisibilityContext, game::GameFilter},
     logger::GAMING_TARGET,
     shell::{
-        CosmicSurface, SeatExt, Shell, Workspace, WorkspaceDelta,
-        focus::target::KeyboardFocusTarget, game_group::Placement,
+        CosmicSurface, Shell, Workspace, WorkspaceDelta, game_group::Placement,
         layer_cover::indicator_namespace, layout::floating::FloatingLayout,
     },
     utils::{

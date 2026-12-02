@@ -6263,7 +6263,6 @@ impl Shell {
                 .iter()
                 .any(|f| !f.is_animating());
         fullscreen_holds_screen(workspace, seat, output, game_mode_exclusive)
-            .fullscreen_holds_screen()
     }
 
     /// Check whether any toplevel on an output is maximized or fullscreen.
