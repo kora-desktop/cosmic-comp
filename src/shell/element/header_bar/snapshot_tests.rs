@@ -2789,8 +2789,9 @@ mod kora_artwork {
         for style in STYLES {
             for dark in [true, false] {
                 let theme = kora_theme(style, dark, IconArtwork::Kora);
-                let (mut renderer, viewport, _cache) =
-                    render(&theme, 1200.0, 1.0, |header| files_window(header));
+                let (mut renderer, viewport, _cache) = render(&theme, 1200.0, 1.0, |header| {
+                    files_window(header).run(Some(halo_run(RunState::Running, 0)), ())
+                });
                 let drawn: Vec<u64> = vectors(&mut renderer)
                     .into_iter()
                     .map(|(id, _)| id)
@@ -2837,9 +2838,13 @@ mod kora_artwork {
         for style in STYLES {
             for dark in [true, false] {
                 let theme = kora_theme(style, dark, IconArtwork::Lucide);
-                let (mut renderer, _, _cache) = render(&theme, 1200.0, 1.0, |header| {
+                let (mut renderer, viewport, _cache) = render(&theme, 1200.0, 1.0, |header| {
                     files_window(header).run(Some(halo_run(RunState::Running, 0)), ())
                 });
+                if let Some(dir) = snapshot_dir(style) {
+                    let name = format!("lucide-{}-{}.png", style_name(style), mode(&theme));
+                    save(&mut renderer, &viewport, &dir, &name);
+                }
                 let drawn = vectors(&mut renderer);
                 assert!(
                     drawn.iter().all(|(id, _)| !cuts.contains(id)),
