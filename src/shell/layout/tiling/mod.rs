@@ -5909,10 +5909,10 @@ fn render_new_tree_windows<R>(
                         alpha * color.alpha_f32(),
                         color.to_rgb_f32(),
                     ));
-                    // Keep the pre-merge behaviour of running the overlay through the same
-                    // constrain step as the window's own elements.
+                    // Constrained like the window's own elements, and under them: on top, a
+                    // nearly opaque backdrop hides the window.
                     if let Some(backdrop) = map_elem(backdrop) {
-                        upper_elements.insert(0, backdrop);
+                        lower_elements.insert(0, backdrop);
                     }
                 }
 
