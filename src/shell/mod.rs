@@ -1390,6 +1390,13 @@ fn fullscreen_desktop_step(facts: FullscreenDesktopFacts) -> FullscreenDesktopSt
     }
 }
 
+/// Which of an output's `desktops` to show when it returns: the one it showed when it left.
+fn returning_desktop(desktops: &[Workspace], left_on_screen: &[WorkspaceHandle]) -> Option<usize> {
+    desktops
+        .iter()
+        .position(|w| left_on_screen.contains(&w.handle))
+}
+
 /// Fold `workspace` into `into`, moving every window across and dropping the now-empty
 /// workspace from the protocol.
 ///
@@ -1918,6 +1925,8 @@ pub struct Workspaces {
     dynamic: bool,
     /// The desktops fullscreen windows were given, and where each came from.
     pub fullscreen_desktops: Vec<FullscreenDesktop>,
+    /// Desktops that were on screen when their output went away, shown again when it returns.
+    left_on_screen: Vec<WorkspaceHandle>,
 }
 
 /// A fullscreen window's own desktop, minted beside the one it left.
@@ -1984,6 +1993,7 @@ impl Workspaces {
             persisted_workspaces: config.cosmic_conf.pinned_workspaces.clone(),
             dynamic: dynamic_desktops(),
             fullscreen_desktops: Vec::new(),
+            left_on_screen: Vec::new(),
         }
     }
 
@@ -2008,6 +2018,7 @@ impl Workspaces {
             persisted_workspaces: Vec::new(),
             dynamic: self.dynamic,
             fullscreen_desktops: Vec::new(),
+            left_on_screen: Vec::new(),
         }
     }
 
@@ -2085,6 +2096,18 @@ impl Workspaces {
             set.add_empty_workspace(workspace_state);
         }
         set.update_workspace_idxs(workspace_state);
+        // The returning output shows what it showed before, such as a fullscreen window's desktop.
+        if let Some(idx) = returning_desktop(&set.workspaces, &self.left_on_screen) {
+            set.active = idx;
+        }
+        // Forget it once back, and forget desktops removed meanwhile.
+        let sets = &self.sets;
+        self.left_on_screen.retain(|handle| {
+            !set.workspaces.iter().any(|w| w.handle == *handle)
+                && sets
+                    .values()
+                    .any(|s| s.workspaces.iter().any(|w| w.handle == *handle))
+        });
         for (i, workspace) in set.workspaces.iter_mut().enumerate() {
             workspace.set_output(output, false);
             workspace.refresh();
@@ -2101,6 +2124,24 @@ impl Workspaces {
         seats: impl Iterator<Item = &'a Seat<State>>,
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
         xdg_activation_state: &XdgActivationState,
+    ) {
+        self.remove_output_with(
+            output,
+            seats,
+            workspace_state,
+            xdg_activation_state,
+            workspaces_enabled(),
+        )
+    }
+
+    /// Without `desktops` the output's windows fold into the desktop on screen elsewhere.
+    fn remove_output_with<'a>(
+        &mut self,
+        output: &Output,
+        seats: impl Iterator<Item = &'a Seat<State>>,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+        xdg_activation_state: &XdgActivationState,
+        desktops: bool,
     ) {
         if !self.sets.contains_key(output) {
             return;
@@ -2141,7 +2182,7 @@ impl Workspaces {
                 for (i, mut workspace) in set.workspaces.into_iter().enumerate() {
                     if workspace.can_auto_remove(xdg_activation_state) {
                         workspace_state.remove_workspace(workspace.handle);
-                    } else if !workspaces_enabled() && !new_set.workspaces.is_empty() {
+                    } else if !desktops && !new_set.workspaces.is_empty() {
                         // Workspaces are disabled for this product (no `cosmic-workspaces`
                         // installed), so unplugging an output must not leave a second
                         // window-bearing workspace behind on the surviving one. Fold the
@@ -2158,6 +2199,9 @@ impl Workspaces {
                         );
                         new_set.workspaces[target].refresh();
                     } else {
+                        if i == set.active {
+                            self.left_on_screen.push(workspace.handle);
+                        }
                         // update workspace protocol state
                         workspace_state.remove_workspace_state(&workspace.handle, WState::Active);
                         workspace_state.move_workspace_to_group(workspace_group, workspace.handle);
@@ -2617,6 +2661,14 @@ impl Workspaces {
     }
 
     /// The desktop holding `surface`'s window: mapped, fullscreen or minimized.
+    /// The output with desktop `handle` on screen, if one has.
+    pub fn output_showing(&self, handle: &WorkspaceHandle) -> Option<&Output> {
+        self.sets
+            .iter()
+            .find(|(_, set)| set.workspaces.get(set.active).map(|w| &w.handle) == Some(handle))
+            .map(|(output, _)| output)
+    }
+
     pub fn space_holding(&self, surface: &WlSurface) -> Option<&Workspace> {
         self.spaces().find(|w| {
             w.get_fullscreen_surfaces()
@@ -3522,6 +3574,7 @@ impl Shell {
         output: &Output,
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
     ) {
+        let added = !self.workspaces().sets.contains_key(output);
         let active = self.active_realm.clone();
         for (id, realm) in &mut self.realms {
             realm.add_output(output, workspace_state);
@@ -3531,6 +3584,9 @@ impl Shell {
                     workspace_state.remove_group_output(&set.group, output);
                 }
             }
+        }
+        if added {
+            self.follow_focus_to_outputs();
         }
     }
 
@@ -3801,6 +3857,7 @@ impl Shell {
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
         xdg_activation_state: &XdgActivationState,
     ) {
+        let present = self.workspaces().sets.contains_key(output);
         for realm in self.realms.values_mut() {
             realm.remove_output(
                 output,
@@ -3813,6 +3870,37 @@ impl Shell {
         if self.game_mode.output.as_ref() == Some(output) {
             let next = self.outputs().next().cloned();
             self.game_mode.output = next;
+        }
+        if present {
+            self.follow_focus_to_outputs();
+        }
+    }
+
+    /// Focus is checked against the seat's focused output, which a leaving output clears and a
+    /// returning one does not set: point it at the output now showing the focused window.
+    fn follow_focus_to_outputs(&self) {
+        for seat in self.seats.iter() {
+            let Some(surface) = seat
+                .get_keyboard()
+                .and_then(|keyboard| keyboard.current_focus())
+                .filter(|target| {
+                    matches!(
+                        target,
+                        KeyboardFocusTarget::Element(_) | KeyboardFocusTarget::Fullscreen(_)
+                    )
+                })
+                .and_then(|target| target.wl_surface().map(|surface| surface.into_owned()))
+            else {
+                continue;
+            };
+            let Some(output) = self
+                .workspace_for_surface(&surface)
+                .and_then(|(handle, _)| self.workspaces().output_showing(&handle).cloned())
+            else {
+                continue;
+            };
+            seat.set_focused_output(Some(&output));
+            seat.set_window_output(Some(&output));
         }
     }
 
@@ -12926,6 +13014,8 @@ mod assign_desktop_tests;
 mod desktop_choice_tests;
 #[cfg(test)]
 mod layer_output_tests;
+#[cfg(test)]
+mod output_return_tests;
 #[cfg(test)]
 mod remove_desktop_tests;
 
