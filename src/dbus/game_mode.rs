@@ -78,6 +78,12 @@ impl RegisteredGameProcess {
     }
 }
 
+/// The process id of the registered game `surface` belongs to, while it runs.
+fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
+    let tag = surface.user_data().get::<RegisteredGameTag>()?;
+    tag.0.lock().unwrap().upgrade().map(|process| process.pid)
+}
+
 /// Whether the process registered for `surface`'s game still runs; `None` when none was.
 fn registered_game_running(surface: &CosmicSurface) -> Option<bool> {
     let tag = surface.user_data().get::<RegisteredGameTag>()?;
@@ -1635,6 +1641,10 @@ impl State {
                         let mut shell = state.common.shell.write();
                         if caller == workspace
                             && (first || shell.game_mode.controller_pid.is_none())
+                            && crate::shell::game_sessions::takes_controller(
+                                caller.as_deref(),
+                                shell.game_mode.controller_workspace.as_deref(),
+                            )
                         {
                             debug!(target: GAMING_TARGET, pid, "cmd: controller pid resolved");
                             shell.game_mode.controller_pid = Some(pid);
@@ -2841,8 +2851,13 @@ impl State {
             if !gm.active || gm.pending_app_id.is_some() {
                 return;
             }
+            // Another game with the same app id maps its own window, not this one's.
+            let current = gm.game_surface.as_ref().and_then(registered_game_pid);
+            let same_game = |surface: &CosmicSurface| {
+                crate::shell::game_sessions::same_game(current, registered_game_pid(surface))
+            };
             gm.app_id.and_then(|app_id| {
-                find_game_surface(&shell, app_id).and_then(|(best, ..)| {
+                find_game_surface_where(&shell, app_id, same_game).and_then(|(best, ..)| {
                     (gm.game_surface.as_ref() != Some(&best)).then_some(app_id)
                 })
             })
@@ -3532,9 +3547,19 @@ fn find_game_surface(
     shell: &Shell,
     app_id: u32,
 ) -> Option<(CosmicSurface, WorkspaceHandle, Output, bool)> {
+    find_game_surface_where(shell, app_id, |_| true)
+}
+
+fn find_game_surface_where(
+    shell: &Shell,
+    app_id: u32,
+    also: impl Fn(&CosmicSurface) -> bool,
+) -> Option<(CosmicSurface, WorkspaceHandle, Output, bool)> {
     let candidate = |surface: &CosmicSurface| {
         use smithay::xwayland::xwm::WmWindowType;
         surface.alive()
+            && also(surface)
+            && !shell.another_sessions_game(surface)
             && !surface.is_useless()
             && app_id_of(surface) == app_id
             && shell.in_game_mode_workspace(surface)
