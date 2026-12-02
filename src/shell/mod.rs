@@ -105,6 +105,7 @@ pub mod edge_reveal;
 pub mod element;
 pub mod focus;
 pub mod game_group;
+pub mod game_sessions;
 pub mod grabs;
 pub mod layer_cover;
 pub mod layer_open;
@@ -526,6 +527,10 @@ pub struct GameMode {
     /// Avoid repeatedly resizing clients that keep their own window size.
     pub spoof_requested: Option<crate::dbus::game_mode::RenderSizeRequest>,
     pub diagnostic_at: Option<Instant>,
+    /// Names the session in `Games`; 0 until it is first used.
+    pub session_id: u32,
+    /// The output the session was started for: a workspace has one session per output.
+    pub session_output: Option<String>,
 }
 
 impl GameMode {
@@ -622,6 +627,8 @@ pub struct Shell {
     resize_indicator: Option<ResizeIndicator>,
     zoom_state: Option<ZoomState>,
     pub game_mode: GameMode,
+    /// The game sessions not on the focused output (`game_sessions`).
+    pub game_sessions: game_sessions::GameSessions,
     /// Where windows an app closed to reopen come back (`inc.kora.WindowPlaces1`).
     pub expected_places: crate::dbus::window_places::Expected,
     pub game_processes: Vec<std::sync::Arc<crate::dbus::game_mode::RegisteredGameProcess>>,
@@ -1398,6 +1405,13 @@ fn fullscreen_desktop_step(facts: FullscreenDesktopFacts) -> FullscreenDesktopSt
     }
 }
 
+/// Which of an output's `desktops` to show when it returns: the one it showed when it left.
+fn returning_desktop(desktops: &[Workspace], left_on_screen: &[WorkspaceHandle]) -> Option<usize> {
+    desktops
+        .iter()
+        .position(|w| left_on_screen.contains(&w.handle))
+}
+
 /// Fold `workspace` into `into`, moving every window across and dropping the now-empty
 /// workspace from the protocol.
 ///
@@ -1926,6 +1940,8 @@ pub struct Workspaces {
     dynamic: bool,
     /// The desktops fullscreen windows were given, and where each came from.
     pub fullscreen_desktops: Vec<FullscreenDesktop>,
+    /// Desktops that were on screen when their output went away, shown again when it returns.
+    left_on_screen: Vec<WorkspaceHandle>,
 }
 
 /// A fullscreen window's own desktop, minted beside the one it left.
@@ -1992,6 +2008,7 @@ impl Workspaces {
             persisted_workspaces: config.cosmic_conf.pinned_workspaces.clone(),
             dynamic: dynamic_desktops(),
             fullscreen_desktops: Vec::new(),
+            left_on_screen: Vec::new(),
         }
     }
 
@@ -2016,6 +2033,7 @@ impl Workspaces {
             persisted_workspaces: Vec::new(),
             dynamic: self.dynamic,
             fullscreen_desktops: Vec::new(),
+            left_on_screen: Vec::new(),
         }
     }
 
@@ -2093,6 +2111,18 @@ impl Workspaces {
             set.add_empty_workspace(workspace_state);
         }
         set.update_workspace_idxs(workspace_state);
+        // The returning output shows what it showed before, such as a fullscreen window's desktop.
+        if let Some(idx) = returning_desktop(&set.workspaces, &self.left_on_screen) {
+            set.active = idx;
+        }
+        // Forget it once back, and forget desktops removed meanwhile.
+        let sets = &self.sets;
+        self.left_on_screen.retain(|handle| {
+            !set.workspaces.iter().any(|w| w.handle == *handle)
+                && sets
+                    .values()
+                    .any(|s| s.workspaces.iter().any(|w| w.handle == *handle))
+        });
         for (i, workspace) in set.workspaces.iter_mut().enumerate() {
             workspace.set_output(output, false);
             workspace.refresh();
@@ -2109,6 +2139,24 @@ impl Workspaces {
         seats: impl Iterator<Item = &'a Seat<State>>,
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
         xdg_activation_state: &XdgActivationState,
+    ) {
+        self.remove_output_with(
+            output,
+            seats,
+            workspace_state,
+            xdg_activation_state,
+            workspaces_enabled(),
+        )
+    }
+
+    /// Without `desktops` the output's windows fold into the desktop on screen elsewhere.
+    fn remove_output_with<'a>(
+        &mut self,
+        output: &Output,
+        seats: impl Iterator<Item = &'a Seat<State>>,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+        xdg_activation_state: &XdgActivationState,
+        desktops: bool,
     ) {
         if !self.sets.contains_key(output) {
             return;
@@ -2149,7 +2197,7 @@ impl Workspaces {
                 for (i, mut workspace) in set.workspaces.into_iter().enumerate() {
                     if workspace.can_auto_remove(xdg_activation_state) {
                         workspace_state.remove_workspace(workspace.handle);
-                    } else if !workspaces_enabled() && !new_set.workspaces.is_empty() {
+                    } else if !desktops && !new_set.workspaces.is_empty() {
                         // Workspaces are disabled for this product (no `cosmic-workspaces`
                         // installed), so unplugging an output must not leave a second
                         // window-bearing workspace behind on the surviving one. Fold the
@@ -2166,6 +2214,9 @@ impl Workspaces {
                         );
                         new_set.workspaces[target].refresh();
                     } else {
+                        if i == set.active {
+                            self.left_on_screen.push(workspace.handle);
+                        }
                         // update workspace protocol state
                         workspace_state.remove_workspace_state(&workspace.handle, WState::Active);
                         workspace_state.move_workspace_to_group(workspace_group, workspace.handle);
@@ -2625,6 +2676,14 @@ impl Workspaces {
     }
 
     /// The desktop holding `surface`'s window: mapped, fullscreen or minimized.
+    /// The output with desktop `handle` on screen, if one has.
+    pub fn output_showing(&self, handle: &WorkspaceHandle) -> Option<&Output> {
+        self.sets
+            .iter()
+            .find(|(_, set)| set.workspaces.get(set.active).map(|w| &w.handle) == Some(handle))
+            .map(|(output, _)| output)
+    }
+
     pub fn space_holding(&self, surface: &WlSurface) -> Option<&Workspace> {
         self.spaces().find(|w| {
             w.get_fullscreen_surfaces()
@@ -3529,6 +3588,7 @@ impl Shell {
         output: &Output,
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
     ) {
+        let added = !self.workspaces().sets.contains_key(output);
         let active = self.active_realm.clone();
         for (id, realm) in &mut self.realms {
             realm.add_output(output, workspace_state);
@@ -3538,6 +3598,9 @@ impl Shell {
                     workspace_state.remove_group_output(&set.group, output);
                 }
             }
+        }
+        if added {
+            self.follow_focus_to_outputs();
         }
     }
 
@@ -3808,6 +3871,7 @@ impl Shell {
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
         xdg_activation_state: &XdgActivationState,
     ) {
+        let present = self.workspaces().sets.contains_key(output);
         for realm in self.realms.values_mut() {
             realm.remove_output(
                 output,
@@ -3820,6 +3884,37 @@ impl Shell {
         if self.game_mode.output.as_ref() == Some(output) {
             let next = self.outputs().next().cloned();
             self.game_mode.output = next;
+        }
+        if present {
+            self.follow_focus_to_outputs();
+        }
+    }
+
+    /// Focus is checked against the seat's focused output, which a leaving output clears and a
+    /// returning one does not set: point it at the output now showing the focused window.
+    fn follow_focus_to_outputs(&self) {
+        for seat in self.seats.iter() {
+            let Some(surface) = seat
+                .get_keyboard()
+                .and_then(|keyboard| keyboard.current_focus())
+                .filter(|target| {
+                    matches!(
+                        target,
+                        KeyboardFocusTarget::Element(_) | KeyboardFocusTarget::Fullscreen(_)
+                    )
+                })
+                .and_then(|target| target.wl_surface().map(|surface| surface.into_owned()))
+            else {
+                continue;
+            };
+            let Some(output) = self
+                .workspace_for_surface(&surface)
+                .and_then(|(handle, _)| self.workspaces().output_showing(&handle).cloned())
+            else {
+                continue;
+            };
+            seat.set_focused_output(Some(&output));
+            seat.set_window_output(Some(&output));
         }
     }
 
@@ -3866,6 +3961,7 @@ impl Shell {
             appearance_conf: config.cosmic_conf.appearance_settings,
             zoom_state: None,
             game_mode: GameMode::default(),
+            game_sessions: Default::default(),
             expected_places: Default::default(),
             game_processes: Vec::new(),
             tearing_allowed: false,
@@ -4145,11 +4241,138 @@ impl Shell {
     /// Whether `output` shows game mode, rather than a desktop workspace the user
     /// switched to while the game-mode app keeps running.
     pub fn game_mode_on_screen(&self, output: &Output) -> bool {
-        self.game_mode.active
-            && self.game_mode.output.as_ref() == Some(output)
+        self.game_session_shown(&self.game_mode, output)
+            || self
+                .game_sessions
+                .parked
+                .iter()
+                .any(|parked| self.game_session_shown(&parked.mode, output))
+    }
+
+    /// Whether `session`'s desktop is the one `output` shows.
+    pub fn game_session_shown(&self, session: &GameMode, output: &Output) -> bool {
+        session.active
+            && session.output.as_ref() == Some(output)
             && self
                 .active_space(output)
-                .is_some_and(|ws| self.game_mode.workspace == Some(ws.handle))
+                .is_some_and(|ws| session.workspace == Some(ws.handle))
+    }
+
+    /// The game session `output` shows, else the live one: what drawing `output` follows.
+    pub fn game_mode_for(&self, output: &Output) -> &GameMode {
+        self.parked_game_session_on(output)
+            .map_or(&self.game_mode, |idx| &self.game_sessions.parked[idx].mode)
+    }
+
+    /// The tunables of the game session `output` shows, else the live one's.
+    pub fn game_tunables_for(&self, output: &Output) -> game_sessions::GameTunables {
+        self.parked_game_session_on(output).map_or_else(
+            || self.game_tunables(),
+            |idx| self.game_sessions.parked[idx].tunables,
+        )
+    }
+
+    fn parked_game_session_on(&self, output: &Output) -> Option<usize> {
+        if self.game_session_shown(&self.game_mode, output) {
+            return None;
+        }
+        self.game_sessions
+            .parked
+            .iter()
+            .position(|parked| self.game_session_shown(&parked.mode, output))
+    }
+
+    pub fn game_tunables(&self) -> game_sessions::GameTunables {
+        game_sessions::GameTunables {
+            tearing: self.tearing_allowed,
+            fps_limit: self.game_mode_fps_limit,
+            vrr: self.game_mode_vrr,
+            scaling: self.game_mode_scaling,
+            sharpness: self.game_mode_sharpness,
+            filter: self.game_mode_filter,
+        }
+    }
+
+    fn set_game_tunables(&mut self, tunables: game_sessions::GameTunables) {
+        self.tearing_allowed = tunables.tearing;
+        self.game_mode_fps_limit = tunables.fps_limit;
+        self.game_mode_vrr = tunables.vrr;
+        self.game_mode_scaling = tunables.scaling;
+        self.game_mode_sharpness = tunables.sharpness;
+        self.game_mode_filter = tunables.filter;
+    }
+
+    /// Make parked session `idx` the live one, parking the live one in its place.
+    pub fn swap_game_session(&mut self, idx: usize) {
+        let tunables = self.game_tunables();
+        let parked = &mut self.game_sessions.parked[idx];
+        std::mem::swap(&mut self.game_mode, &mut parked.mode);
+        let incoming = std::mem::replace(&mut parked.tunables, tunables);
+        self.set_game_tunables(incoming);
+    }
+
+    /// Park the live session and start a new one for `workspace` on `output`, tuned as
+    /// the live one was.
+    pub fn start_game_session(&mut self, workspace: Option<String>, output: Option<String>) {
+        let tunables = self.game_tunables();
+        let mode = std::mem::take(&mut self.game_mode);
+        // The base-layer order is the X11 root's, the same for every session.
+        self.game_mode.baselayer_appids = mode.baselayer_appids.clone();
+        self.game_sessions
+            .parked
+            .push(game_sessions::ParkedSession { mode, tunables });
+        self.game_mode.session_id = self.game_sessions.next_id();
+        self.game_mode.controller_workspace = workspace;
+        self.game_mode.session_output = output;
+    }
+
+    /// Make session `id` the live one; false when there is none.
+    pub fn game_session_by_id(&mut self, id: u32) -> bool {
+        if self.game_mode.session_id == id {
+            return true;
+        }
+        match (self.game_sessions.parked.iter()).position(|parked| parked.mode.session_id == id) {
+            Some(idx) => {
+                self.swap_game_session(idx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Make the session a request from `workspace` acts on the live one.
+    pub fn route_game_session(
+        &mut self,
+        workspace: Option<String>,
+        focused: &Output,
+        starts_game: bool,
+    ) -> bool {
+        let focused = focused.name();
+        let route = {
+            let parked: Vec<_> = (self.game_sessions.parked.iter())
+                .map(|parked| game_sessions::SessionView::of(&parked.mode))
+                .collect();
+            game_sessions::route(
+                game_sessions::SessionView::of(&self.game_mode),
+                &parked,
+                workspace.as_deref(),
+                &focused,
+                starts_game,
+            )
+        };
+        match route {
+            game_sessions::Route::Live => {
+                // An unused session changes hands.
+                if workspace.is_some() && self.game_mode.controller_workspace != workspace {
+                    self.game_mode.controller_workspace = workspace;
+                    self.game_mode.controller_pid = None;
+                    self.game_mode.session_output = None;
+                }
+            }
+            game_sessions::Route::Parked(idx) => self.swap_game_session(idx),
+            game_sessions::Route::New => self.start_game_session(workspace, Some(focused)),
+        }
+        true
     }
 
     /// The desktop the launcher's `window` belongs on while a game has the
@@ -12873,6 +13096,8 @@ mod desktop_choice_tests;
 mod game_follow_tests;
 #[cfg(test)]
 mod layer_output_tests;
+#[cfg(test)]
+mod output_return_tests;
 #[cfg(test)]
 mod remove_desktop_tests;
 

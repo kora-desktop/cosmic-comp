@@ -1,0 +1,13 @@
+[package]
+name = "palette-check"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]
+
+[dependencies]
+cosmic-protocols = { git = "https://github.com/playtron-os/cosmic-protocols", branch = "main", default-features = false, features = ["client"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }

@@ -173,3 +173,13 @@ fullscreen window ignores the key. Then it puts an auto-hiding bar on each edge 
 the bar reserves nothing, so the maximized window fills the output less the padding; the pointer
 at that edge shows the bar, and leaving it hides the bar again. Inside a Kora workspace it serves a stand-in registry from
 `tools/grants-check` (`GRANTS_CHECK` names a prebuilt one) so the window's realm is on screen.
+
+## The command palette
+
+`tools/palette-check/check.sh` opens a window that lists 60 commands of its own through
+`kora_app_commands_v1` (`COMMANDS` sets how many, `MAXIMIZED=1` fills the output) and asks for
+the palette when P is pressed, as an app's Ctrl+K does. It shots the card as it opens, after five
+wheel notches over it, after Page Down twice and after Down three times (`OUT` names the
+directory), and fails unless Enter then runs a command. Run it with `CC_SIZE=1280x720
+CC_SCALE=1.5` to see the card on a short output. Inside a Kora workspace it serves a stand-in
+registry from `tools/grants-check`, as the maximize check does.

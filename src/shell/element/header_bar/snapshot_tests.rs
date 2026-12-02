@@ -2666,3 +2666,335 @@ fn the_narrowest_integrated_header_folds_park_and_fill_behind_more() {
     assert_eq!(presses(360.0, true, false), [Close], "nothing folded, no ⋯");
     assert_eq!(presses(360.0, false, true), [Close], "no commands to open");
 }
+
+mod kora_artwork {
+    //! Design #375: a theme that draws Kora's artwork gets the set's window controls, app
+    //! mark and run dot; every other theme keeps its own.
+
+    use super::*;
+    use iced_core::{Event, Point};
+    use icetron_p::icetron_themes::IconArtwork;
+    use icetron_p::icetron_themes::icons::kora::{NativeApp, Variant, WindowControl};
+    use icetron_p::prelude::Plate;
+
+    const STYLES: [WindowHeaderStyle; 2] = [WindowHeaderStyle::Halo, WindowHeaderStyle::Integrated];
+
+    fn kora_theme(style: WindowHeaderStyle, dark: bool, artwork: IconArtwork) -> CompTheme {
+        let mut tokens = DEFAULT_THEME_PAIR.load(dark);
+        tokens.window_header_style = style;
+        if style == WindowHeaderStyle::Halo {
+            tokens.halo_style = super::super::design_halo_style();
+            tokens.radii_max = 9999.0;
+        }
+        tokens.icon_artwork = artwork;
+        CompTheme::new(Arc::new(tokens), dark)
+    }
+
+    fn files_window<'a>(header: HeaderBar<'a, ()>) -> HeaderBar<'a, ()> {
+        files(header.title("Documents")).app_identity(Some(NativeApp::Files.identity()))
+    }
+
+    fn id(bytes: impl Into<std::borrow::Cow<'static, [u8]>>) -> u64 {
+        iced_core::svg::Handle::from_memory(bytes).id()
+    }
+
+    /// Every vector the header drew: its handle and bounds.
+    fn vectors(renderer: &mut Renderer) -> Vec<(u64, Rectangle)> {
+        renderer
+            .layers()
+            .iter()
+            .flat_map(|layer| &layer.images)
+            .filter_map(|image| match image {
+                iced_graphics::Image::Vector { svg, bounds, .. } => {
+                    Some((svg.handle.id(), *bounds))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The tint each drawn vector with this handle took.
+    fn tints(renderer: &mut Renderer, id: u64) -> Vec<Option<Color>> {
+        renderer
+            .layers()
+            .iter()
+            .flat_map(|layer| &layer.images)
+            .filter_map(|image| match image {
+                iced_graphics::Image::Vector { svg, .. } if svg.handle.id() == id => {
+                    Some(svg.color)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn quads(renderer: &mut Renderer) -> Vec<(iced_graphics::core::renderer::Quad, Color)> {
+        renderer
+            .layers()
+            .iter()
+            .flat_map(|layer| &layer.quads)
+            .filter_map(|(quad, background)| match background {
+                iced_core::Background::Color(color) => Some((*quad, *color)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn mode(theme: &CompTheme) -> &'static str {
+        if theme.is_dark { "dark" } else { "light" }
+    }
+
+    fn snapshot_dir(style: WindowHeaderStyle) -> Option<std::ffi::OsString> {
+        std::env::var_os(match style {
+            WindowHeaderStyle::Integrated => "INTEGRATED_SNAPSHOT_DIR",
+            _ => "HALO_SNAPSHOT_DIR",
+        })
+    }
+
+    fn style_name(style: WindowHeaderStyle) -> &'static str {
+        match style {
+            WindowHeaderStyle::Integrated => "integrated",
+            _ => "halo",
+        }
+    }
+
+    /// The header drawn with the pointer at `at`, held down when `pressed`.
+    fn render_under(
+        theme: &CompTheme,
+        width: f32,
+        at: Point,
+        pressed: bool,
+    ) -> (Renderer, Viewport, user_interface::Cache) {
+        let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let element = files_window(header_bar().theme(theme)).into_element();
+        let size = Size::new(width, ssd_header_render_height(theme) as f32);
+        let mut ui = UserInterface::build(
+            element,
+            size,
+            user_interface::Cache::default(),
+            &mut renderer,
+        );
+        let cursor = mouse::Cursor::Available(at);
+        let mut events = vec![Event::Mouse(mouse::Event::CursorMoved { position: at })];
+        if pressed {
+            events.push(Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left,
+            )));
+        }
+        events.push(Event::Window(iced_core::window::Event::RedrawRequested(
+            iced_core::time::Instant::now(),
+        )));
+        let mut messages = Vec::new();
+        ui.update(&events, cursor, &mut renderer, &mut messages);
+        ui.draw(
+            &mut renderer,
+            &iced_core::Theme::Dark,
+            &Style::default(),
+            cursor,
+        );
+        let viewport = Viewport::with_physical_size(
+            Size::new(size.width.round() as u32, size.height.round() as u32),
+            1.0,
+        );
+        (renderer, viewport, ui.into_cache())
+    }
+
+    #[test]
+    fn the_controls_and_the_mark_are_the_sets_cuts_for_the_surface() {
+        for style in STYLES {
+            for dark in [true, false] {
+                let theme = kora_theme(style, dark, IconArtwork::Kora);
+                let (mut renderer, viewport, _cache) = render(&theme, 1200.0, 1.0, |header| {
+                    files_window(header).run(Some(halo_run(RunState::Running, 0)), ())
+                });
+                let drawn: Vec<u64> = vectors(&mut renderer)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                let variant = Variant::for_surface(!dark);
+                let app = NativeApp::Files;
+                let mark = id(app.themed(app.bar(variant), &*theme));
+                assert!(
+                    drawn.contains(&mark),
+                    "{style:?} dark={dark}: the bar cut of Files"
+                );
+                for control in [
+                    WindowControl::NewWindow,
+                    WindowControl::Park,
+                    WindowControl::FillRestore,
+                    WindowControl::Fullscreen,
+                ] {
+                    assert!(
+                        drawn.contains(&id(control.icon(variant).bytes)),
+                        "{style:?} dark={dark}: {control:?} in the surface's colour cut"
+                    );
+                }
+                assert!(
+                    drawn.contains(&id(WindowControl::Close.icon(Variant::Mono).bytes)),
+                    "{style:?} dark={dark}: Close in its one-colour cut"
+                );
+                if let Some(dir) = snapshot_dir(style) {
+                    let name = format!("kora-{}-{}.png", style_name(style), mode(&theme));
+                    save(&mut renderer, &viewport, &dir, &name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_theme_that_keeps_lucide_draws_none_of_the_set() {
+        let cuts: Vec<u64> = WindowControl::ALL
+            .into_iter()
+            .flat_map(|control| {
+                [Variant::Dark, Variant::Light, Variant::Mono].map(|v| id(control.icon(v).bytes))
+            })
+            .chain([Variant::Dark, Variant::Light].map(|v| id(NativeApp::Files.bar(v).bytes)))
+            .collect();
+        for style in STYLES {
+            for dark in [true, false] {
+                let theme = kora_theme(style, dark, IconArtwork::Lucide);
+                let (mut renderer, viewport, _cache) = render(&theme, 1200.0, 1.0, |header| {
+                    files_window(header).run(Some(halo_run(RunState::Running, 0)), ())
+                });
+                if let Some(dir) = snapshot_dir(style) {
+                    let name = format!("lucide-{}-{}.png", style_name(style), mode(&theme));
+                    save(&mut renderer, &viewport, &dir, &name);
+                }
+                let drawn = vectors(&mut renderer);
+                assert!(
+                    drawn.iter().all(|(id, _)| !cuts.contains(id)),
+                    "{style:?} dark={dark}: a Lucide theme drew Kora artwork"
+                );
+                assert_eq!(
+                    run_dots(
+                        &mut renderer,
+                        HALO_CHIP_DOT_PX,
+                        run_color(RunState::Running, &theme)
+                    )
+                    .len(),
+                    1,
+                    "{style:?} dark={dark}: the Lucide header keeps its pulsing dot"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hover_and_press_wash_the_plate_and_close_turns_red() {
+        for style in STYLES {
+            let theme = kora_theme(style, true, IconArtwork::Kora);
+            let tokens = theme.icon_artwork_tokens();
+            let metrics = header_control_metrics(&*theme);
+            let plate = Plate::feedback(metrics.control_icon_size, &tokens);
+            let (mut renderer, _, _cache) = render(&theme, 1200.0, 1.0, files_window);
+            let close_id = id(WindowControl::Close.icon(Variant::Mono).bytes);
+            let close = vectors(&mut renderer)
+                .into_iter()
+                .find(|(id, _)| *id == close_id)
+                .map(|(_, bounds)| bounds)
+                .expect("the close cut");
+            let washes = |renderer: &mut Renderer, color: Color| {
+                quads(renderer)
+                    .into_iter()
+                    .filter(|(quad, background)| {
+                        *background == color
+                            && (quad.bounds.width - plate.width).abs() < 0.01
+                            && (quad.bounds.height - plate.height).abs() < 0.01
+                    })
+                    .map(|(quad, _)| quad.bounds)
+                    .collect::<Vec<_>>()
+            };
+            assert!(
+                washes(&mut renderer, tokens.hover).is_empty(),
+                "{style:?}: no wash at rest"
+            );
+            assert_eq!(
+                tints(&mut renderer, close_id),
+                vec![Some(theme.text_primary())],
+                "{style:?}: Close rests in the text colour"
+            );
+            for (pressed, wash, state) in [
+                (false, tokens.hover, "hover"),
+                (true, tokens.press, "press"),
+            ] {
+                let (mut renderer, viewport, _cache) =
+                    render_under(&theme, 1200.0, close.center(), pressed);
+                assert_eq!(
+                    tints(&mut renderer, close_id),
+                    vec![Some(theme.feedback_error_primary())],
+                    "{style:?} {state}: Close turns red"
+                );
+                let plates = washes(&mut renderer, wash);
+                assert_eq!(plates.len(), 1, "{style:?} {state}: one plate behind Close");
+                let center = plates[0].center();
+                assert!(
+                    (center.x - close.center().x).abs() < 0.01
+                        && (center.y - close.center().y).abs() < 0.01,
+                    "{style:?} {state}: the plate is centred on the glyph"
+                );
+                if let Some(dir) = snapshot_dir(style) {
+                    let name = format!("kora-{}-close-{state}.png", style_name(style));
+                    save(&mut renderer, &viewport, &dir, &name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_focus_rings_the_plate_in_the_icon_ink() {
+        let theme = kora_theme(WindowHeaderStyle::Halo, true, IconArtwork::Kora);
+        let (width, ink) = icetron_p::components::kora_icon::focus_ring(&*theme);
+        let (mut renderer, viewport, _cache) = render(&theme, 1200.0, 1.0, |header| {
+            files_window(header).keyboard_focus(Some(HaloControl::Close))
+        });
+        let rings: Vec<_> = quads(&mut renderer)
+            .into_iter()
+            .filter(|(quad, _)| quad.border.color == ink && quad.border.width == width)
+            .collect();
+        assert_eq!(rings.len(), 1, "one ring, around Close's plate");
+        if let Some(dir) = snapshot_dir(WindowHeaderStyle::Halo) {
+            save(&mut renderer, &viewport, &dir, "kora-halo-close-focus.png");
+        }
+    }
+
+    #[test]
+    fn the_run_dot_takes_its_work_marks_colour_and_the_chip_reads_in_the_text_colour() {
+        for (state, hex) in [
+            (RunState::Running, 0x53D11A),
+            (RunState::Queued, 0xFFCC00),
+            (RunState::Done, 0x0073FF),
+        ] {
+            let mut theme = kora_theme(WindowHeaderStyle::Halo, true, IconArtwork::Kora);
+            // A finished dot pops in from half size; still, it is drawn whole.
+            theme.reduced_motion = state == RunState::Done;
+            let color = Color::from_rgb8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+            let (mut renderer, viewport, _cache) = render(&theme, 1200.0, 1.0, |header| {
+                files_window(header).run(Some(halo_run(state, 0)), ())
+            });
+            let dots: Vec<_> = quads(&mut renderer)
+                .into_iter()
+                .filter(|(quad, background)| {
+                    *background == color && (quad.bounds.width - kora::WORK_DOT_PX).abs() < 0.01
+                })
+                .collect();
+            assert_eq!(
+                dots.len(),
+                1,
+                "{state:?}: one dot in its work mark's colour"
+            );
+            let chip = drawn_text(&mut renderer)
+                .into_iter()
+                .find(|drawn| drawn.source == halo_run(state, 0).chip_text())
+                .unwrap_or_else(|| panic!("{state:?}: no chip text"));
+            assert_eq!(chip.color, theme.text_primary(), "{state:?}");
+            assert!(
+                !chip.ellipsized,
+                "{state:?}: the chip keeps its words at 1200px"
+            );
+            if let Some(dir) = snapshot_dir(WindowHeaderStyle::Halo) {
+                let name = format!("kora-halo-run-{state:?}.png").to_lowercase();
+                save(&mut renderer, &viewport, &dir, &name);
+            }
+        }
+    }
+}

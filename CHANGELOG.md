@@ -1,3 +1,24 @@
+# [2.8.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.7.0...v2.8.0) (2026-12-02)
+
+
+### Bug Fixes
+
+* **deps:** take the shared widgets with Kora's v7 icon artwork ([86577c9](https://github.com/kora-desktop/cosmic-comp/commit/86577c92abf77c7f1c52bec1f0247e7af9d06106))
+* **game-mode:** judge each request while its caller is alive ([ac4e8dc](https://github.com/kora-desktop/cosmic-comp/commit/ac4e8dc8b5d075ac018476202372a621ffdbe897))
+* **header:** build the Kora controls against the current border and glyph ([72bd94b](https://github.com/kora-desktop/cosmic-comp/commit/72bd94bcff231aa3a4c11701e82bec89ab2eff10))
+* **header:** keep the run chip's dot at its own width ([acb34fa](https://github.com/kora-desktop/cosmic-comp/commit/acb34fa173bf92a1ed530c5ef61c25f8b6bd2677))
+* **menu:** keep window menus and their submenus on the output ([1949199](https://github.com/kora-desktop/cosmic-comp/commit/19491997779e7e8201ba438f0227377c2ef2c7e6))
+* **palette:** scroll long lists in the design's box, by page too ([d466d64](https://github.com/kora-desktop/cosmic-comp/commit/d466d6449e2e80b388fed91e28c6b6e728227c77))
+* **shell:** keep a fullscreen window focused when its output returns ([97e1700](https://github.com/kora-desktop/cosmic-comp/commit/97e1700963d873caee80fcd2ad69bcb068b9522b))
+* **tiling:** draw a window's backdrop colour under it ([b165c6e](https://github.com/kora-desktop/cosmic-comp/commit/b165c6e642cded265fe0a604324a2656d135dca5))
+
+
+### Features
+
+* **game-mode:** draw each output's own game session ([2d2be30](https://github.com/kora-desktop/cosmic-comp/commit/2d2be30a58606080ac1a253e3bb28670cc9ccfe2))
+* **game-mode:** one game session per workspace and output ([da52610](https://github.com/kora-desktop/cosmic-comp/commit/da5261056344b7f5d63808a81bf7eb465aaf3dac))
+* **header:** draw window controls, app mark and run dot in Kora's art ([52feaeb](https://github.com/kora-desktop/cosmic-comp/commit/52feaeb35ea53b959cd825e2971f117daeb718b4))
+
 # [2.7.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.6.2...v2.7.0) (2026-11-30)
 
 
