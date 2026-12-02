@@ -4404,7 +4404,7 @@ impl Shell {
             && !window.is_useless()
             && !window.is_overlay()
             && crate::dbus::game_mode::app_id_of(window) == 0
-            && !crate::dbus::game_mode::is_quick_access_window(window)
+            && !crate::dbus::game_mode::is_session_quick_access(self, window)
             && !self.game_mode_claims(window)
             && gm
                 .game_surface
@@ -9191,7 +9191,7 @@ impl Shell {
         // The quick-access menu floats on the launcher's own desktop: it is drawn
         // over the game from there, and the game's desktop stays as it is.
         let quick_access =
-            self.game_mode.active && crate::dbus::game_mode::is_quick_access_window(&window);
+            self.game_mode.active && crate::dbus::game_mode::is_session_quick_access(self, &window);
         let launcher_desktop = quick_access
             .then(|| {
                 self.workspaces().spaces().find_map(|ws| {
