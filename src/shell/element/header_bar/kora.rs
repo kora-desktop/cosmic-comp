@@ -108,7 +108,7 @@ pub(super) enum ControlGlyph {
 /// A header control with the set's chrome feedback: a plate-shaped wash on hover and press,
 /// the glyph pressed in, the focus ring around the plate, and the whole control faded when
 /// disabled. Close draws its silhouette in the text colour and turns red under the pointer.
-pub(super) fn control_button<'a, Message: Clone + 'a>(
+pub(super) fn control_button<'a, Message: Clone + 'static>(
     glyph: ControlGlyph,
     message: Option<Message>,
     danger: bool,
@@ -270,6 +270,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Face<'_, Message> {
                         color,
                         width,
                         radius: (self.plate.radius + out).into(),
+                        ..Border::default()
                     },
                     ..Quad::default()
                 },
