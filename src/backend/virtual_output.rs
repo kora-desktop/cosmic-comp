@@ -50,7 +50,7 @@ use crate::{
             output_elements,
         },
     },
-    shell::{CosmicMappedRenderElement, WorkspaceRenderElement},
+    shell::{CosmicMappedRenderElement, RefitPass, WorkspaceRenderElement},
     state::{BackendData, Common, KmsNodes, State},
     utils::{global::remove_global_with_timer, prelude::OutputExt},
     wayland::handlers::image_copy_capture::{FrameHolder, render_output_capture},
@@ -235,7 +235,7 @@ impl VirtualOutputs {
     }
 }
 
-fn new_output(name: &str, mode: StreamMode, position: (i32, i32)) -> Output {
+fn new_output(name: &str, mode: StreamMode, position: (i32, i32), scale: f64) -> Output {
     let output = Output::new(
         name.to_string(),
         PhysicalProperties {
@@ -256,7 +256,7 @@ fn new_output(name: &str, mode: StreamMode, position: (i32, i32)) -> Output {
     output.change_current_state(
         Some(wl_mode),
         Some(Transform::Normal),
-        Some(Scale::Integer(1)),
+        Some(Scale::Fractional(scale)),
         Some(position.into()),
     );
     output.user_data().insert_if_missing(VirtualMarker::default);
@@ -265,12 +265,40 @@ fn new_output(name: &str, mode: StreamMode, position: (i32, i32)) -> Output {
             mode: (size, Some(mode.refresh_mhz)),
             transform: TransformDef::Normal,
             position: (position.0.max(0) as u32, position.1.max(0) as u32),
-            scale: 1.0,
+            scale,
             enabled: OutputState::Enabled,
             ..Default::default()
         })
     });
     output
+}
+
+impl Common {
+    /// Gives the virtual outputs Xwayland's scale: X has one for every output, and only
+    /// at that scale does an X client see a virtual output at its pixel size.
+    pub fn scale_virtual_outputs(&self, scale: f64) {
+        let changed = self
+            .virtual_outputs
+            .outputs
+            .iter()
+            .map(|v| &v.output)
+            .filter(|o| o.current_scale().fractional_scale() != scale)
+            .cloned()
+            .collect::<Vec<_>>();
+        if changed.is_empty() {
+            return;
+        }
+        for output in &changed {
+            output.change_current_state(None, None, Some(Scale::Fractional(scale)), None);
+            output.config_mut().scale = scale;
+            layer_map_for_output(output).arrange();
+            schedule_render(output);
+            info!(name = %output.name(), scale, "virtual output follows the Xwayland scale");
+        }
+        let mut shell = self.shell.write();
+        shell.workspaces_mut().recalculate();
+        shell.refit_fullscreen(RefitPass::Output);
+    }
 }
 
 impl State {
@@ -292,7 +320,8 @@ impl State {
             })
             .max()
             .unwrap_or(0);
-        let output = new_output(&name, mode, (x, 0));
+        let scale = self.common.xwayland_target_scale();
+        let output = new_output(&name, mode, (x, 0), scale);
         // Its own global rather than an output-configuration head: settings must not save it.
         let global = output.create_global::<State>(&self.common.display_handle);
         self.common.add_output(&output);
@@ -584,7 +613,7 @@ mod tests {
     #[test]
     fn only_a_virtual_output_takes_its_render_request() {
         let mode = StreamMode::new(640, 480, 60_000).unwrap();
-        let virt = new_output("VIRTUAL-1", mode, (1920, 0));
+        let virt = new_output("VIRTUAL-1", mode, (1920, 0), 1.0);
         assert!(is_virtual(&virt));
         assert!(schedule_render(&virt));
         let marker = virt.user_data().get::<VirtualMarker>().unwrap();
@@ -607,11 +636,73 @@ mod tests {
     #[test]
     fn a_virtual_output_carries_the_asked_mode() {
         let mode = StreamMode::new(2400, 1080, 120_000).unwrap();
-        let output = new_output("VIRTUAL-1", mode, (1920, 0));
+        let output = new_output("VIRTUAL-1", mode, (1920, 0), 1.0);
         let current = output.current_mode().unwrap();
         assert_eq!(current.size, (2400, 1080).into());
         assert_eq!(current.refresh, 120_000);
         assert_eq!(output.current_location(), (1920, 0).into());
         assert_eq!(output.config().mode, ((2400, 1080), Some(120_000)));
+    }
+
+    fn screen_at(scale: f64) -> Output {
+        let screen = Output::new(
+            "eDP-1".into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: String::new(),
+                model: String::new(),
+                serial_number: String::new(),
+            },
+        );
+        let mode = Mode {
+            size: (2560, 1600).into(),
+            refresh: 60_000,
+        };
+        screen.change_current_state(Some(mode), None, Some(Scale::Fractional(scale)), None);
+        screen
+            .user_data()
+            .insert_if_missing(|| RefCell::new(OutputConfig::default()));
+        screen
+    }
+
+    // The laptop at 150% made X see a 2400x1080 stream output as 3600x1620.
+    #[test]
+    fn x_sees_a_virtual_output_at_its_pixel_size_whatever_the_screen_scale() {
+        use crate::xwayland::xwayland_scale_for;
+        use cosmic_comp_config::XwaylandDescaling;
+
+        let mode = StreamMode::new(2400, 1080, 120_000).unwrap();
+        for descaling in [XwaylandDescaling::Fractional, XwaylandDescaling::Enabled] {
+            for screen_scale in [1.0, 1.25, 1.5, 2.0] {
+                let screen = screen_at(screen_scale);
+                let stream = new_output("VIRTUAL-1", mode, (1707, 0), 1.0);
+                let x_scale = xwayland_scale_for(descaling, [&screen, &stream].into_iter());
+                assert_eq!(
+                    x_scale,
+                    xwayland_scale_for(descaling, std::iter::once(&screen)),
+                    "a stream output never sets the X scale"
+                );
+
+                let stream = new_output("VIRTUAL-1", mode, (1707, 0), x_scale);
+                // What smithay's xdg_output gives a client at X's scale.
+                let logical = stream
+                    .current_mode()
+                    .unwrap()
+                    .size
+                    .to_f64()
+                    .to_logical(stream.current_scale().fractional_scale());
+                let in_x = (
+                    (logical.w * x_scale).round() as i32,
+                    (logical.h * x_scale).round() as i32,
+                );
+                assert_eq!(in_x, (2400, 1080), "{descaling:?} at {screen_scale}");
+            }
+        }
+
+        // Lid closed: only the stream output, so X runs at 1.
+        let stream = new_output("VIRTUAL-1", mode, (0, 0), 1.0);
+        let only = xwayland_scale_for(XwaylandDescaling::Fractional, std::iter::once(&stream));
+        assert_eq!(only, 1.0);
     }
 }
