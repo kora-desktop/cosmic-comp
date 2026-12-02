@@ -1029,6 +1029,9 @@ impl XwmHandler for State {
             "base-layer priority changed"
         );
         let mut shell = self.common.shell.write();
+        for parked in &mut shell.game_sessions.parked {
+            parked.mode.baselayer_appids = appids.clone();
+        }
         if shell.game_mode.baselayer_appids != appids {
             shell.game_mode.baselayer_appids = appids;
         }
