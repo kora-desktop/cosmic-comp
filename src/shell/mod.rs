@@ -4531,6 +4531,34 @@ impl Shell {
         Some(desktop)
     }
 
+    /// Keeps the session's quick access `window` sized to the whole height of `output`,
+    /// the game's, without a header: when it maps, and again after the output's mode or
+    /// scale changes or a layout pass clamps it to the desktop's zone.
+    pub fn fit_quick_access(&mut self, window: &CosmicSurface, output: &Output) {
+        let size = crate::dbus::game_mode::quick_access_size(window.geometry().size.w, output);
+        for workspace in self.workspaces_mut().spaces_mut() {
+            let Some(mapped) = workspace
+                .floating_layer
+                .mapped()
+                .find(|m| m.windows().any(|(w, _)| &w == window))
+                .cloned()
+            else {
+                continue;
+            };
+            let Some(geometry) = workspace.floating_layer.element_geometry(&mapped) else {
+                return;
+            };
+            if geometry.size == size.as_local() && !mapped.has_ssd() {
+                return;
+            }
+            window.force_client_side_decorations();
+            workspace
+                .floating_layer
+                .map_internal(mapped, Some(geometry.loc), Some(size), None);
+            return;
+        }
+    }
+
     /// Only the gaming controller can release its current fullscreen surface.
     pub fn game_mode_controls<S>(&self, surface: &S) -> bool
     where
@@ -9474,8 +9502,11 @@ impl Shell {
                 .or(initial_position);
             if quick_access {
                 // Full height at the width it asked for: game mode draws it down the
-                // output's right edge, not as a window the floating layer sizes.
-                let size = Size::from((window.geometry().size.w, output.geometry().size.h));
+                // output's right edge, not as a window the floating layer sizes. It is
+                // drawn without the window's header, so the header must not take height.
+                window.force_client_side_decorations();
+                let size =
+                    crate::dbus::game_mode::quick_access_size(window.geometry().size.w, &output);
                 workspace.floating_layer.map_internal(
                     mapped.clone(),
                     initial_position,

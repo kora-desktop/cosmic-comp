@@ -220,6 +220,12 @@ fn published_overlay(overlay_active: bool, parked_tick: bool, busy: bool) -> Opt
     (!parked_tick && !busy).then_some(overlay_active)
 }
 
+/// The size quick access is given over a game on `output`: its own width, the output's
+/// whole logical height, as a side panel down the right edge.
+pub fn quick_access_size(width: i32, output: &Output) -> Size<i32, Logical> {
+    Size::from((width, output.geometry().size.h))
+}
+
 /// Where the game-mode overlay sits on its output: the launcher covers it
 /// from the origin, the quick-access menu is anchored to the right edge.
 pub fn overlay_offset(surface: &CosmicSurface, output: &Output) -> Point<i32, Logical> {
@@ -3244,6 +3250,13 @@ impl State {
             if surface != shell.game_mode.overlay_surface {
                 shell.game_mode.overlay_shown_at_commit = surface.as_ref().and_then(surface_commit);
             }
+            if let Some((qam, output)) = surface
+                .as_ref()
+                .filter(|w| is_session_quick_access(&shell, w))
+                .zip(shell.game_mode.output.clone())
+            {
+                shell.fit_quick_access(qam, &output);
+            }
             shell.game_mode.overlay_surface = surface;
             (
                 active,
@@ -3899,6 +3912,39 @@ mod tests {
             Some(&launcher),
             false
         ));
+    }
+
+    fn output_at(mode: (i32, i32), scale: f64) -> Output {
+        let output = Output::new(
+            "qam-test".into(),
+            smithay::output::PhysicalProperties {
+                size: (300, 200).into(),
+                subpixel: smithay::output::Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: String::new(),
+            },
+        );
+        let mode = smithay::output::Mode {
+            size: mode.into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            None,
+            Some(smithay::output::Scale::Fractional(scale)),
+            Some((0, 0).into()),
+        );
+        output
+    }
+
+    #[test]
+    fn quick_access_takes_the_full_height_of_its_output() {
+        let full_hd = output_at((1920, 1080), 1.0);
+        assert_eq!(quick_access_size(640, &full_hd), Size::from((640, 1080)));
+        // The laptop's panel at 150%: 1600 physical rows are 1067 logical ones.
+        let laptop = output_at((2560, 1600), 1.5);
+        assert_eq!(quick_access_size(720, &laptop), Size::from((720, 1067)));
     }
 
     #[test]
