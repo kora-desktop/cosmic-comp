@@ -1279,7 +1279,7 @@ impl State {
         }
     }
 
-    fn update_inhibitor_locks(&mut self) {
+    pub(crate) fn update_inhibitor_locks(&mut self) {
         #[cfg(feature = "logind")]
         {
             use tracing::{debug, error};
@@ -1312,7 +1312,12 @@ impl State {
             _ => true,
         };
 
-        is_active && outputs.iter().any(|output| output.is_internal()) && outputs.len() >= 2
+        handles_lid(
+            is_active,
+            outputs.iter().any(|output| output.is_internal()),
+            outputs.len(),
+            !self.common.virtual_outputs.is_empty(),
+        )
     }
 
     #[cfg(feature = "logind")]
@@ -2006,5 +2011,29 @@ impl Common {
                 layer_surface.send_frame(output, time, THROTTLE, should_send);
             }
         }
+    }
+}
+
+/// Whether closing the lid only turns the internal screen off, rather than leaving it to
+/// logind to suspend: another screen, or a stream output, still shows the session.
+#[cfg_attr(not(feature = "logind"), allow(dead_code))]
+fn handles_lid(session_active: bool, internal: bool, screens: usize, streams: bool) -> bool {
+    session_active && internal && (screens >= 2 || streams)
+}
+
+#[cfg(test)]
+mod lid_tests {
+    use super::handles_lid;
+
+    #[test]
+    fn a_stream_output_keeps_the_laptop_awake_with_the_lid_closed() {
+        assert!(handles_lid(true, true, 1, true));
+        assert!(
+            !handles_lid(true, true, 1, false),
+            "alone, the lid suspends"
+        );
+        assert!(handles_lid(true, true, 2, false), "an external screen");
+        assert!(!handles_lid(false, true, 1, true), "another session's turn");
+        assert!(!handles_lid(true, false, 1, true), "no internal screen");
     }
 }

@@ -215,6 +215,10 @@ impl VirtualOutputs {
         Some(self.outputs.swap_remove(index))
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.outputs.is_empty()
+    }
+
     pub fn owner_of(&self, name: &str) -> Option<&str> {
         self.outputs
             .iter()
@@ -324,6 +328,8 @@ impl State {
             refresh_mhz = mode.refresh_mhz,
             "virtual output created"
         );
+        // With a stream output, closing the lid only turns the screen off.
+        self.update_inhibitor_locks();
         name
     }
 
@@ -354,6 +360,7 @@ impl State {
             self.backend.schedule_render(output);
         }
         info!(%name, "virtual output removed");
+        self.update_inhibitor_locks();
         true
     }
 
