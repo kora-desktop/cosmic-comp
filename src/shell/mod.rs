@@ -2849,9 +2849,8 @@ impl Drop for OutputId {
 impl Common {
     pub fn add_output(&mut self, output: &Output) {
         let mut shell = self.shell.write();
-        shell
-            .workspaces_mut()
-            .add_output(output, &mut self.workspace_state.update());
+        // Every realm, as KMS does: a switch to a realm without the output panics in send_frames.
+        shell.add_output(output, &mut self.workspace_state.update());
 
         output
             .user_data()

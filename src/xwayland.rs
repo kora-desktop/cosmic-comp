@@ -37,6 +37,7 @@ use smithay::{
         keyboard::{KeyboardHandle, ModifiersState},
         pointer::{CursorIcon, PointerHandle},
     },
+    output::Output,
     reexports::{
         wayland_server::{
             Client, Resource, backend::DisconnectReason, protocol::wl_surface::WlSurface,
@@ -765,35 +766,15 @@ impl Common {
         }
     }
 
-    /// The scale X clients are given: the outputs', or 1 with descaling off.
+    /// The scale X clients are given: the screens', or 1 with descaling off.
     pub fn xwayland_target_scale(&self) -> f64 {
-        match self.config.cosmic_conf.descale_xwayland {
-            XwaylandDescaling::Disabled => 1.,
-            XwaylandDescaling::Enabled => {
-                let shell = self.shell.read();
-                shell
-                    .outputs()
-                    .map(|o| o.current_scale().integer_scale())
-                    .max()
-                    .unwrap_or(1) as f64
-            }
-            XwaylandDescaling::Fractional => {
-                let shell = self.shell.read();
-
-                if let Some(output) = shell.outputs().find(|o| o.config().xwayland_primary) {
-                    output.current_scale().fractional_scale().max(1f64)
-                } else {
-                    shell
-                        .outputs()
-                        .map(|o| o.current_scale().fractional_scale())
-                        .fold(1f64, |acc, val| acc.max(val))
-                }
-            }
-        }
+        let shell = self.shell.read();
+        xwayland_scale_for(self.config.cosmic_conf.descale_xwayland, shell.outputs())
     }
 
     pub fn update_xwayland_settings(&mut self) {
         let new_scale = self.xwayland_target_scale();
+        self.scale_virtual_outputs(new_scale);
         let (_, cursor_size) = load_cursor_env();
 
         // A server that is new, or whose scale changed, is rescaled; every one
@@ -912,6 +893,35 @@ impl Common {
         }
 
         self.output_configuration_state.update();
+    }
+}
+
+/// Stream outputs are left out: they take this scale instead, since X has only one
+/// and they must show at their pixel size.
+pub(crate) fn xwayland_scale_for<'a>(
+    descaling: XwaylandDescaling,
+    outputs: impl Iterator<Item = &'a Output>,
+) -> f64 {
+    let screens = outputs
+        .filter(|o| !crate::backend::virtual_output::is_virtual(o))
+        .collect::<Vec<_>>();
+    match descaling {
+        XwaylandDescaling::Disabled => 1.,
+        XwaylandDescaling::Enabled => screens
+            .iter()
+            .map(|o| o.current_scale().integer_scale())
+            .max()
+            .unwrap_or(1) as f64,
+        XwaylandDescaling::Fractional => {
+            if let Some(output) = screens.iter().find(|o| o.config().xwayland_primary) {
+                output.current_scale().fractional_scale().max(1f64)
+            } else {
+                screens
+                    .iter()
+                    .map(|o| o.current_scale().fractional_scale())
+                    .fold(1f64, |acc, val| acc.max(val))
+            }
+        }
     }
 }
 
