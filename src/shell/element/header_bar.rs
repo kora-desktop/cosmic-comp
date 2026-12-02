@@ -1460,13 +1460,6 @@ fn halo_chip<'a, Message: Clone + 'static>(
         run_color(run.state, theme)
     };
     let dot = run_dot(run.state, HALO_CHIP_DOT_PX, theme);
-    let dot: Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> = if kora {
-        container(dot)
-            .center(Length::Fixed(KORA_STATUS_SLOT_PX))
-            .into()
-    } else {
-        dot
-    };
     let content: Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> = if bare {
         container(dot).center(Length::Fixed(size)).into()
     } else {

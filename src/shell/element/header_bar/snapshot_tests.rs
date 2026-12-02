@@ -2713,6 +2713,21 @@ mod kora_artwork {
             .collect()
     }
 
+    /// The tint each drawn vector with this handle took.
+    fn tints(renderer: &mut Renderer, id: u64) -> Vec<Option<Color>> {
+        renderer
+            .layers()
+            .iter()
+            .flat_map(|layer| &layer.images)
+            .filter_map(|image| match image {
+                iced_graphics::Image::Vector { svg, .. } if svg.handle.id() == id => {
+                    Some(svg.color)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn quads(renderer: &mut Renderer) -> Vec<(iced_graphics::core::renderer::Quad, Color)> {
         renderer
             .layers()
@@ -2871,8 +2886,7 @@ mod kora_artwork {
             let tokens = theme.icon_artwork_tokens();
             let metrics = header_control_metrics(&*theme);
             let plate = Plate::feedback(metrics.control_icon_size, &tokens);
-            let (mut renderer, _, _cache) =
-                render(&theme, 1200.0, 1.0, |header| files_window(header));
+            let (mut renderer, _, _cache) = render(&theme, 1200.0, 1.0, files_window);
             let close_id = id(WindowControl::Close.icon(Variant::Mono).bytes);
             let close = vectors(&mut renderer)
                 .into_iter()
@@ -2894,12 +2908,22 @@ mod kora_artwork {
                 washes(&mut renderer, tokens.hover).is_empty(),
                 "{style:?}: no wash at rest"
             );
+            assert_eq!(
+                tints(&mut renderer, close_id),
+                vec![Some(theme.text_primary())],
+                "{style:?}: Close rests in the text colour"
+            );
             for (pressed, wash, state) in [
                 (false, tokens.hover, "hover"),
                 (true, tokens.press, "press"),
             ] {
                 let (mut renderer, viewport, _cache) =
                     render_under(&theme, 1200.0, close.center(), pressed);
+                assert_eq!(
+                    tints(&mut renderer, close_id),
+                    vec![Some(theme.feedback_error_primary())],
+                    "{style:?} {state}: Close turns red"
+                );
                 let plates = washes(&mut renderer, wash);
                 assert_eq!(plates.len(), 1, "{style:?} {state}: one plate behind Close");
                 let center = plates[0].center();
@@ -2963,6 +2987,10 @@ mod kora_artwork {
                 .find(|drawn| drawn.source == halo_run(state, 0).chip_text())
                 .unwrap_or_else(|| panic!("{state:?}: no chip text"));
             assert_eq!(chip.color, theme.text_primary(), "{state:?}");
+            assert!(
+                !chip.ellipsized,
+                "{state:?}: the chip keeps its words at 1200px"
+            );
             if let Some(dir) = snapshot_dir(WindowHeaderStyle::Halo) {
                 let name = format!("kora-halo-run-{state:?}.png").to_lowercase();
                 save(&mut renderer, &viewport, &dir, &name);
