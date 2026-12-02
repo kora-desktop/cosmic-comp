@@ -150,6 +150,23 @@ pub fn is_session_quick_access(shell: &Shell, window: &CosmicSurface) -> bool {
         )
 }
 
+/// The session's quick-access windows that are open.
+fn session_quick_access(shell: &Shell) -> Vec<CosmicSurface> {
+    shell
+        .workspaces()
+        .spaces()
+        .flat_map(|ws| ws.mapped())
+        .flat_map(|m| m.windows().map(|(s, _)| s))
+        .filter(|w| is_session_quick_access(shell, w))
+        .collect()
+}
+
+/// Whether a session showing `shown` that now shows `next` has lost its game: quick
+/// access over the game has nothing to stand over once the launcher is back.
+fn game_left_session(active: bool, shown: Option<u32>, next: u32) -> bool {
+    active && next == LAUNCHER_APP_ID && shown.is_some_and(|shown| shown != LAUNCHER_APP_ID)
+}
+
 /// The rule behind [`is_session_quick_access`] for a window named as quick access.
 fn quick_access_from_launcher<C: PartialEq>(
     window_client: Option<&C>,
@@ -194,6 +211,13 @@ fn launcher_sandbox_allowed(sandbox: Option<(Option<&str>, Option<&str>)>) -> bo
                 LAUNCHER_APP_IDS.contains(&tag.as_str())
             })
     })
+}
+
+/// What a session's overlay refresh publishes as `OverlayVisible`, a property of the
+/// focused session only: nothing while another session is kept up on the refresh tick
+/// (`parked_tick`) or swapped in for a request (`busy`).
+fn published_overlay(overlay_active: bool, parked_tick: bool, busy: bool) -> Option<bool> {
+    (!parked_tick && !busy).then_some(overlay_active)
 }
 
 /// Where the game-mode overlay sits on its output: the launcher covers it
@@ -1980,6 +2004,7 @@ impl State {
                 _ => 0,
             })
             .unwrap_or(0);
+        let overlay_visible = shell.game_mode.overlay_active;
         let on_screen = active
             && shell
                 .game_mode
@@ -2031,7 +2056,9 @@ impl State {
         let (state_changed, focus_changed, caps_changed, games_changed) = {
             let mut s = bridge.shared().lock().unwrap();
             let state_changed = s.active != active || s.active_app_id != active_app_id;
-            let focus_changed = s.focused_app_id != focused_app_id || s.on_screen != on_screen;
+            let focus_changed = s.focused_app_id != focused_app_id
+                || s.on_screen != on_screen
+                || s.overlay_visible != overlay_visible;
             let caps_changed = s.refresh_rates != refresh_rates
                 || s.display_refresh_rate != display_refresh_rate
                 || s.display_external != display_external
@@ -2043,6 +2070,7 @@ impl State {
             s.active_app_id = active_app_id;
             s.focused_app_id = focused_app_id;
             s.on_screen = on_screen;
+            s.overlay_visible = overlay_visible;
             s.refresh_rates = refresh_rates;
             s.display_refresh_rate = display_refresh_rate;
             s.display_external = display_external;
@@ -2607,6 +2635,23 @@ impl State {
         let loop_handle = self.common.event_loop_handle.clone();
         // Preserve any client overlay assertion across a cross-app rebuild (the
         // GameMode literal below would otherwise reset it via `..Default`).
+        // Quick access is the game's: when the session goes back to the launcher, as when
+        // the game quits, it closes and its assertion goes with it.
+        let ended = {
+            let shell = self.common.shell.read();
+            game_left_session(shell.game_mode.active, shell.game_mode.app_id, app_id)
+                .then(|| session_quick_access(&shell))
+        };
+        if let Some(quick_access) = &ended {
+            for window in quick_access {
+                window.close();
+            }
+            self.common
+                .shell
+                .write()
+                .game_mode
+                .assert_overlay(false, false);
+        }
         let (prev_overlay_asserted, prev_overlay_blocking, prev_overlay_keyboard) = {
             let gm = &self.common.shell.read().game_mode;
             (
@@ -2936,14 +2981,7 @@ impl State {
         }
 
         // Quick access belongs to the session, so it closes with it.
-        let quick_access: Vec<CosmicSurface> = shell
-            .workspaces()
-            .spaces()
-            .flat_map(|ws| ws.mapped())
-            .flat_map(|m| m.windows().map(|(s, _)| s))
-            .filter(|w| is_session_quick_access(&shell, w))
-            .collect();
-        for window in &quick_access {
+        for window in &session_quick_access(&shell) {
             window.close();
         }
         let mut game_mode = std::mem::take(&mut shell.game_mode);
@@ -3164,8 +3202,9 @@ impl State {
     /// the overlay composites) and the D-Bus `OverlayVisible`/`FocusChanged`.
     pub fn refresh_overlay_visible(&mut self) {
         let bridge = self.common.game_mode_bridge.clone();
-        let (overlay_active, dbg_asserted, dbg_window_present, dbg_surface_app_id) = {
+        let (overlay_active, dbg_asserted, dbg_window_present, dbg_surface_app_id, parked, busy) = {
             let mut shell = self.common.shell.write();
+            let (parked, busy) = (shell.game_sessions.parked_tick, shell.game_sessions.busy);
             let asserted = shell.game_mode.overlay_asserted;
             let window_present = overlay_window_present(&shell);
             let active = shell.game_mode.overlay_up(window_present);
@@ -3206,8 +3245,21 @@ impl State {
                 shell.game_mode.overlay_shown_at_commit = surface.as_ref().and_then(surface_commit);
             }
             shell.game_mode.overlay_surface = surface;
-            (active, asserted, window_present, surface_app_id)
+            (
+                active,
+                asserted,
+                window_present,
+                surface_app_id,
+                parked,
+                busy,
+            )
         };
+        // The X server, `OverlayVisible` and the input grab follow the live session only.
+        // A parked session is refreshed on the same tick, and publishing its state would
+        // flip them every tick.
+        if parked {
+            return;
+        }
         // The overlay takes X input focus, but the game must stay the active X window, or an
         // exclusive-fullscreen game takes itself as deactivated and minimizes.
         let game = overlay_active
@@ -3232,12 +3284,14 @@ impl State {
                 warn!(target: GAMING_TARGET, ?err, "failed to keep the game the active X window");
             }
         }
-        let changed = {
+        // Mid-request the session may not be the focused one: `with_game_session`
+        // publishes the focused one's after.
+        let changed = published_overlay(overlay_active, parked, busy).is_some_and(|visible| {
             let mut s = bridge.shared().lock().unwrap();
-            let changed = s.overlay_visible != overlay_active;
-            s.overlay_visible = overlay_active;
+            let changed = s.overlay_visible != visible;
+            s.overlay_visible = visible;
             changed
-        };
+        });
         if changed {
             // Edge-triggered (only when overlay_active flips) so it's info-safe on
             // release builds. BUG-2 signature: asserted=true with surface_app_id=None
@@ -3845,6 +3899,43 @@ mod tests {
             Some(&launcher),
             false
         ));
+    }
+
+    #[test]
+    fn overlay_visible_holds_while_parked_sessions_refresh() {
+        // One refresh tick with quick access open over the live game and a launcher
+        // session parked: the parked one refreshes first, then the live one.
+        let mut published = false;
+        let mut flips = 0;
+        for _ in 0..10 {
+            for (overlay_active, parked_tick, busy) in [(false, true, true), (true, false, false)] {
+                if let Some(visible) = published_overlay(overlay_active, parked_tick, busy) {
+                    flips += usize::from(visible != published);
+                    published = visible;
+                }
+            }
+        }
+        assert!(published);
+        assert_eq!(flips, 1);
+        // A request swapped another session in leaves it to the publish that follows.
+        assert_eq!(published_overlay(false, false, true), None);
+    }
+
+    #[test]
+    fn quick_access_closes_when_the_game_leaves_the_session() {
+        let game = 2;
+        // The game quit, or the person went Home: the launcher is back.
+        assert!(game_left_session(true, Some(game), LAUNCHER_APP_ID));
+        // The launcher alone, a game following another, or no session: nothing to close.
+        assert!(!game_left_session(
+            true,
+            Some(LAUNCHER_APP_ID),
+            LAUNCHER_APP_ID
+        ));
+        assert!(!game_left_session(true, Some(game), 3));
+        assert!(!game_left_session(true, Some(game), game));
+        assert!(!game_left_session(false, Some(game), LAUNCHER_APP_ID));
+        assert!(!game_left_session(true, None, LAUNCHER_APP_ID));
     }
 
     #[test]
