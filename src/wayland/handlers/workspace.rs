@@ -18,7 +18,8 @@ impl WorkspaceHandler for State {
         &mut self.common.workspace_state
     }
 
-    fn commit_requests(&mut self, _dh: &DisplayHandle, requests: Vec<Request>) {
+    fn commit_requests(&mut self, _dh: &DisplayHandle, mut requests: Vec<Request>) {
+        self.swap_crossing_assigns(&mut requests);
         for request in requests.into_iter() {
             match request {
                 Request::Activate(handle) => {
@@ -144,3 +145,32 @@ impl WorkspaceHandler for State {
 }
 
 delegate_workspace!(State);
+
+impl State {
+    /// Run each pair of crossing assigns in `requests` as one swap, and drop them.
+    fn swap_crossing_assigns(&mut self, requests: &mut Vec<Request>) {
+        let assigns: Vec<_> = requests
+            .iter()
+            .filter_map(|request| match request {
+                Request::Assign { workspace, group } => Some((*workspace, *group)),
+                _ => None,
+            })
+            .collect();
+        let mut shell = self.common.shell.write();
+        let pairs =
+            crate::shell::crossing_assigns(&assigns, |handle| shell.workspaces().group_of(handle));
+        if pairs.is_empty() {
+            return;
+        }
+        let mut guard = self.common.workspace_state.update();
+        let mut swapped = Vec::new();
+        for (a, b) in pairs {
+            if shell.swap_desktops(&a, &b, &mut guard) {
+                swapped.extend([a, b]);
+            }
+        }
+        requests.retain(|request| {
+            !matches!(request, Request::Assign { workspace, .. } if swapped.contains(workspace))
+        });
+    }
+}
