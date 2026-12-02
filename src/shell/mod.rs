@@ -599,6 +599,8 @@ pub struct Shell {
     pub pending_activations: HashMap<ActivationKey, ActivationContext>,
     pub realm_activation: RealmActivation<WlSurface>,
     pub override_redirect_windows: Vec<X11Surface>,
+    /// The stream outputs whose stream clients claimed a game's windows.
+    pub stream_places: crate::stream_place::StreamPlaces,
     pub session_lock: Option<SessionLock>,
     pub seats: Seats,
     pub previous_workspace_idx: Option<(Serial, WeakOutput, usize)>,
@@ -3852,6 +3854,7 @@ impl Shell {
             pending_activations: HashMap::new(),
             realm_activation: RealmActivation::default(),
             override_redirect_windows: Vec::new(),
+            stream_places: Default::default(),
             session_lock: None,
             previous_workspace_idx: None,
             xwayland_keyboard_grab: None,
@@ -4780,6 +4783,36 @@ impl Shell {
             }
         }
         None
+    }
+
+    /// The stream output `window`'s process was placed on, while that output exists.
+    pub fn stream_output_for(&self, window: &CosmicSurface) -> Option<Output> {
+        if self.stream_places.is_empty() {
+            return None;
+        }
+        let (_, name) = self.stream_places.for_pid(window.pid()?)?;
+        self.outputs().find(|output| output.name() == name).cloned()
+    }
+
+    /// A placed game's own windows open fullscreen on its stream output, so their first
+    /// configure already has its size; its dialogs open there over them.
+    pub fn place_pending_on_stream(&mut self, surface: &CosmicSurface) {
+        let Some(pending) = self.pending_windows.iter().find(|p| &p.surface == surface) else {
+            return;
+        };
+        if pending.surface.has_parent() || layout::is_dialog(&pending.surface) {
+            return;
+        }
+        let Some(stream) = self.stream_output_for(surface) else {
+            return;
+        };
+        if let Some(pending) = self
+            .pending_windows
+            .iter_mut()
+            .find(|p| &p.surface == surface)
+        {
+            pending.fullscreen = Some(stream);
+        }
     }
 
     pub fn visible_output_for_surface(&self, surface: &WlSurface) -> Option<&Output> {
@@ -8773,6 +8806,16 @@ impl Shell {
         } = self.pending_windows.remove(pos);
 
         self.tag_game_surface(&window);
+        // A placed game's windows open on its stream output, never on a screen first.
+        let streamed = self.stream_output_for(&window);
+        let output = match &streamed {
+            Some(stream)
+                if output.is_some() || !(window.has_parent() || layout::is_dialog(&window)) =>
+            {
+                Some(stream.clone())
+            }
+            _ => output,
+        };
         // A window of the game shown around a fixed-size window is drawn where the game put
         // it, through the game's transform (`Workspace::placed_child`).
         let game_child_at = self
@@ -8957,7 +9000,8 @@ impl Shell {
             .game_mode_claims(&window)
             .then(|| self.game_mode.output.clone())
             .flatten()
-            .or_else(|| pending_game.then(|| seat.active_output()));
+            .or_else(|| pending_game.then(|| seat.active_output()))
+            .map(|output| streamed.clone().unwrap_or(output));
         // A desktop launch must stay offscreen until adoption installs its presentation.
         let staging = if pending_game && !self.game_mode.active {
             game_mode_output.as_ref().and_then(|output| {
@@ -9009,13 +9053,17 @@ impl Shell {
                 .then(|| self.game_mode.output.clone())
                 .flatten()
         });
-        let placed_elsewhere = game_mode_output.is_some() || embed_parent_output.is_some();
+        let placed_elsewhere =
+            game_mode_output.is_some() || embed_parent_output.is_some() || streamed.is_some();
         // For embedded windows, use the parent's output; otherwise use fullscreen output or active output
         let mut output = game_mode_output
             .or(output)
             .or(embed_parent_output)
             .or(transient_parent_output)
             .unwrap_or_else(|| seat.active_output());
+        if let Some(stream) = &streamed {
+            output = stream.clone();
+        }
 
         // A window belongs to the workspace its process runs in, on screen or
         // not; mapped into a realm that is not showing, it waits there.
@@ -9038,7 +9086,13 @@ impl Shell {
                 )
             })
             .flatten();
-        let workspace_handle = off_game.or(workspace_handle);
+        let workspace_handle = off_game.or(workspace_handle).filter(|handle| {
+            streamed.as_ref().is_none_or(|stream| {
+                self.workspaces()
+                    .space_for_handle(handle)
+                    .is_some_and(|ws| &ws.output == stream)
+            })
+        });
 
         // this is beyond stupid, just to make the borrow checker happy
         let workspace = if let Some(handle) = workspace_handle.filter(|handle| {
@@ -10268,6 +10322,15 @@ impl Shell {
         if self.game_mode.active && self.game_mode.game_surface.as_ref() == Some(window) {
             self.game_mode.follow_to(*to, &to_output);
             self.refresh_game_scaling();
+        }
+        // Moved off its stream output, a game is the screen's again, new windows too.
+        let left_stream = window
+            .pid()
+            .and_then(|pid| self.stream_places.for_pid(pid))
+            .filter(|(_, stream)| *stream != to_output.name())
+            .map(|(unit, _)| unit.to_owned());
+        if let Some(unit) = left_stream {
+            self.stream_places.clear_unit(&unit);
         }
 
         new_pos.map(|pos| (focus_target, pos))

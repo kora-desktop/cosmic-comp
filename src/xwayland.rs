@@ -1105,7 +1105,7 @@ impl XwmHandler for State {
         }
         let fullscreen = window.is_fullscreen().then(|| seat.active_output());
         let maximized = window.is_maximized();
-        if let Some(pending) = shell
+        let surface = if let Some(pending) = shell
             .pending_windows
             .iter_mut()
             .find(|w| w.surface == window)
@@ -1113,17 +1113,20 @@ impl XwmHandler for State {
             pending.seat = seat;
             pending.fullscreen = fullscreen;
             pending.maximized = maximized;
+            pending.surface.clone()
         } else {
             let surface = CosmicSurface::from(window);
             shell.pending_windows.push(PendingWindow {
-                surface,
+                surface: surface.clone(),
                 seat,
                 fullscreen,
                 maximized,
                 sticky: false,
                 frame_notified: false,
-            })
-        }
+            });
+            surface
+        };
+        shell.place_pending_on_stream(&surface);
     }
 
     fn map_window_notify(&mut self, _xwm: XwmId, surface: X11Surface) {
@@ -1614,6 +1617,9 @@ impl XwmHandler for State {
             .wl_surface()
             .and_then(|surface| shell.visible_output_for_surface(&surface).cloned())
             .unwrap_or_else(|| seat.focused_or_active_output());
+        let output = shell
+            .stream_output_for(&CosmicSurface::from(window.clone()))
+            .unwrap_or(output);
 
         let target = shell.fullscreen_on_own_desktop(
             &window,

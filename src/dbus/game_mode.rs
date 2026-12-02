@@ -2314,7 +2314,12 @@ impl State {
         let (output, is_fullscreen, relocate_fullscreen) = {
             let shell = self.common.shell.read();
             match shell.game_mode.output.clone() {
-                Some(current) if shell.game_mode.active && current != output => {
+                // A game placed on a stream output stays there; game mode comes to it.
+                Some(current)
+                    if shell.game_mode.active
+                        && current != output
+                        && shell.stream_output_for(&game).is_none() =>
+                {
                     info!(
                         target: GAMING_TARGET,
                         app_id,

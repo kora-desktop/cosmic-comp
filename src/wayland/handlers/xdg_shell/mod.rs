@@ -295,6 +295,9 @@ impl XdgShellHandler for State {
                     .cloned()
             })
             .unwrap_or_else(|| seat.focused_or_active_output());
+        let output = shell
+            .stream_output_for(&CosmicSurface::from(surface.clone()))
+            .unwrap_or(output);
 
         let target = shell.fullscreen_on_own_desktop(
             &surface,
