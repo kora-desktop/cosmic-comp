@@ -1315,6 +1315,7 @@ impl XwmHandler for State {
         let mut shell = self.common.shell.write();
         if window.is_override_redirect() {
             shell.override_redirect_windows.retain(|or| or != &window);
+            shell.stream_overrides.retain(|(or, _)| or != &window);
         } else {
             let seat = shell.seats.last_active().clone();
             shell.unmap_surface(&window, &seat, &mut self.common.toplevel_info_state);
@@ -1486,7 +1487,7 @@ impl XwmHandler for State {
                 }
             }
 
-            let geo = window.geometry().as_global();
+            let geo = shell.override_redirect_rect(&window, window.geometry().as_global());
             for (output, overlap) in shell.outputs().cloned().map(|o| {
                 let intersection = o.geometry().intersection(geo);
                 (o, intersection)

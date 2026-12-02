@@ -5,6 +5,8 @@
 //! before it runs anything), so every process the game starts, however it forks or
 //! re-parents, is found by its cgroup when it maps a window.
 
+use smithay::utils::{Logical, Rectangle};
+
 /// Placements by unit, as (unit, stream output name).
 #[derive(Debug, Default)]
 pub struct StreamPlaces {
@@ -55,6 +57,51 @@ fn in_unit(cgroup: &str, unit: &str) -> bool {
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
         .is_some_and(|path| path.split('/').any(|part| part == unit))
+}
+
+/// Where a placed game's override-redirect window `rect` (a splash, a menu) is drawn, always
+/// whole on its stream output: centred there already, it is only pushed inside; else moved
+/// there at the same relative spot it had on `screen` (the output it would have shown on).
+pub fn onto_stream(
+    rect: Rectangle<i32, Logical>,
+    screen: Option<Rectangle<i32, Logical>>,
+    stream: Rectangle<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let centre = rect.loc + rect.size.downscale(2).to_point();
+    let screen = if stream.contains(centre) {
+        stream
+    } else {
+        screen.unwrap_or(stream)
+    };
+    if screen == stream {
+        let inside =
+            |at: i32, len: i32, to: i32, to_len: i32| at.clamp(to, (to + to_len - len).max(to));
+        let x = inside(rect.loc.x, rect.size.w, stream.loc.x, stream.size.w);
+        let y = inside(rect.loc.y, rect.size.h, stream.loc.y, stream.size.h);
+        return Rectangle::new((x, y).into(), rect.size);
+    }
+    let along = |at: i32, len: i32, from: i32, from_len: i32, to: i32, to_len: i32| {
+        let room = f64::from((from_len - len).max(1));
+        let fraction = (f64::from(at - from) / room).clamp(0.0, 1.0);
+        to + (fraction * f64::from((to_len - len).max(0))).round() as i32
+    };
+    let x = along(
+        rect.loc.x,
+        rect.size.w,
+        screen.loc.x,
+        screen.size.w,
+        stream.loc.x,
+        stream.size.w,
+    );
+    let y = along(
+        rect.loc.y,
+        rect.size.h,
+        screen.loc.y,
+        screen.size.h,
+        stream.loc.y,
+        stream.size.h,
+    );
+    Rectangle::new((x, y).into(), rect.size)
 }
 
 /// A unit a game can run in: a scope or a service, by its bare name.
@@ -131,5 +178,46 @@ mod tests {
         ] {
             assert!(valid_unit(bad).is_err(), "{bad:?}");
         }
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    const SCREEN: (i32, i32, i32, i32) = (0, 0, 1920, 1080);
+    const STREAM: (i32, i32, i32, i32) = (1920, 0, 2400, 1080);
+
+    fn onto(r: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+        let (s, v) = (SCREEN, STREAM);
+        onto_stream(r, Some(rect(s.0, s.1, s.2, s.3)), rect(v.0, v.1, v.2, v.3))
+    }
+
+    /// A splash centred on the screen is drawn centred on the stream output.
+    #[test]
+    fn a_splash_on_the_screen_moves_to_the_stream_centre() {
+        assert_eq!(onto(rect(760, 340, 400, 400)), rect(2920, 340, 400, 400));
+    }
+
+    /// A menu of the game's window stays where the game put it, pushed inside the stream output.
+    #[test]
+    fn a_window_on_the_stream_output_stays_on_it() {
+        assert_eq!(onto(rect(2000, 50, 200, 300)), rect(2000, 50, 200, 300));
+        assert_eq!(onto(rect(1900, 900, 200, 300)), rect(1920, 780, 200, 300));
+    }
+
+    /// Corners stay in their corner, and nothing hangs off the stream output's edges.
+    #[test]
+    fn it_keeps_its_corner_and_stays_inside() {
+        assert_eq!(onto(rect(0, 0, 100, 50)), rect(1920, 0, 100, 50));
+        assert_eq!(onto(rect(1820, 1030, 100, 50)), rect(4220, 1030, 100, 50));
+        assert_eq!(onto(rect(-500, 0, 3000, 2000)), rect(1920, 0, 3000, 2000));
+    }
+
+    /// One outside every output is drawn on the stream output by its own measure.
+    #[test]
+    fn one_on_no_output_lands_inside() {
+        let v = STREAM;
+        let moved = onto_stream(rect(-900, 5000, 300, 200), None, rect(v.0, v.1, v.2, v.3));
+        assert_eq!(moved, rect(1920, 880, 300, 200));
     }
 }
