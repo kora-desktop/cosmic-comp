@@ -5159,6 +5159,133 @@ impl Shell {
         self.outputs().find(|output| output.name() == name).cloned()
     }
 
+    /// Placing `unit` on `stream` again moves its open windows there, fullscreen, and its
+    /// game-mode session with them; later windows open there by themselves.
+    pub fn move_unit_to_stream(
+        &mut self,
+        unit: &str,
+        stream: &Output,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+        evlh: &LoopHandle<'static, State>,
+    ) {
+        let in_unit = |window: &CosmicSurface| {
+            window
+                .pid()
+                .and_then(|pid| self.stream_places.for_pid(pid))
+                .is_some_and(|(u, _)| u == unit)
+        };
+        let mut found = Vec::new();
+        let mut realm_of_first = None;
+        for realm in self.realms.values() {
+            for space in realm.spaces() {
+                let fullscreen = space.get_fullscreen_surfaces().map(|f| (&f.surface, true));
+                let mapped = space
+                    .mapped()
+                    .flat_map(|m| m.windows())
+                    .map(|(w, _)| w)
+                    .collect::<Vec<_>>();
+                let on_desktop = mapped.iter().map(|w| (w, false));
+                for (window, is_fullscreen) in fullscreen.chain(on_desktop) {
+                    if !in_unit(window) {
+                        continue;
+                    }
+                    realm_of_first.get_or_insert_with(|| self.client_workspace(window));
+                    found.push(crate::stream_place::Found {
+                        window: (window.clone(), space.handle),
+                        output: space.output.name(),
+                        fullscreen: is_fullscreen,
+                        dialog: window.has_parent() || layout::is_dialog(window),
+                    });
+                }
+            }
+        }
+        for (or, at) in &mut self.stream_overrides {
+            if in_unit(&CosmicSurface::from(or.clone())) {
+                *at = stream.clone();
+            }
+        }
+        let steps = crate::stream_place::relocations(found, &stream.name());
+        let Some(tag) = realm_of_first else {
+            return;
+        };
+        if steps.is_empty() {
+            return;
+        }
+        let realm = crate::workspace_tag::realm_for(tag.as_deref(), &self.active_realm);
+        self.bind_stream_realm(stream, &realm, workspace_state);
+        let Some(to) = self
+            .workspaces()
+            .spaces_for_output(stream)
+            .find(|ws| ws.is_empty())
+            .or_else(|| self.workspaces().spaces_for_output(stream).last())
+            .map(|ws| ws.handle)
+        else {
+            return;
+        };
+        let mut moved = Vec::new();
+        for ((window, from), step) in steps {
+            // The screen it leaves shows the desktop game mode came from, as when the game is
+            // moved by hand; the stream output goes back to what it showed.
+            let leaving = (self.game_mode.active
+                && self.game_mode.game_surface.as_ref() == Some(&window))
+            .then(|| {
+                (
+                    self.space_for_handle_any_realm(&from)
+                        .map(|ws| ws.output.clone()),
+                    self.active_space(stream).map(|ws| ws.handle),
+                    self.game_mode.home_workspace.filter(|home| *home != from),
+                )
+            });
+            match step {
+                crate::stream_place::Step::Move => {
+                    let _ = self.move_window(
+                        None,
+                        &window,
+                        &from,
+                        &to,
+                        false,
+                        None,
+                        workspace_state,
+                        evlh,
+                    );
+                }
+                crate::stream_place::Step::Fullscreen => {
+                    let _ = self.fullscreen_request_on(&window, stream.clone(), evlh, Some(to));
+                }
+            }
+            if let Some((Some(from_output), shown, left_home)) = leaving
+                && from_output != *stream
+            {
+                self.game_mode.home_workspace = shown;
+                if let Some(idx) =
+                    left_home.and_then(|home| self.workspaces().idx_for_handle(&from_output, &home))
+                {
+                    let _ = self.activate(
+                        &from_output,
+                        idx,
+                        WorkspaceDelta::new_shortcut(),
+                        workspace_state,
+                    );
+                }
+            }
+            moved.push(window);
+        }
+        if let Some(idx) = self.workspaces().idx_for_handle(stream, &to) {
+            let _ = self.activate(stream, idx, WorkspaceDelta::new_shortcut(), workspace_state);
+        }
+        if self.game_mode.active
+            && self
+                .game_mode
+                .game_surface
+                .as_ref()
+                .is_some_and(|game| moved.contains(game))
+        {
+            self.game_mode.follow_to(to, stream);
+            self.refresh_game_scaling();
+        }
+        self.refresh_auto_hide();
+    }
+
     /// A placed game's own windows open fullscreen on its stream output, so their first
     /// configure already has its size; its dialogs open there over them.
     pub fn place_pending_on_stream(&mut self, surface: &CosmicSurface) {

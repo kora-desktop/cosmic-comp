@@ -278,7 +278,25 @@ impl State {
                 let result = match self.common.virtual_outputs.owner_of(&name) {
                     Some(o) if o == owner => {
                         info!(%name, %unit, "windows of the unit open on the stream output");
-                        self.common.shell.write().stream_places.place(&unit, &name);
+                        let stream = self
+                            .common
+                            .shell
+                            .read()
+                            .outputs()
+                            .find(|output| output.name() == name)
+                            .cloned();
+                        let shell = self.common.shell.clone();
+                        let mut shell = shell.write();
+                        shell.stream_places.place(&unit, &name);
+                        // Windows the unit already has move now, not only the ones it opens.
+                        if let Some(stream) = stream {
+                            shell.move_unit_to_stream(
+                                &unit,
+                                &stream,
+                                &mut self.common.workspace_state.update(),
+                                &self.common.event_loop_handle,
+                            );
+                        }
                         Ok(())
                     }
                     _ => Err(format!("no stream output {name} of this connection")),
