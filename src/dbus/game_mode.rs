@@ -161,7 +161,7 @@ fn quick_access_from_launcher<C: PartialEq>(
 
 /// Whether `window` is the launcher's own, from a client that may be the launcher in the
 /// session's workspace.
-fn is_session_launcher_window(shell: &Shell, window: &CosmicSurface) -> bool {
+pub fn is_session_launcher_window(shell: &Shell, window: &CosmicSurface) -> bool {
     is_launcher_window(window)
         && shell.in_game_mode_workspace(window)
         && window

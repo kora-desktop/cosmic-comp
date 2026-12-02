@@ -9210,12 +9210,15 @@ impl Shell {
         // over the game from there, and the game's desktop stays as it is.
         let quick_access =
             self.game_mode.active && crate::dbus::game_mode::is_session_quick_access(self, &window);
+        // A launcher in a workspace is an ordinary window there, not fullscreen.
         let launcher_desktop = quick_access
             .then(|| {
+                let launcher =
+                    |w: &CosmicSurface| crate::dbus::game_mode::is_session_launcher_window(self, w);
                 self.workspaces().spaces().find_map(|ws| {
-                    ws.get_fullscreen_surfaces()
-                        .any(|f| crate::dbus::game_mode::is_launcher_window(&f.surface))
-                        .then_some(ws.handle)
+                    (ws.get_fullscreen_surfaces().any(|f| launcher(&f.surface))
+                        || ws.mapped().any(|m| m.windows().any(|(w, _)| launcher(&w))))
+                    .then_some(ws.handle)
                 })
             })
             .flatten();
