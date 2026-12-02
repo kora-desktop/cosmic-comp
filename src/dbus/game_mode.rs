@@ -3080,25 +3080,30 @@ impl State {
             if !shell.game_session_shown(&shell.game_mode, &output) {
                 return;
             }
+            // A stream output shows only its game, whatever the box does: the launcher
+            // is focused where it is, on a screen.
+            let streamed = crate::backend::virtual_output::is_virtual(&output);
             // The launcher's desktop on this output, else the one game mode was entered from.
             let launcher = find_game_surface(&shell, LAUNCHER_APP_ID)
-                .filter(|(_, ws, on, _)| *on == output && *ws != game_ws);
-            let target = (launcher.as_ref().map(|(_, ws, ..)| *ws))
-                .or(shell.game_mode.home_workspace.filter(|ws| *ws != game_ws))
-                .and_then(|ws| shell.workspaces().idx_for_handle(&output, &ws))
-                .or_else(|| {
-                    (shell.workspaces().spaces_for_output(&output))
-                        .position(|ws| ws.handle != game_ws)
-                });
-            let Some(idx) = target else {
-                return;
-            };
-            let _ = shell.activate(
-                &output,
-                idx,
-                WorkspaceDelta::new_shortcut(),
-                &mut self.common.workspace_state.update(),
-            );
+                .filter(|(_, ws, on, _)| (streamed || *on == output) && *ws != game_ws);
+            if !streamed {
+                let target = (launcher.as_ref().map(|(_, ws, ..)| *ws))
+                    .or(shell.game_mode.home_workspace.filter(|ws| *ws != game_ws))
+                    .and_then(|ws| shell.workspaces().idx_for_handle(&output, &ws))
+                    .or_else(|| {
+                        (shell.workspaces().spaces_for_output(&output))
+                            .position(|ws| ws.handle != game_ws)
+                    });
+                let Some(idx) = target else {
+                    return;
+                };
+                let _ = shell.activate(
+                    &output,
+                    idx,
+                    WorkspaceDelta::new_shortcut(),
+                    &mut self.common.workspace_state.update(),
+                );
+            }
             let launcher = launcher
                 .and_then(|(surface, ..)| shell.element_for_surface(&surface).cloned())
                 .map(KeyboardFocusTarget::Element);
