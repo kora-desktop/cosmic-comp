@@ -104,6 +104,46 @@ pub fn onto_stream(
     Rectangle::new((x, y).into(), rect.size)
 }
 
+/// A window of a placed unit, as the shell finds it when the unit is placed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found<K> {
+    pub window: K,
+    /// The output it is on.
+    pub output: String,
+    pub fullscreen: bool,
+    /// A dialog or child window: it moves along, but is never made fullscreen.
+    pub dialog: bool,
+}
+
+/// What brings a window onto its stream output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// A window on a desktop: it goes fullscreen on the stream output.
+    Fullscreen,
+    /// A fullscreen window or a dialog: it moves there as it is.
+    Move,
+}
+
+/// The windows of a unit just placed on `stream` that must move there, windows first and
+/// dialogs after them, so a dialog lands over its window. A window already fullscreen on
+/// `stream`, and a dialog already on it, stay.
+pub fn relocations<K>(found: Vec<Found<K>>, stream: &str) -> Vec<(K, Step)> {
+    let (dialogs, windows): (Vec<_>, Vec<_>) = found.into_iter().partition(|f| f.dialog);
+    let windows = windows.into_iter().filter_map(|f| {
+        let step = match (f.fullscreen, f.output == stream) {
+            (true, true) => return None,
+            (true, false) => Step::Move,
+            (false, _) => Step::Fullscreen,
+        };
+        Some((f.window, step))
+    });
+    let dialogs = dialogs
+        .into_iter()
+        .filter(|f| f.output != stream)
+        .map(|f| (f.window, Step::Move));
+    windows.chain(dialogs).collect()
+}
+
 /// A unit a game can run in: a scope or a service, by its bare name.
 pub fn valid_unit(unit: &str) -> Result<(), String> {
     let stem = unit
@@ -162,6 +202,55 @@ mod tests {
         assert_eq!(places.for_cgroup(GAME), None);
         places.clear_unit("play-game-8.scope");
         assert!(places.is_empty());
+    }
+
+    fn found(window: u32, output: &str, fullscreen: bool, dialog: bool) -> Found<u32> {
+        Found {
+            window,
+            output: output.to_owned(),
+            fullscreen,
+            dialog,
+        }
+    }
+
+    #[test]
+    fn a_fullscreen_window_on_another_output_moves_to_the_stream() {
+        let found = vec![found(1, "VIRTUAL-1", true, false)];
+        assert_eq!(relocations(found, "VIRTUAL-2"), [(1, Step::Move)]);
+    }
+
+    #[test]
+    fn a_window_on_a_desktop_goes_fullscreen_on_the_stream() {
+        let found = vec![
+            found(1, "eDP-1", false, false),
+            found(2, "VIRTUAL-2", false, false),
+        ];
+        assert_eq!(
+            relocations(found, "VIRTUAL-2"),
+            [(1, Step::Fullscreen), (2, Step::Fullscreen)]
+        );
+    }
+
+    #[test]
+    fn a_window_already_fullscreen_on_the_stream_stays() {
+        let found = vec![
+            found(1, "VIRTUAL-2", true, false),
+            found(2, "VIRTUAL-2", false, true),
+        ];
+        assert!(relocations(found, "VIRTUAL-2").is_empty());
+    }
+
+    #[test]
+    fn dialogs_move_after_their_windows_and_never_go_fullscreen() {
+        let found = vec![
+            found(1, "eDP-1", false, true),
+            found(2, "eDP-1", true, false),
+            found(3, "eDP-1", false, true),
+        ];
+        assert_eq!(
+            relocations(found, "VIRTUAL-2"),
+            [(2, Step::Move), (1, Step::Move), (3, Step::Move)]
+        );
     }
 
     #[test]
