@@ -31,7 +31,7 @@ use smithay::{
         wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
         wayland_server::backend::GlobalId,
     },
-    utils::{Monotonic, Time, Transform},
+    utils::{Logical, Monotonic, Point, Time, Transform},
     wayland::{
         dmabuf::get_dmabuf,
         image_copy_capture::{CaptureFailureReason, Frame, SessionRef},
@@ -296,9 +296,53 @@ impl Common {
             info!(name = %output.name(), scale, "virtual output follows the Xwayland scale");
         }
         let mut shell = self.shell.write();
+        // A new width moves the ones right of it.
+        place_virtual_outputs(shell.outputs());
         shell.workspaces_mut().recalculate();
         shell.refit_fullscreen(RefitPass::Output);
     }
+
+    /// Moves the virtual outputs right of the screens again, after a screen changed size or
+    /// place outside an output configuration (a resized winit window).
+    pub fn place_virtual_outputs(&self) {
+        let mut shell = self.shell.write();
+        if !place_virtual_outputs(shell.outputs()) {
+            return;
+        }
+        shell.workspaces_mut().recalculate();
+        shell.refit_fullscreen(RefitPass::Output);
+        // Same scale, so only the X position changes.
+        shell.refit_fullscreen(RefitPass::Xwayland { rescaled: &[] });
+    }
+}
+
+/// Puts the virtual outputs in a row right of every screen, keeping their order, so a
+/// screen that grows, moves or arrives never overlaps one. Only their place changes, so
+/// neither a client nor a capture sees a new size. Returns whether one moved.
+pub fn place_virtual_outputs<'a>(outputs: impl IntoIterator<Item = &'a Output>) -> bool {
+    let (mut streams, screens): (Vec<&Output>, Vec<&Output>) =
+        outputs.into_iter().partition(|o| is_virtual(o));
+    streams.sort_by_key(|o| o.current_location().x);
+    let mut x = screens
+        .iter()
+        .map(|o| {
+            let geometry = o.geometry();
+            geometry.loc.x + geometry.size.w
+        })
+        .max()
+        .unwrap_or(0);
+    let mut moved = false;
+    for output in streams {
+        let loc = Point::<i32, Logical>::from((x, 0));
+        if output.current_location() != loc {
+            output.change_current_state(None, None, None, Some(loc));
+            output.config_mut().position = (x.max(0) as u32, 0);
+            info!(name = %output.name(), x, "virtual output moved right of the screens");
+            moved = true;
+        }
+        x += output.geometry().size.w;
+    }
+    moved
 }
 
 impl State {
@@ -705,5 +749,46 @@ mod tests {
         let stream = new_output("VIRTUAL-1", mode, (0, 0), 1.0);
         let only = xwayland_scale_for(XwaylandDescaling::Fractional, std::iter::once(&stream));
         assert_eq!(only, 1.0);
+    }
+
+    // A laptop screen going from 150% to 100% grew from 1707 to 2560 wide, over the stream.
+    #[test]
+    fn a_screen_that_grows_or_arrives_never_overlaps_a_stream_output() {
+        let mode = StreamMode::new(2400, 1080, 120_000).unwrap();
+        let screen = screen_at(1.5);
+        let first = new_output("VIRTUAL-1", mode, (1707, 0), 1.5);
+        let second = new_output("VIRTUAL-2", mode, (1707 + 1600, 0), 1.5);
+        assert!(!place_virtual_outputs([&second, &screen, &first]));
+
+        let apart = |screens: &[&Output]| {
+            for stream in [&first, &second] {
+                for screen in screens {
+                    assert!(!stream.geometry().overlaps(screen.geometry()));
+                }
+                assert_eq!(stream.current_mode().unwrap().size, (2400, 1080).into());
+                assert_eq!(stream.geometry().size, (1600, 720).into(), "no new size");
+            }
+            assert!(!first.geometry().overlaps(second.geometry()));
+            assert!(first.current_location().x < second.current_location().x);
+        };
+
+        screen.change_current_state(None, None, Some(Scale::Fractional(1.0)), None);
+        assert!(place_virtual_outputs([&second, &screen, &first]));
+        assert_eq!(first.current_location(), (2560, 0).into());
+        assert_eq!(second.current_location(), (2560 + 1600, 0).into());
+        assert_eq!(first.config().position, (2560, 0));
+        apart(&[&screen]);
+
+        let monitor = screen_at(1.0);
+        monitor.change_current_state(None, None, None, Some((2560, 400).into()));
+        assert!(place_virtual_outputs([&screen, &monitor, &first, &second]));
+        assert_eq!(first.current_location(), (2560 * 2, 0).into());
+        apart(&[&screen, &monitor]);
+
+        // Back to one screen at 150%: they follow it, with no gap left.
+        screen.change_current_state(None, None, Some(Scale::Fractional(1.5)), None);
+        assert!(place_virtual_outputs([&screen, &first, &second]));
+        assert_eq!(first.current_location(), (1707, 0).into());
+        apart(&[&screen]);
     }
 }

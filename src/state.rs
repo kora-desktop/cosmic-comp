@@ -772,6 +772,9 @@ impl LockedBackend<'_> {
             output.set_mirroring(mirrored);
         }
 
+        // A screen that grew or arrived would overlap a stream output.
+        crate::backend::virtual_output::place_virtual_outputs(shell_ref.outputs());
+
         // Update layout for changes in resolution, scale, orientation
         shell_ref.workspaces_mut().recalculate();
         shell_ref.refit_fullscreen(RefitPass::Output);

@@ -482,6 +482,7 @@ impl State {
                     output.change_current_state(Some(mode), None, None, Some(position.into()));
                     layer_map_for_output(output).arrange();
                 }
+                self.common.place_virtual_outputs();
                 self.common.output_configuration_state.update();
                 render_ping.ping();
             }
