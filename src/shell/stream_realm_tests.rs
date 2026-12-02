@@ -55,6 +55,7 @@ fn realm(state: &mut WorkspaceState<State>, outputs: &[&Output]) -> Workspaces {
         persisted_workspaces: Vec::new(),
         dynamic: true,
         fullscreen_desktops: Vec::new(),
+        left_on_screen: Vec::new(),
     }
 }
 
