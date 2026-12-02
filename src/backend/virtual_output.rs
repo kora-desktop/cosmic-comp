@@ -140,6 +140,59 @@ struct VirtualOutput {
     deadline: Duration,
     sequence: u64,
     feedback: Option<OutputPresentationFeedback>,
+    stats: TickStats,
+}
+
+/// Counts over a few seconds: a late tick shows the loop was busy elsewhere.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct TickStats {
+    since: Option<Duration>,
+    ticks: u32,
+    drawn: u32,
+    captures: u32,
+    late_max: Duration,
+    late_sum: Duration,
+}
+
+impl TickStats {
+    const PERIOD: Duration = Duration::from_secs(5);
+
+    fn note(&mut self, late: Duration, captures: usize, drawn: bool) {
+        self.ticks += 1;
+        self.drawn += u32::from(drawn);
+        self.captures += captures as u32;
+        self.late_max = self.late_max.max(late);
+        self.late_sum += late;
+    }
+
+    fn take_if_due(&mut self, now: Duration) -> Option<TickStats> {
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_sub(since) < Self::PERIOD {
+            return None;
+        }
+        Some(std::mem::replace(
+            self,
+            TickStats {
+                since: Some(now),
+                ..Default::default()
+            },
+        ))
+    }
+}
+
+impl fmt::Display for TickStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mean = self.late_sum.checked_div(self.ticks).unwrap_or_default();
+        write!(
+            f,
+            "ticks={} drawn={} captures={} late_mean={:.2}ms late_max={:.2}ms",
+            self.ticks,
+            self.drawn,
+            self.captures,
+            mean.as_secs_f64() * 1000.0,
+            self.late_max.as_secs_f64() * 1000.0
+        )
+    }
 }
 
 #[derive(Default)]
@@ -262,6 +315,7 @@ impl State {
             deadline,
             sequence: 0,
             feedback: None,
+            stats: TickStats::default(),
         });
         info!(
             %name,
@@ -318,6 +372,7 @@ impl State {
         };
         let output = virt.output.clone();
         let deadline = virt.deadline;
+        let late = Duration::from(self.common.clock.now()).saturating_sub(deadline);
         let interval = virt.timings.refresh_interval();
 
         if virt.timings.pending_frame.is_some() {
@@ -336,11 +391,13 @@ impl State {
             .send_frames(&output, Some(virt.sequence as usize));
 
         let frames = output.take_pending_frames();
+        let captures = frames.len();
         let dirty = output
             .user_data()
             .get::<VirtualMarker>()
             .is_some_and(|marker| marker.dirty.swap(false, Ordering::Relaxed));
-        if !frames.is_empty() || dirty {
+        let drawn = !frames.is_empty() || dirty;
+        if drawn {
             virt.timings.start_render(&self.common.clock);
             match draw(&mut self.backend, &self.common, &mut virt, frames) {
                 Some(states) => {
@@ -357,11 +414,11 @@ impl State {
                 None => virt.timings.discard_current_frame(),
             }
         }
-        if virt.sequence.is_multiple_of(600) {
-            debug!(%name, fps = virt.timings.avg_fps(), "virtual output frame rate");
-        }
-
         let now = Duration::from(self.common.clock.now());
+        virt.stats.note(late, captures, drawn);
+        if let Some(stats) = virt.stats.take_if_due(now) {
+            debug!(%name, %stats, "virtual output rate");
+        }
         virt.deadline = next_deadline(deadline, interval, now);
         let wait = virt.deadline - now;
         self.common.virtual_outputs.outputs.push(virt);
@@ -500,6 +557,21 @@ mod tests {
         assert_eq!(next_deadline(ms(100), ms(10), ms(101)), ms(110));
         assert_eq!(next_deadline(ms(100), ms(10), ms(110)), ms(120));
         assert_eq!(next_deadline(ms(100), ms(10), ms(135)), ms(140));
+    }
+
+    #[test]
+    fn tick_counts_are_reported_once_per_period_and_start_over() {
+        let ms = Duration::from_millis;
+        let mut stats = TickStats::default();
+        assert_eq!(stats.take_if_due(ms(0)), None);
+        stats.note(ms(1), 1, true);
+        stats.note(ms(3), 0, false);
+        assert_eq!(stats.take_if_due(ms(4_999)), None);
+        let due = stats.take_if_due(ms(5_000)).unwrap();
+        assert_eq!((due.ticks, due.drawn, due.captures), (2, 1, 1));
+        assert_eq!((due.late_max, due.late_sum), (ms(3), ms(4)));
+        assert_eq!(stats.ticks, 0);
+        assert_eq!(stats.take_if_due(ms(9_999)), None);
     }
 
     #[test]
