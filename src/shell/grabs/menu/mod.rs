@@ -28,8 +28,8 @@ use icetron_p::components::{
 use icetron_p::icetron_themes::Icon;
 use icetron_p::prelude::styled_text;
 use icetron_p::prelude::{
-    DropdownItem, DropdownSection, HaloCommand, HaloCommandGroup, dropdown, halo_ask_footer,
-    matching, reveal_active_row, step_focus,
+    DropdownItem, DropdownSection, HaloCommand, HaloCommandGroup, PALETTE_ROWS_HEIGHT, dropdown,
+    halo_ask_footer, matching, reveal_active_row, step_focus,
 };
 use smithay::{
     backend::{
@@ -363,8 +363,11 @@ pub struct Palette {
     active: Mutex<usize>,
     /// The tallest the card may be: the room the output leaves it.
     max_height: Option<f32>,
-    /// The row list's height once the card had to be capped to fit.
+    /// The row list's height once it scrolls: the design's box, or less where
+    /// the output is short.
     rows_cap: Mutex<Option<f32>>,
+    /// How many rows Page Up and Page Down move.
+    page: Mutex<usize>,
 }
 
 impl fmt::Debug for Palette {
@@ -394,6 +397,7 @@ impl Palette {
             active: Mutex::new(top),
             max_height: None,
             rows_cap: Mutex::new(None),
+            page: Mutex::new(usize::MAX),
         }
     }
 
@@ -824,8 +828,8 @@ impl Program for ContextMenu {
                                     .intersection(**rect)
                                     .map(|rect| rect.size.w * rect.size.h)
                             })
-                            .unwrap()
-                            .loc;
+                            .map(|rect| keep_inside(*rect, output.geometry()))
+                            .unwrap();
                             element.output_enter(&output, element.bbox());
                             element.set_additional_scale(*grab_state.scale.lock().unwrap());
 
@@ -891,8 +895,7 @@ impl Program for ContextMenu {
                 .on_hover(Message::Hover)
                 // The compositor blurs the surface behind this one already.
                 .backdrop(false)
-                // The card grows to its rows until it meets the output's
-                // usable area; past that the rows scroll.
+                // Rows that fit the design's box grow the card; past it they scroll.
                 .rows_height(*palette.rows_cap.lock().unwrap());
             card = card.footer(halo_ask_footer(
                 crate::fl!("halo-ask-chat"),
@@ -1966,10 +1969,11 @@ impl MenuGrab {
         let mut min_size = element.minimum_size();
         if is_palette {
             let chrome = (padding.top + padding.bottom) as i32;
-            if let Some(cap) = palette_rows_cap(&element, min_size.h - chrome) {
+            if let Some(fit) = palette_rows_fit(&element, min_size.h - chrome) {
                 element.with_program(|p| {
                     if let Some(palette) = p.palette.as_ref() {
-                        *palette.rows_cap.lock().unwrap() = Some(cap);
+                        *palette.rows_cap.lock().unwrap() = Some(fit.height);
+                        *palette.page.lock().unwrap() = fit.page;
                     }
                 });
                 min_size = element.minimum_size();
@@ -2003,8 +2007,8 @@ impl MenuGrab {
                         .intersection(**rect)
                         .map(|rect| rect.size.w * rect.size.h)
                 })
+                .map(|rect| keep_inside(*rect, output.geometry()))
                 .unwrap()
-                .loc
         };
 
         element.output_enter(&output, element.bbox());
@@ -2108,14 +2112,21 @@ impl Drop for MenuGrab {
     }
 }
 
-/// The row list's height that keeps a palette card of natural height `card`
-/// within its room, or `None` when it fits as it is.
-fn palette_rows_cap(element: &IcedElement<ContextMenu>, card: i32) -> Option<f32> {
-    let room = element.with_program(|p| p.palette.as_ref()?.max_height)?;
-    if card as f32 <= room {
-        return None;
-    }
-    // Everything but the rows: the search field, the footer, the card's edges.
+/// The palette's scroll box: its height, and how many rows a page key moves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RowsFit {
+    height: f32,
+    page: usize,
+}
+
+/// The scroll box for a palette card of natural height `card`: the design's
+/// box, shorter where the card would not fit its room, or `None` when every
+/// row fits as it is.
+fn palette_rows_fit(element: &IcedElement<ContextMenu>, card: i32) -> Option<RowsFit> {
+    let (room, count) = element.with_program(|p| {
+        let palette = p.palette.as_ref()?;
+        Some((palette.max_height, palette.commands.len()))
+    })?;
     let set = |cap: Option<f32>| {
         element.with_program(|p| {
             if let Some(palette) = p.palette.as_ref() {
@@ -2123,12 +2134,35 @@ fn palette_rows_cap(element: &IcedElement<ContextMenu>, card: i32) -> Option<f32
             }
         })
     };
+    // Everything but the rows: the search field, the footer, the card's edges.
     set(Some(0.0));
     let empty = element.minimum_size().h;
     set(None);
-    let natural = element.minimum_size().h;
-    let rows = (natural - empty) as f32;
-    Some((rows - (card as f32 - room)).max(0.0))
+    let rows = (element.minimum_size().h - empty) as f32;
+    let room = room.map_or(f32::INFINITY, |room| rows - (card as f32 - room));
+    let height = PALETTE_ROWS_HEIGHT.min(room).max(0.0);
+    if rows <= height {
+        return None;
+    }
+    // Headings take a share of every page, so count the rows a box holds on average.
+    let page = (height * count as f32 / rows).floor().max(1.0) as usize;
+    Some(RowsFit { height, page })
+}
+
+/// Where `rect` goes once slid into `bounds`, its top-left corner kept on
+/// screen when it is larger than them.
+fn keep_inside(rect: Rectangle<i32, Global>, bounds: Rectangle<i32, Global>) -> Point<i32, Global> {
+    let x = rect
+        .loc
+        .x
+        .min(bounds.loc.x + bounds.size.w - rect.size.w)
+        .max(bounds.loc.x);
+    let y = rect
+        .loc
+        .y
+        .min(bounds.loc.y + bounds.size.h - rect.size.h)
+        .max(bounds.loc.y);
+    Point::from((x, y))
 }
 
 /// The palette's search field, named so the grab can focus it on open.
@@ -2255,7 +2289,7 @@ impl PaletteKeyboardGrab {
     }
 
     /// Move the palette's highlight, and scroll its rows to keep it in view.
-    fn step(&self, delta: isize) {
+    fn step(&self, step: PaletteStep) {
         let Some(grab_state) = self.seat.user_data().get::<SeatMenuGrabState>() else {
             return;
         };
@@ -2270,10 +2304,12 @@ impl PaletteKeyboardGrab {
             return;
         };
         drop(guard);
-        if element.with_program(|menu| menu.palette.is_none()) {
+        let Some(page) =
+            element.with_program(|menu| Some(*menu.palette.as_ref()?.page.lock().unwrap()))
+        else {
             return;
-        }
-        element.queue_message(Message::Step(delta));
+        };
+        element.queue_message(Message::Step(step.rows(page)));
         // Back on the top row, show the heading above it too.
         if element.with_program(|menu| menu.palette.as_ref().is_some_and(Palette::at_top)) {
             element.queue_operation(ScrollToTop);
@@ -2340,9 +2376,9 @@ impl KeyboardGrab<State> for PaletteKeyboardGrab {
             return;
         }
         // The search field has no use for these: they move the highlight.
-        if let Some(delta) = palette_step(sym) {
+        if let Some(step) = palette_step(sym) {
             if state == KeyState::Pressed {
-                self.step(delta);
+                self.step(step);
             }
             return;
         }
@@ -2439,10 +2475,31 @@ impl iced_core::widget::Operation<()> for ScrollToTop {
     }
 }
 
-fn palette_step(sym: Keysym) -> Option<isize> {
+/// A key that moves the palette's highlight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaletteStep {
+    Rows(isize),
+    Pages(isize),
+}
+
+impl PaletteStep {
+    /// The rows this step moves, with `page` rows to a page.
+    fn rows(self, page: usize) -> isize {
+        match self {
+            PaletteStep::Rows(rows) => rows,
+            PaletteStep::Pages(pages) => {
+                pages.saturating_mul(isize::try_from(page).unwrap_or(isize::MAX))
+            }
+        }
+    }
+}
+
+fn palette_step(sym: Keysym) -> Option<PaletteStep> {
     match sym {
-        Keysym::Down | Keysym::KP_Down | Keysym::Tab => Some(1),
-        Keysym::Up | Keysym::KP_Up | Keysym::ISO_Left_Tab => Some(-1),
+        Keysym::Down | Keysym::KP_Down | Keysym::Tab => Some(PaletteStep::Rows(1)),
+        Keysym::Up | Keysym::KP_Up | Keysym::ISO_Left_Tab => Some(PaletteStep::Rows(-1)),
+        Keysym::Page_Down | Keysym::KP_Page_Down => Some(PaletteStep::Pages(1)),
+        Keysym::Page_Up | Keysym::KP_Page_Up => Some(PaletteStep::Pages(-1)),
         _ => None,
     }
 }
