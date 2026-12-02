@@ -533,6 +533,24 @@ pub struct GameMode {
     pub session_output: Option<String>,
 }
 
+impl GameMode {
+    /// Records a `SetOverlay` assertion.
+    pub fn assert_overlay(&mut self, visible: bool, blocking: bool) {
+        self.overlay_asserted = visible;
+        self.overlay_blocking = visible && blocking;
+    }
+
+    /// Whether an overlay is up over the game, given whether an overlay window is present.
+    pub fn overlay_up(&self, window_present: bool) -> bool {
+        self.active && (window_present || self.overlay_asserted)
+    }
+
+    /// Whether the game may tear: never under an overlay, which must composite above it.
+    pub fn tears(&self, tearing: bool) -> bool {
+        tearing && !self.overlay_active
+    }
+}
+
 #[derive(Debug)]
 pub struct Shell {
     /// Private on purpose. A *realm* — the user-facing "workspace", the vertical
