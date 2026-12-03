@@ -183,6 +183,31 @@ fn game_left_session(active: bool, shown: Option<u32>, next: u32) -> bool {
     active && next == LAUNCHER_APP_ID && shown.is_some_and(|shown| shown != LAUNCHER_APP_ID)
 }
 
+/// Where Play comes forward when asked for during a game on `game_output`: on the screen it
+/// is on, given as that screen and Play's desktop. Taking the game's screen when Play was on
+/// another left focus on an empty desktop there, so the next Super opened the desktop launcher.
+/// With no Play window, the game's screen goes to `home`.
+pub(crate) fn launcher_destination<W: Copy>(
+    game_output: &Output,
+    launcher: Option<(&Output, W)>,
+    home: Option<W>,
+) -> (Output, Option<W>) {
+    match launcher {
+        Some((on, desktop)) => (on.clone(), Some(desktop)),
+        None => (game_output.clone(), home),
+    }
+}
+
+/// Whether a layer armed to go on a click elsewhere goes as the game comes back on its
+/// screen: the desktop launcher held the keyboard and stayed drawn over the game.
+pub(crate) fn dismissed_when_game_returns(
+    armed: bool,
+    on_output: bool,
+    from_launcher: bool,
+) -> bool {
+    armed && on_output && !from_launcher
+}
+
 /// Whether an overlay claim draws a window over the game. The launcher's window is drawn
 /// there only while it is off screen: shown on its own desktop, its menus are its own.
 fn drawn_over_game(x11_overlay: bool, session_launcher: bool, on_screen: bool) -> bool {
@@ -3179,15 +3204,24 @@ impl State {
 
     /// Quick access stands over the game on screen. Once the game leaves the screen, as when
     /// Play comes forward over it, the session's quick access closes and its assertion goes.
-    fn close_quick_access_left_behind(&mut self) {
+    /// When it comes back, what that screen's desktop called up goes as for a click on the game.
+    fn follow_game_on_screen(&mut self) {
         let quick_access = {
             let mut shell = self.common.shell.write();
-            let shown = (shell.game_mode.output.as_ref())
+            let output = shell.game_mode.output.clone();
+            let shown = (output.as_ref())
                 .is_some_and(|output| shell.game_session_shown(&shell.game_mode, output));
-            if !shell.game_mode.left_screen(shown) {
-                return;
+            let change = shell.game_mode.screen_changed(shown);
+            match (change, output) {
+                (Some(true), Some(output)) => {
+                    let launcher = launcher_client(&shell);
+                    drop(shell);
+                    self.dismiss_desktop_layers(&output, launcher.as_ref());
+                    return;
+                }
+                (Some(false), _) => session_quick_access(&shell),
+                _ => return,
             }
-            session_quick_access(&shell)
         };
         if quick_access.is_empty() {
             return;
@@ -3204,10 +3238,41 @@ impl State {
         self.refresh_overlay_visible();
     }
 
+    /// Dismisses the layers on `output` armed to go on a click elsewhere, as the desktop
+    /// launcher is: holding the keyboard, it stayed drawn over the game. Play's own stay.
+    fn dismiss_desktop_layers(
+        &mut self,
+        output: &Output,
+        launcher: Option<&smithay::reexports::wayland_server::Client>,
+    ) {
+        use crate::wayland::protocols::layer_surface_dismiss::LayerSurfaceDismissControllerData;
+        let to_dismiss: Vec<_> = (self.common.dismiss_controller_registry.get_all())
+            .into_iter()
+            .filter(|controller| {
+                let Some(data) = controller.data::<LayerSurfaceDismissControllerData>() else {
+                    return false;
+                };
+                let Ok(surface) = data.surface.upgrade() else {
+                    return false;
+                };
+                let on_output = smithay::desktop::layer_map_for_output(output)
+                    .layer_for_surface(&surface, smithay::desktop::WindowSurfaceType::TOPLEVEL)
+                    .is_some();
+                let from_launcher = launcher.is_some() && surface.client().as_ref() == launcher;
+                dismissed_when_game_returns(*data.armed.lock().unwrap(), on_output, from_launcher)
+            })
+            .collect();
+        if !to_dismiss.is_empty() {
+            info!(target: GAMING_TARGET, count = to_dismiss.len(), "the game is back on screen; the desktop's popovers go");
+            crate::wayland::protocols::layer_surface_dismiss::fire_dismiss(to_dismiss);
+        }
+    }
+
     /// Brings the game-mode workspace back on screen and focuses its app, if the
     /// user had switched to the desktop.
     /// Play's launcher has no session: asking for it drops a game still waiting for its
-    /// window, or takes the game off screen as a desktop switch would. The game keeps its session.
+    /// window, or takes the game off screen as a desktop switch would. On another screen, Play
+    /// comes forward there and the game stays. The game keeps its session.
     fn show_launcher(&mut self) {
         if !self.common.shell.read().game_mode.active {
             self.exit_game_mode();
@@ -3225,31 +3290,37 @@ impl State {
             if !shell.game_session_shown(&shell.game_mode, &output) {
                 return;
             }
-            // The launcher's desktop on this output, else the one game mode was entered from.
-            let launcher = find_game_surface(&shell, LAUNCHER_APP_ID)
-                .filter(|(_, ws, on, _)| *on == output && *ws != game_ws);
-            let target = (launcher.as_ref().map(|(_, ws, ..)| *ws))
-                .or(shell.game_mode.home_workspace.filter(|ws| *ws != game_ws))
-                .and_then(|ws| shell.workspaces().idx_for_handle(&output, &ws))
+            let launcher =
+                find_game_surface(&shell, LAUNCHER_APP_ID).filter(|(_, ws, ..)| *ws != game_ws);
+            let (on, desktop) = launcher_destination(
+                &output,
+                launcher.as_ref().map(|(_, ws, on, _)| (on, *ws)),
+                shell.game_mode.home_workspace.filter(|ws| *ws != game_ws),
+            );
+            let target = desktop
+                .and_then(|ws| shell.workspaces().idx_for_handle(&on, &ws))
                 .or_else(|| {
-                    (shell.workspaces().spaces_for_output(&output))
-                        .position(|ws| ws.handle != game_ws)
+                    (shell.workspaces().spaces_for_output(&on)).position(|ws| ws.handle != game_ws)
                 });
             let Some(idx) = target else {
                 return;
             };
             let _ = shell.activate(
-                &output,
+                &on,
                 idx,
                 WorkspaceDelta::new_shortcut(),
                 &mut self.common.workspace_state.update(),
             );
+            if on == output {
+                info!(target: GAMING_TARGET, "launcher asked for; the game leaves the screen");
+            } else {
+                info!(target: GAMING_TARGET, "launcher asked for on its own screen; the game stays");
+            }
             let launcher = launcher
                 .and_then(|(surface, ..)| shell.element_for_surface(&surface).cloned())
                 .map(KeyboardFocusTarget::Element);
             (shell.seats.last_active().clone(), launcher)
         };
-        info!(target: GAMING_TARGET, "launcher asked for; the game leaves the screen");
         if let Some(target) = launcher {
             Shell::set_focus(self, Some(&target), &seat, None, true);
         }
@@ -4189,16 +4260,38 @@ mod tests {
             ..Default::default()
         };
         // The game comes up, and quick access opens over it.
-        assert!(!gm.left_screen(false));
-        assert!(!gm.left_screen(true));
-        assert!(!gm.left_screen(true));
+        assert_eq!(gm.screen_changed(false), None);
+        assert_eq!(gm.screen_changed(true), Some(true));
+        assert_eq!(gm.screen_changed(true), None);
         // Play comes forward over the game, which keeps its session: once.
-        assert!(gm.left_screen(false));
-        assert!(!gm.left_screen(false));
-        // Quick access opened over Play's Home stays; back to the game, nothing closes.
-        assert!(!gm.left_screen(true));
+        assert_eq!(gm.screen_changed(false), Some(false));
+        assert_eq!(gm.screen_changed(false), None);
+        // Back to the game: quick access over Play's Home stays, the desktop's popovers go.
+        assert_eq!(gm.screen_changed(true), Some(true));
         // A session started anew has shown nothing yet.
-        assert!(!crate::shell::GameMode::default().left_screen(false));
+        assert_eq!(
+            crate::shell::GameMode::default().screen_changed(false),
+            None
+        );
+    }
+
+    /// Spotlight, opened on the game's screen while another desktop showed there, stayed over
+    /// the game once its desktop came back. Play's own and other screens' layers stay.
+    #[test]
+    fn the_desktop_launcher_goes_when_the_game_comes_back() {
+        assert!(super::dismissed_when_game_returns(true, true, false));
+        assert!(
+            !super::dismissed_when_game_returns(true, true, true),
+            "Play's own"
+        );
+        assert!(
+            !super::dismissed_when_game_returns(true, false, false),
+            "another screen"
+        );
+        assert!(
+            !super::dismissed_when_game_returns(false, true, false),
+            "a docked bar"
+        );
     }
 
     #[test]
