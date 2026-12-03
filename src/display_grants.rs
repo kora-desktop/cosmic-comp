@@ -26,6 +26,8 @@
 //! that Kora or their catalog item allow, in every workspace, and no one is
 //! asked. Their layer surfaces stay in their workspace and under the shell's
 //! own (see `Shell::sandboxed_layer_may_focus` and `shell::focus::order`).
+//! A client granted it after its registry listed the globals hears of a layer shell
+//! global made for it then (see [`LayerShellOffers`]), so it needs no restart.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::OwnedFd;
@@ -36,13 +38,14 @@ use kora_workspaces_client::display::{Grant, Verdict};
 use smithay::{
     reexports::wayland_server::{
         Client, DisplayHandle, Resource,
-        backend::{ClientId, DisconnectReason, ObjectId},
+        backend::{ClientId, DisconnectReason, GlobalId, ObjectId},
     },
     wayland::{
         image_copy_capture::{CaptureFailureReason, CursorSessionRef, Frame, FrameRef, SessionRef},
         pending::{Effect, Pending},
         seat::WaylandFocus,
         security_context::SecurityContext,
+        shell::wlr_layer::WlrLayerShellState,
     },
 };
 use tracing::info;
@@ -223,6 +226,65 @@ pub struct DisplayGrants {
     table: Arc<parking_lot::RwLock<Table>>,
     /// The boxed clients logged as kept from a class that is off, so each is logged once.
     told_off: Arc<parking_lot::Mutex<HashSet<(ClientId, Class)>>>,
+    /// Which layer shell global each client was told of.
+    layer_shell: Arc<parking_lot::Mutex<LayerShellOffers<ClientId, GlobalId>>>,
+}
+
+/// The layer shell globals and the one each client was told of. Wayland tells a client of a
+/// global when its registry lists them or when the global is made, so a client granted layer
+/// shell after its registry listed the globals hears of it only through a global made then.
+/// Each client is told of one only: the first its filter let it see.
+#[derive(Debug)]
+struct LayerShellOffers<C, G> {
+    /// Per client, the global it was told of, by number; 0 is the first, made at start.
+    told: HashMap<C, u32>,
+    /// The globals made later, by number.
+    late: Vec<(u32, G)>,
+    /// The number of the newest global.
+    newest: u32,
+}
+
+impl<C, G> Default for LayerShellOffers<C, G> {
+    fn default() -> Self {
+        Self {
+            told: HashMap::new(),
+            late: Vec::new(),
+            newest: 0,
+        }
+    }
+}
+
+impl<C: std::hash::Hash + Eq, G> LayerShellOffers<C, G> {
+    /// Whether `client`, granted layer shell, may be told of global `global`: yes unless it was
+    /// told of another.
+    fn tell(&mut self, client: C, global: u32) -> bool {
+        *self.told.entry(client).or_insert(global) == global
+    }
+
+    /// Whether `client` was told of none yet.
+    fn untold(&self, client: &C) -> bool {
+        !self.told.contains_key(client)
+    }
+
+    /// The number for the next late global.
+    fn next(&mut self) -> u32 {
+        self.newest += 1;
+        self.newest
+    }
+
+    /// Forget `client`, which went.
+    fn forget(&mut self, client: &C) {
+        self.told.remove(client);
+    }
+
+    /// Takes out the late globals no client was told of, or none still connected.
+    fn unused(&mut self) -> Vec<G> {
+        let (unused, used) = std::mem::take(&mut self.late)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(n, _)| !self.told.values().any(|t| t == n));
+        self.late = used;
+        unused.into_iter().map(|(_, global)| global).collect()
+    }
 }
 
 impl DisplayGrants {
@@ -264,8 +326,10 @@ impl DisplayGrants {
     }
 
     /// Forget what was logged of a client that went.
-    fn forget(&self, id: &ClientId) {
+    fn forget(&self, id: &ClientId, dh: &DisplayHandle) {
         self.told_off.lock().retain(|(client, _)| client != id);
+        self.layer_shell.lock().forget(id);
+        self.remove_unused_layer_shells(dh);
     }
 
     /// A filter for a global of `class` whose requests can be held.
@@ -295,10 +359,21 @@ impl DisplayGrants {
             })
     }
 
-    /// The filter for the layer shell global; see [`Self::may_layer_shell`].
+    /// The filter for the layer shell global made at start; see [`Self::may_layer_shell`].
     pub fn filter_layer_shell(&self) -> impl Fn(&Client) -> bool + Send + Sync + Clone + 'static {
+        self.filter_layer_shell_global(0)
+    }
+
+    /// The filter for layer shell global number `global`: a client that may use layer shell
+    /// and was told of no other.
+    fn filter_layer_shell_global(
+        &self,
+        global: u32,
+    ) -> impl Fn(&Client) -> bool + Send + Sync + Clone + 'static {
         let grants = self.clone();
-        move |client: &Client| grants.may_layer_shell(client)
+        move |client: &Client| {
+            grants.may_layer_shell(client) && grants.layer_shell.lock().tell(client.id(), global)
+        }
     }
 
     /// A filter for a global of `class` that only sends events.
@@ -318,6 +393,7 @@ impl DisplayGrants {
         let handle = dh.backend_handle();
         let mut clients = Vec::new();
         handle.with_all_clients(|id| clients.push(id));
+        let mut untold = false;
         for id in clients {
             let Ok(data) = handle.get_client_data(id.clone()) else {
                 continue;
@@ -328,6 +404,8 @@ impl DisplayGrants {
             let Some(subject) = state.security_context.as_ref().and_then(Subject::of) else {
                 continue;
             };
+            untold |= gains_layer_shell(&old, &new, state.workspace.as_deref(), &subject)
+                && self.layer_shell.lock().untold(&id);
             let lost = lost(&old, &new, state.workspace.as_deref(), &subject);
             if !lost.is_empty() && holds_any(dh, &id, &lost) {
                 info!(
@@ -338,7 +416,35 @@ impl DisplayGrants {
                 handle.kill_client(id, DisconnectReason::ConnectionClosed);
             }
         }
+        if untold {
+            self.offer_layer_shell(dh);
+        }
         old
+    }
+
+    /// Make a layer shell global for the clients granted it since their registry listed the
+    /// globals: Wayland tells each of them of it now. The others were told of one already.
+    fn offer_layer_shell(&self, dh: &DisplayHandle) {
+        let number = self.layer_shell.lock().next();
+        let global = WlrLayerShellState::new_with_filter::<State, _>(
+            dh,
+            self.filter_layer_shell_global(number),
+        )
+        .shell_global();
+        info!(
+            target: LOG_TARGET,
+            "offered layer shell to the clients granted it since they started"
+        );
+        self.layer_shell.lock().late.push((number, global));
+        self.remove_unused_layer_shells(dh);
+    }
+
+    /// Remove the late layer shell globals no connected client was told of.
+    fn remove_unused_layer_shells(&self, dh: &DisplayHandle) {
+        let unused = self.layer_shell.lock().unused();
+        for global in unused {
+            dh.remove_global::<State>(global);
+        }
     }
 }
 
@@ -392,6 +498,11 @@ pub fn boxed(client: &Client) -> bool {
 /// What a boxed client may no longer hold once `old` becomes `new`: the events-only protocols of
 /// a class no longer open. A class turned off refuses each later request of the others instead,
 /// so a Deny the registry keeps as Off leaves the app running.
+/// Whether `subject` in `workspace` is granted layer shell by `new` and was not by `old`.
+fn gains_layer_shell(old: &Table, new: &Table, workspace: Option<&str>, subject: &Subject) -> bool {
+    !old.layer_shell(workspace, subject) && new.layer_shell(workspace, subject)
+}
+
 fn lost(old: &Table, new: &Table, workspace: Option<&str>, subject: &Subject) -> Vec<&'static str> {
     let layer_shell = (old.layer_shell(workspace, subject) && !new.layer_shell(workspace, subject))
         .then_some(LAYER_SHELL_GLOBAL);
@@ -849,7 +960,8 @@ pub fn runs_changed(state: &mut State) {
 /// `id` disconnected. What [`outlives_client`] still runs once allowed; the
 /// rest it held is dropped.
 pub fn client_gone(state: &mut State, id: &ClientId) {
-    state.common.display_grants.forget(id);
+    let dh = state.common.display_handle.clone();
+    state.common.display_grants.forget(id, &dh);
     let asks = &mut state.common.display_asks;
     let Some(asker) = asks.clients.get_mut(id) else {
         return;
@@ -1195,6 +1307,44 @@ mod tests {
             table.standing(Some("games"), &mail, Class::Screen),
             Standing::Open
         );
+    }
+
+    /// A Play that started before its grant arrived gets layer shell from a global made when
+    /// the grant comes; nobody is told of two, and globals nobody was told of go.
+    #[test]
+    fn a_late_grant_offers_layer_shell_once() {
+        let grid = Subject::App("inc.kora.grid".into());
+        let none = Table::default();
+        let open = Table::from_grants(vec![grant(
+            "games",
+            "app",
+            "inc.kora.grid",
+            &[LAYER_SHELL],
+            &[],
+        )]);
+        assert!(gains_layer_shell(&none, &open, Some("games"), &grid));
+        assert!(!gains_layer_shell(&open, &open, Some("games"), &grid));
+        assert!(!gains_layer_shell(&open, &none, Some("games"), &grid));
+        assert!(!gains_layer_shell(&none, &open, Some("default"), &grid));
+
+        // Client 1 listed the globals while granted; client 2 before its grant.
+        let mut offers = LayerShellOffers::<u32, &str>::default();
+        assert!(offers.tell(1, 0));
+        assert!(!offers.untold(&1));
+        assert!(offers.untold(&2));
+        let late = offers.next();
+        offers.late.push((late, "late"));
+        // The late global is made: only client 2 is told of it.
+        assert!(!offers.tell(1, late));
+        assert!(offers.tell(2, late));
+        // A new registry of client 2 lists the first global, then the late one: it sees only
+        // the late one, the one it was told of.
+        assert!(!offers.tell(2, 0));
+        assert!(offers.tell(2, late));
+        assert!(offers.unused().is_empty());
+        offers.forget(&2);
+        assert_eq!(offers.unused(), vec!["late"]);
+        assert!(offers.late.is_empty());
     }
 
     /// An app whose catalog item stops allowing layer shell loses the global it holds.
