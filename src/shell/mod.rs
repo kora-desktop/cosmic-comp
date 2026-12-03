@@ -3587,6 +3587,7 @@ impl Shell {
             .assign_desktop(handle, group, workspace_state);
         if moved {
             self.refresh_removable(workspace_state);
+            self.follow_game_desktops();
         }
         moved
     }

@@ -752,6 +752,7 @@ impl State {
                         &active,
                         &mut workspace_state,
                     );
+                    shell.follow_game_desktops();
                     // Activate workspace on new set, and set that output as active
                     if let Some(new_idx) = shell
                         .workspaces()

@@ -257,3 +257,36 @@ fn only_assigns_that_cross_make_a_swap() {
         assert!(crossing_assigns(&[(a, g1)], group_of).is_empty());
     });
 }
+
+/// The taskbar moves a game's desktop to the other screen: its session goes with it, or
+/// `Games` keeps naming the screen it left.
+#[test]
+fn a_game_s_session_follows_its_desktop_to_the_other_output() {
+    two_outputs(2, |sets, state| {
+        let edp = sets.get_index(0).unwrap().0.clone();
+        let hdmi = sets.get_index(1).unwrap().0.clone();
+        let desktop = sets[0].workspaces[1].handle;
+        let mut game_mode = GameMode {
+            active: true,
+            app_id: Some(4242),
+            workspace: Some(desktop),
+            output: Some(edp.clone()),
+            ..Default::default()
+        };
+        let group = sets[1].group;
+        assert!(assign_desktop(
+            sets,
+            WorkspaceMode::OutputBound,
+            &desktop,
+            &group,
+            &mut state.update()
+        ));
+
+        let holder = sets
+            .iter()
+            .find(|(_, set)| set.workspaces.iter().any(|w| w.handle == desktop))
+            .map(|(output, _)| output);
+        assert!(game_mode.follow_desktop_to(holder));
+        assert_eq!(game_mode.output.as_ref(), Some(&hdmi));
+    });
+}
