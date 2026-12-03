@@ -90,7 +90,8 @@ impl XdgActivationHandler for State {
         {
             let seat = data
                 .serial
-                .and_then(|(_, seat)| Seat::from_resource(&seat))
+                .as_ref()
+                .and_then(|(_, seat)| Seat::from_resource(seat))
                 .unwrap_or_else(|| {
                     let shell = self.common.shell.read();
                     shell.seats.last_active().clone()
@@ -111,7 +112,7 @@ impl XdgActivationHandler for State {
         };
 
         // Tokens without validation aren't allowed to steal focus
-        let Some((serial, seat)) = data.serial else {
+        let Some((serial, seat)) = data.serial.clone() else {
             data.user_data
                 .insert_if_missing(|| ActivationContext::UrgentOnly);
             debug!(?token, "created urgent-only token for missing seat/serial");
