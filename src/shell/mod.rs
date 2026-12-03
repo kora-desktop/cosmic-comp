@@ -112,6 +112,7 @@ pub mod layer_open;
 pub mod layer_resize_anim;
 pub mod layer_slide;
 pub mod layout;
+pub mod notification_banners;
 mod seats;
 mod workspace;
 pub mod zoom;
@@ -353,6 +354,20 @@ fn agnostic_layer_output<'a>(
         .unwrap_or(active)
 }
 
+/// A surface taking the keyboard opens where the person works, never over a game on another
+/// screen: placed by the pointer, the desktop launcher covered the game.
+fn keep_off_game(
+    chosen: Output,
+    focus: Option<Output>,
+    takes_keyboard: bool,
+    game_shown: impl Fn(&Output) -> bool,
+) -> Output {
+    match focus {
+        Some(focus) if takes_keyboard && focus != chosen && game_shown(&chosen) => focus,
+        _ => chosen,
+    }
+}
+
 /// Smallest the desktop/windows area may be reserved at while resizing the side
 /// panel. Once the panel would shrink the windows below this, its exclusive zone is
 /// capped here and the panel surface grows *over* the windows instead, so app
@@ -562,6 +577,17 @@ impl GameMode {
     /// Whether the game may tear: never under an overlay, which must composite above it.
     pub fn tears(&self, tearing: bool) -> bool {
         tearing && !self.overlay_active
+    }
+
+    /// Moves the session to `output`, the one now holding its desktop. Says whether it moved.
+    pub fn follow_desktop_to(&mut self, output: Option<&Output>) -> bool {
+        let Some(output) = output.filter(|output| self.output.as_ref() != Some(*output)) else {
+            return false;
+        };
+        self.output = Some(output.clone());
+        // The render size the game was sent fit the output it left.
+        self.spoof_requested = None;
+        true
     }
 
     /// Moves the session with its game to `workspace` on `output`. Left behind, the old
@@ -2586,6 +2612,14 @@ impl Workspaces {
             .map(|set| set.group)
     }
 
+    /// The output whose set holds `handle`, on screen or not.
+    pub fn output_holding(&self, handle: &WorkspaceHandle) -> Option<&Output> {
+        self.sets
+            .iter()
+            .find(|(_, set)| set.workspaces.iter().any(|w| w.handle == *handle))
+            .map(|(output, _)| output)
+    }
+
     // Move a workspace before/after a different workspace
     pub fn move_workspace(
         &mut self,
@@ -3567,6 +3601,7 @@ impl Shell {
         let swapped = self.workspaces_mut().swap_desktops(a, b, workspace_state);
         if swapped {
             self.refresh_removable(workspace_state);
+            self.follow_game_desktops();
         }
         swapped
     }
@@ -3909,6 +3944,7 @@ impl Shell {
                 }
             }
         }
+        self.follow_game_desktops();
         if added {
             self.follow_focus_to_outputs();
         }
@@ -4255,7 +4291,8 @@ impl Shell {
                 xdg_activation_state,
             );
         }
-        // The game's workspace moved to the first remaining output with everything else.
+        self.follow_game_desktops();
+        // A session with no desktop yet goes to the first remaining output.
         if self.game_mode.output.as_ref() == Some(output) {
             let next = self.outputs().next().cloned();
             self.game_mode.output = next;
@@ -4627,6 +4664,24 @@ impl Shell {
                 .any(|parked| self.game_session_shown(&parked.mode, output))
     }
 
+    /// Points every game session at the output holding its desktop, which a swap, an unplug and
+    /// a replug move: drawing, frame pacing and `Games` all go by `GameMode::output`.
+    pub fn follow_game_desktops(&mut self) {
+        let holder = |realms: &IndexMap<String, Workspaces>, mode: &GameMode| {
+            let handle = mode.workspace?;
+            realms
+                .values()
+                .find_map(|realm| realm.output_holding(&handle))
+                .cloned()
+        };
+        let output = holder(&self.realms, &self.game_mode);
+        self.game_mode.follow_desktop_to(output.as_ref());
+        for parked in &mut self.game_sessions.parked {
+            let output = holder(&self.realms, &parked.mode);
+            parked.mode.follow_desktop_to(output.as_ref());
+        }
+    }
+
     /// Whether `session`'s desktop is the one `output` shows.
     pub fn game_session_shown(&self, session: &GameMode, output: &Output) -> bool {
         session.active
@@ -4634,6 +4689,19 @@ impl Shell {
             && self
                 .active_space(output)
                 .is_some_and(|ws| session.workspace == Some(ws.handle))
+    }
+
+    /// Whether Super pressed on `output` goes to the launcher. Its own desktop counts while a
+    /// game runs: given to the desktop there, Super opened the desktop launcher over the game.
+    pub fn game_mode_has_launcher_key(&self, output: &Output) -> bool {
+        let shown = self.active_space(output);
+        let launcher_shown = shown.is_some_and(|ws| {
+            ws.get_fullscreen_surfaces()
+                .any(|f| crate::dbus::game_mode::is_session_launcher_window(self, &f.surface))
+        });
+        let sessions = std::iter::once(&self.game_mode)
+            .chain(self.game_sessions.parked.iter().map(|parked| &parked.mode));
+        launcher_key_is_game_modes(output, shown.map(|ws| ws.handle), sessions, launcher_shown)
     }
 
     /// The game session `output` shows, else the live one: what drawing `output` follows.
@@ -8461,13 +8529,30 @@ impl Shell {
         } else {
             LayerFollows::Active
         };
-        agnostic_layer_output(
+        let output = agnostic_layer_output(
             follows,
             seat.get_pointer()
                 .map(|pointer| pointer.current_location().as_global()),
             seat.window_output().or_else(|| seat.focused_output()),
             self.outputs(),
             seat.active_output(),
+        );
+        let takes_keyboard = self.outputs().any(|output| {
+            layer_map_for_output(output).layers().any(|layer| {
+                layer.wl_surface().id() == *surface_id
+                    && layer.cached_state().keyboard_interactivity != KeyboardInteractivity::None
+            })
+        });
+        self.keep_off_game(output, seat, takes_keyboard)
+    }
+
+    /// [`keep_off_game`] for `seat`'s focus.
+    fn keep_off_game(&self, chosen: Output, seat: &Seat<State>, takes_keyboard: bool) -> Output {
+        keep_off_game(
+            chosen,
+            seat.focused_output().or_else(|| seat.window_output()),
+            takes_keyboard,
+            |output| self.game_mode_on_screen(output),
         )
     }
 
@@ -10482,11 +10567,16 @@ impl Shell {
 
         let surface_id = pending.surface.wl_surface().id();
         // Where the pointer or focus is now, not where it was when the surface was made.
-        if (self.pointer_following_layers.contains(&surface_id)
-            || self.focus_following_layers.contains(&surface_id))
-            && self.is_output_agnostic_layer(&surface_id)
-        {
-            pending.output = self.agnostic_layer_output(&surface_id, &pending.seat);
+        if self.is_output_agnostic_layer(&surface_id) {
+            if self.pointer_following_layers.contains(&surface_id)
+                || self.focus_following_layers.contains(&surface_id)
+            {
+                pending.output = self.agnostic_layer_output(&surface_id, &pending.seat);
+            }
+            let takes_keyboard = pending.surface.cached_state().keyboard_interactivity
+                != KeyboardInteractivity::None;
+            pending.output =
+                self.keep_off_game(pending.output.clone(), &pending.seat, takes_keyboard);
         }
         // A workspace client's layer surfaces belong to its workspace, no
         // request needed and none honoured; an assignment made before the
@@ -13744,6 +13834,26 @@ mod fill_toggle_tests {
     }
 }
 
+/// [`Shell::game_mode_has_launcher_key`] for the desktop `shown` on `output`.
+fn launcher_key_is_game_modes<'a>(
+    output: &Output,
+    shown: Option<WorkspaceHandle>,
+    sessions: impl IntoIterator<Item = &'a GameMode>,
+    launcher_shown: bool,
+) -> bool {
+    let Some(shown) = shown else {
+        return false;
+    };
+    let mut running = false;
+    for session in sessions.into_iter().filter(|session| session.active) {
+        if session.output.as_ref() == Some(output) && session.workspace == Some(shown) {
+            return true;
+        }
+        running = true;
+    }
+    running && launcher_shown
+}
+
 #[cfg(test)]
 mod transition_tests;
 
@@ -13768,6 +13878,8 @@ mod assign_desktop_tests;
 mod desktop_choice_tests;
 #[cfg(test)]
 mod game_follow_tests;
+#[cfg(test)]
+mod launcher_key_tests;
 #[cfg(test)]
 mod layer_output_tests;
 #[cfg(test)]

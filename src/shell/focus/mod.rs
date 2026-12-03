@@ -845,32 +845,33 @@ fn focus_target_is_valid(
     output: &Output,
     target: KeyboardFocusTarget,
 ) -> bool {
-    // If a session lock is active, only lock surfaces can be focused
-    if shell.session_lock.is_some() {
-        return matches!(target, KeyboardFocusTarget::LockSurface(_));
-    }
-
-    // If an exclusive layer shell surface exists (on any output), only exclusive
-    // shell surfaces can have focus, on the highest layer with exclusive surfaces.
-    if let Some(layer) = exclusive_layer_surface_layer(shell) {
-        return if let KeyboardFocusTarget::LayerSurface(layer_surface) = target {
-            let data = layer_surface.cached_state();
-            (data.keyboard_interactivity, data.layer) == (KeyboardInteractivity::Exclusive, layer)
-                && shell.is_layer_focusable(&layer_surface.wl_surface().id())
-        } else {
-            false
-        };
-    }
-
-    // A blocking game overlay is rendered above the game from its own workspace.
-    if shell.game_mode_on_screen(output)
-        && let Some(grab) = shell.game_mode.input_grab.as_ref()
-        && grab.alive()
-        && shell.is_surface_mapped(grab)
-        && let Some(surface) = grab.wl_surface()
-        && target.has_surface(shell, &surface)
-    {
-        return true;
+    let overlay = game_overlay_grab(shell, output);
+    match keyboard_held(
+        shell.session_lock.is_some(),
+        overlay.is_some(),
+        exclusive_layer_surface_layer(shell),
+    ) {
+        KeyboardHeld::Locked => return matches!(target, KeyboardFocusTarget::LockSurface(_)),
+        // A blocking game overlay is rendered above the game from its own workspace.
+        KeyboardHeld::GameOverlay => {
+            if let Some(surface) = overlay.as_ref().and_then(|grab| grab.wl_surface())
+                && target.has_surface(shell, &surface)
+            {
+                return true;
+            }
+        }
+        // Only exclusive shell surfaces can have focus, on the highest layer with them.
+        KeyboardHeld::ExclusiveLayer(layer) => {
+            return if let KeyboardFocusTarget::LayerSurface(layer_surface) = target {
+                let data = layer_surface.cached_state();
+                (data.keyboard_interactivity, data.layer)
+                    == (KeyboardInteractivity::Exclusive, layer)
+                    && shell.is_layer_focusable(&layer_surface.wl_surface().id())
+            } else {
+                false
+            };
+        }
+        KeyboardHeld::Free => {}
     }
 
     match target {
@@ -952,13 +953,21 @@ pub(crate) fn update_focus_target(
     seat: &Seat<State>,
     output: &Output,
 ) -> Option<KeyboardFocusTarget> {
+    let overlay = game_overlay_grab(shell, output);
+    let held = keyboard_held(
+        shell.session_lock.is_some(),
+        overlay.is_some(),
+        exclusive_layer_surface_layer(shell),
+    );
     if let Some(session_lock) = &shell.session_lock {
         session_lock
             .surfaces
             .get(output)
             .cloned()
             .map(KeyboardFocusTarget::from)
-    } else if let Some(layer) = exclusive_layer_surface_layer(shell) {
+    } else if let Some(grab) = overlay.filter(|_| held == KeyboardHeld::GameOverlay) {
+        crate::dbus::game_mode::focus_target_for(shell, &grab)
+    } else if let KeyboardHeld::ExclusiveLayer(layer) = held {
         // Else another output's: an overlay on every output closes one surface at a time, and
         // the keyboard stays on what is left of it until the window gets it back.
         std::iter::once(output)
@@ -1074,6 +1083,32 @@ pub(crate) fn update_pointer_focus(state: &mut State, seat: &Seat<State>) {
 
 // Get the top-most layer, if any, with at least one surface with exclusive keyboard interactivity.
 // Only considers surface in `Top` or `Overlay` layer.
+/// What claims the keyboard first. The overlay the user opened over a game outranks an exclusive
+/// layer surface: a launcher left open behind the game kept the keys, and Escape then reached the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyboardHeld {
+    Locked,
+    GameOverlay,
+    ExclusiveLayer(Layer),
+    Free,
+}
+
+fn keyboard_held(locked: bool, game_overlay: bool, exclusive_layer: Option<Layer>) -> KeyboardHeld {
+    match (locked, game_overlay, exclusive_layer) {
+        (true, ..) => KeyboardHeld::Locked,
+        (false, true, _) => KeyboardHeld::GameOverlay,
+        (false, false, Some(layer)) => KeyboardHeld::ExclusiveLayer(layer),
+        (false, false, None) => KeyboardHeld::Free,
+    }
+}
+
+/// Game mode's input grab while it is drawn over the game on `output`.
+fn game_overlay_grab(shell: &Shell, output: &Output) -> Option<CosmicSurface> {
+    let grab = shell.game_mode.input_grab.as_ref()?;
+    (shell.game_mode_on_screen(output) && grab.alive() && shell.is_surface_mapped(grab))
+        .then(|| grab.clone())
+}
+
 fn exclusive_layer_surface_layer(shell: &Shell) -> Option<Layer> {
     let mut layer = None;
     for output in shell.outputs() {
@@ -1091,4 +1126,39 @@ fn exclusive_layer_surface_layer(shell: &Shell) -> Option<Layer> {
         }
     }
     layer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KeyboardHeld, keyboard_held};
+    use smithay::wayland::shell::wlr_layer::Layer;
+
+    #[test]
+    fn quick_access_over_a_game_takes_the_keyboard_from_a_launcher_left_open() {
+        assert_eq!(
+            keyboard_held(false, true, Some(Layer::Overlay)),
+            KeyboardHeld::GameOverlay
+        );
+        assert_eq!(
+            keyboard_held(false, true, Some(Layer::Top)),
+            KeyboardHeld::GameOverlay
+        );
+    }
+
+    #[test]
+    fn the_lock_screen_keeps_the_keyboard_over_quick_access() {
+        assert_eq!(
+            keyboard_held(true, true, Some(Layer::Overlay)),
+            KeyboardHeld::Locked
+        );
+    }
+
+    #[test]
+    fn with_no_overlay_an_exclusive_layer_keeps_the_keyboard() {
+        assert_eq!(
+            keyboard_held(false, false, Some(Layer::Top)),
+            KeyboardHeld::ExclusiveLayer(Layer::Top)
+        );
+        assert_eq!(keyboard_held(false, false, None), KeyboardHeld::Free);
+    }
 }

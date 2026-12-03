@@ -1962,11 +1962,12 @@ impl State {
     /// Rebuild the game-mode snapshot (focus, display caps) from current
     /// compositor state and emit change notifications.
     pub fn refresh_game_mode_state(&mut self) {
-        self.common
-            .shell
-            .write()
-            .game_processes
-            .retain(|process| process.alive());
+        {
+            let mut shell = self.common.shell.write();
+            shell.game_processes.retain(|process| process.alive());
+            // Any other move of a game's desktop, as to another output by hand.
+            shell.follow_game_desktops();
+        }
         if !self.common.shell.read().game_sessions.busy {
             self.follow_focused_game_session();
             let parked: Vec<u32> = (self.common.shell.read().game_sessions.parked.iter())
