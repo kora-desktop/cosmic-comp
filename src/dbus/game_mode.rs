@@ -2006,8 +2006,9 @@ impl State {
     /// A session never shown a window ends when the game it waits for does not run.
     fn end_unanswered_game_request(&mut self) {
         let ends = {
-            let shell = self.common.shell.read();
-            let gm = &shell.game_mode;
+            let mut shell = self.common.shell.write();
+            let shell = &mut *shell;
+            let gm = &mut shell.game_mode;
             match gm.pending_app_id {
                 Some(app_id) if !gm.active => {
                     let running = crate::shell::game_sessions::requested_game_runs(
@@ -2017,7 +2018,7 @@ impl State {
                         app_id,
                         gm.controller_workspace.as_deref(),
                     );
-                    let waited = gm.asked_at.map_or(Duration::ZERO, |at| at.elapsed());
+                    let waited = gm.asked_at.get_or_insert_with(Instant::now).elapsed();
                     (!crate::shell::game_sessions::keeps_waiting(
                         running,
                         waited,
@@ -2762,8 +2763,11 @@ impl State {
             }
             {
                 let mut shell = self.common.shell.write();
+                // Asking again for a game that does not run never extends the wait.
+                if shell.game_mode.pending_app_id != Some(app_id) {
+                    shell.game_mode.asked_at = Some(Instant::now());
+                }
                 shell.game_mode.pending_app_id = Some(app_id);
-                shell.game_mode.asked_at = Some(Instant::now());
             }
             info!(target: GAMING_TARGET, app_id, "game mode deferred: no window with this app id yet");
             // Look again once the wait is over, even if nothing else wakes the loop.

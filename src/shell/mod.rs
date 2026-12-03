@@ -495,7 +495,7 @@ pub struct GameMode {
     pub pending_app_id: Option<u32>,
     /// Since when the game's window has been gone, waiting for a replacement.
     pub missing_since: Option<Instant>,
-    /// When the game still waiting for its first window was last asked for.
+    /// When the game still waiting for its first window was first asked for.
     pub asked_at: Option<Instant>,
     /// The Wayland client of the game's window, to tell a closed game from a replaced window.
     pub game_client: Option<smithay::reexports::wayland_server::backend::ClientId>,
