@@ -5740,6 +5740,18 @@ impl Shell {
                     })
                 })
             })
+            // game mode's overlay: on a desktop of its own, drawn over the game
+            .or_else(|| {
+                self.outputs().find(|o| {
+                    let gm = self.game_mode_for(o);
+                    gm.overlay_active
+                        && gm.output.as_ref() == Some(*o)
+                        && gm
+                            .overlay_surface
+                            .as_ref()
+                            .is_some_and(|w| w.has_surface(surface, WindowSurfaceType::ALL))
+                })
+            })
             // sticky window ?
             .or_else(|| {
                 self.outputs().find(|o| {
