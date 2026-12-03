@@ -1522,7 +1522,7 @@ impl SurfaceThreadState {
             // The tunables of the session this output shows.
             let tunables = shell.game_tunables_for(output);
             let game_mode_tearing =
-                game_mode_active && tunables.tearing && !shell.game_mode_for(output).overlay_active;
+                game_mode_active && shell.game_mode_for(output).tears(tunables.tearing);
             let fps_limit = if game_mode_active {
                 tunables.fps_limit
             } else {
