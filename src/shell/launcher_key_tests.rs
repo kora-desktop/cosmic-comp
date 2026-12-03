@@ -44,8 +44,9 @@ fn with_screens(test: impl FnOnce(&Output, &WorkspaceSet, &Output, &WorkspaceSet
         )
     });
     for set in &mut sets {
-        set.add_empty_workspace(&mut state.update());
-        set.add_empty_workspace(&mut state.update());
+        while set.workspaces.len() < 3 {
+            set.add_empty_workspace(&mut state.update());
+        }
     }
     test(&laptop, &sets[0], &external, &sets[1]);
 }
