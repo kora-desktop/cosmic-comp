@@ -384,6 +384,9 @@ fn render_input_order_internal<R: 'static>(
                 sandboxed: client
                     .as_ref()
                     .is_some_and(crate::display_grants::sandboxed),
+                notification_banner: crate::shell::notification_banners::is_notification_banner(
+                    layer,
+                ),
             })
     };
     for (layer, popup, location, _alpha) in
@@ -976,16 +979,18 @@ struct OverGame {
     /// Its app runs in a sandbox, as an app in a workspace does: the namespace and the
     /// keyboard are its own to choose, so only being the game's launcher counts.
     sandboxed: bool,
+    /// The session notification daemon's: every app's banners show over a game.
+    notification_banner: bool,
 }
 
-/// Only what the person calls up shows over a game. An app that took the keyboard with an
-/// overlay, as the window switcher or Kora Capture does, gets every key either way, so all
-/// of its overlay shows, its toolbar included.
+/// Only what the person calls up, and notifications, show over a game. An app that took the
+/// keyboard with an overlay, as the window switcher or Kora Capture does, gets every key
+/// either way, so all of its overlay shows, its toolbar included.
 fn shows_over_game(layer: OverGame) -> bool {
     if layer.sandboxed {
         return layer.from_launcher;
     }
-    layer.from_launcher || layer.osd_indicator || layer.keyboard_client
+    layer.from_launcher || layer.osd_indicator || layer.keyboard_client || layer.notification_banner
 }
 
 /// Puts the sandboxed apps' surfaces of one layer, listed top first, under the session's
@@ -1197,6 +1202,15 @@ mod tests {
         }));
     }
 
+    /// Players missed replies and finished work while banners were hidden under the game.
+    #[test]
+    fn notification_banners_show_over_a_game() {
+        assert!(shows_over_game(OverGame {
+            notification_banner: true,
+            ..OverGame::default()
+        }));
+    }
+
     /// An app's overlay mapped after a prompt of the shell's covered it and took its clicks.
     #[test]
     fn the_sessions_own_layer_surfaces_stay_above_a_sandboxed_apps() {
@@ -1216,7 +1230,10 @@ mod tests {
 
     #[test]
     fn nothing_else_shows_over_a_game() {
-        assert!(!shows_over_game(OverGame::default()), "a notification");
+        assert!(
+            !shows_over_game(OverGame::default()),
+            "another app's overlay"
+        );
         assert!(shows_over_game(OverGame {
             from_launcher: true,
             ..OverGame::default()
