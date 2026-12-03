@@ -88,6 +88,12 @@ pub enum Route {
     New,
 }
 
+/// The output an idle session reused to start a game is for: the focused one, where the
+/// launcher that asked is, never the one it last ran on.
+pub fn start_output(starts_game: bool, in_use: bool, focused_output: &str) -> Option<String> {
+    (starts_game && !in_use).then(|| focused_output.to_string())
+}
+
 /// The session a request from a client in `caller` acts on. A game started from a
 /// workspace with a session on another output gets a session of its own there.
 pub fn route(
@@ -233,6 +239,21 @@ pub fn keeps_waiting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Play on the external screen reuses a session that last ran a game on the internal one.
+    #[test]
+    fn an_idle_session_starts_a_game_on_the_focused_output() {
+        assert_eq!(
+            start_output(true, false, "HDMI-A-1").as_deref(),
+            Some("HDMI-A-1")
+        );
+    }
+
+    #[test]
+    fn a_session_in_use_keeps_its_output() {
+        assert_eq!(start_output(true, true, "HDMI-A-1"), None);
+        assert_eq!(start_output(false, false, "HDMI-A-1"), None);
+    }
 
     fn view<'a>(workspace: &'a str, output: Option<&'a str>, in_use: bool) -> SessionView<'a> {
         SessionView {

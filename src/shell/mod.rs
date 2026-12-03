@@ -4849,7 +4849,18 @@ impl Shell {
                 }
             }
             game_sessions::Route::Parked(idx) => self.swap_game_session(idx),
-            game_sessions::Route::New => self.start_game_session(workspace, Some(focused)),
+            game_sessions::Route::New => {
+                self.start_game_session(workspace, Some(focused));
+                return true;
+            }
+        }
+        // An idle session reused for a game starts it where the person is working now.
+        if let Some(output) = game_sessions::start_output(
+            starts_game,
+            game_sessions::SessionView::of(&self.game_mode).in_use,
+            &focused,
+        ) {
+            self.game_mode.session_output = Some(output);
         }
         true
     }
@@ -9908,11 +9919,12 @@ impl Shell {
             .pending_app_id
             .is_some_and(|id| crate::dbus::game_mode::app_id_of(&window) == id)
             && self.in_game_mode_workspace(&window);
+        // A pending game opens where its launcher has the keyboard, not under the pointer.
         let game_mode_output = self
             .game_mode_claims(&window)
             .then(|| self.game_mode.output.clone())
             .flatten()
-            .or_else(|| pending_game.then(|| seat.active_output()))
+            .or_else(|| pending_game.then(|| seat.focused_or_active_output()))
             .map(|output| streamed.clone().unwrap_or(output));
         // A desktop launch must stay offscreen until adoption installs its presentation.
         let staging = if pending_game && !self.game_mode.active {
