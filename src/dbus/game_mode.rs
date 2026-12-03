@@ -135,6 +135,97 @@ pub fn is_quick_access_window(window: &CosmicSurface) -> bool {
     QUICK_ACCESS_APP_IDS.contains(&window.app_id().to_lowercase().as_str())
 }
 
+/// Whether `window` may be drawn over the game as the session's quick access: only the
+/// launcher's own client may, from the session's workspace. Anyone else's window by that
+/// name stays an ordinary window.
+pub fn is_session_quick_access(shell: &Shell, window: &CosmicSurface) -> bool {
+    is_quick_access_window(window)
+        && quick_access_from_launcher(
+            window
+                .wl_surface()
+                .and_then(|surface| surface.client())
+                .as_ref(),
+            launcher_client(shell).as_ref(),
+            shell.in_game_mode_workspace(window),
+        )
+}
+
+/// The session's quick-access windows that are open.
+fn session_quick_access(shell: &Shell) -> Vec<CosmicSurface> {
+    shell
+        .workspaces()
+        .spaces()
+        .flat_map(|ws| ws.mapped())
+        .flat_map(|m| m.windows().map(|(s, _)| s))
+        .filter(|w| is_session_quick_access(shell, w))
+        .collect()
+}
+
+/// Whether a session showing `shown` that now shows `next` has lost its game: quick
+/// access over the game has nothing to stand over once the launcher is back.
+fn game_left_session(active: bool, shown: Option<u32>, next: u32) -> bool {
+    active && next == LAUNCHER_APP_ID && shown.is_some_and(|shown| shown != LAUNCHER_APP_ID)
+}
+
+/// The rule behind [`is_session_quick_access`] for a window named as quick access.
+fn quick_access_from_launcher<C: PartialEq>(
+    window_client: Option<&C>,
+    launcher_client: Option<&C>,
+    in_session_workspace: bool,
+) -> bool {
+    in_session_workspace && window_client.is_some() && window_client == launcher_client
+}
+
+/// Whether `window` is the launcher's own, from a client that may be the launcher in the
+/// session's workspace.
+pub fn is_session_launcher_window(shell: &Shell, window: &CosmicSurface) -> bool {
+    is_launcher_window(window)
+        && shell.in_game_mode_workspace(window)
+        && window
+            .wl_surface()
+            .and_then(|surface| surface.client())
+            .is_some_and(|client| client_may_be_launcher(&client))
+}
+
+/// Whether `client` may draw the launcher: unboxed, or boxed by the workspace registry as
+/// the launcher app.
+fn client_may_be_launcher(client: &smithay::reexports::wayland_server::Client) -> bool {
+    let Some(state) = client.get_data::<crate::state::ClientState>() else {
+        return false;
+    };
+    launcher_sandbox_allowed(
+        state
+            .security_context
+            .as_ref()
+            .map(|context| (context.sandbox_engine.as_deref(), context.app_id.as_deref())),
+    )
+}
+
+/// The rule behind [`client_may_be_launcher`]. The registry sets the tag, so an app cannot
+/// claim to be the launcher by naming its windows.
+fn launcher_sandbox_allowed(sandbox: Option<(Option<&str>, Option<&str>)>) -> bool {
+    sandbox.is_none_or(|(engine, tag)| {
+        engine == Some(crate::display_grants::APP_ENGINE)
+            && tag.is_some_and(|tag| {
+                let tag = tag.strip_suffix(".desktop").unwrap_or(tag).to_lowercase();
+                LAUNCHER_APP_IDS.contains(&tag.as_str())
+            })
+    })
+}
+
+/// What a session's overlay refresh publishes as `OverlayVisible`, a property of the
+/// focused session only: nothing while another session is kept up on the refresh tick
+/// (`parked_tick`) or swapped in for a request (`busy`).
+fn published_overlay(overlay_active: bool, parked_tick: bool, busy: bool) -> Option<bool> {
+    (!parked_tick && !busy).then_some(overlay_active)
+}
+
+/// The size quick access is given over a game on `output`: its own width, the output's
+/// whole logical height, as a side panel down the right edge.
+pub fn quick_access_size(width: i32, output: &Output) -> Size<i32, Logical> {
+    Size::from((width, output.geometry().size.h))
+}
+
 /// Where the game-mode overlay sits on its output: the launcher covers it
 /// from the origin, the quick-access menu is anchored to the right edge.
 pub fn overlay_offset(surface: &CosmicSurface, output: &Output) -> Point<i32, Logical> {
@@ -1339,6 +1430,13 @@ impl GameModeInterface {
         self.io.with_shared(|s| s.focused_app_id)
     }
 
+    /// Whether a session's launcher may put quick access over its game in a window named for
+    /// it: the only window of an app in a workspace drawn over the game.
+    #[zbus(property)]
+    async fn quick_access_window(&self) -> bool {
+        true
+    }
+
     #[zbus(property)]
     async fn overlay_visible(&self) -> bool {
         self.io.with_shared(|s| s.overlay_visible)
@@ -1742,11 +1840,11 @@ impl State {
             GameModeCommand::SetOverlay { visible, blocking } => {
                 // The native QAM can't set the X11 overlay marker, so it asserts
                 // visibility over D-Bus; OR'd with real overlay-window presence.
-                {
-                    let mut shell = self.common.shell.write();
-                    shell.game_mode.overlay_asserted = visible;
-                    shell.game_mode.overlay_blocking = visible && blocking;
-                }
+                self.common
+                    .shell
+                    .write()
+                    .game_mode
+                    .assert_overlay(visible, blocking);
                 self.refresh_overlay_visible();
                 // `blocking` routes input to the QAM over the game (best-effort:
                 // grab a present overlay/launcher window; restore on release).
@@ -1876,6 +1974,7 @@ impl State {
             self.enter_game_mode(LAUNCHER_APP_ID);
         }
         self.follow_shown_desktop();
+        self.close_quick_access_left_behind();
         // What the overlay composites changes without a new assertion, as when
         // the launcher's quick-settings layer goes away under a raised keyboard.
         if self.common.shell.read().game_mode.overlay_asserted {
@@ -1912,6 +2011,7 @@ impl State {
                 _ => 0,
             })
             .unwrap_or(0);
+        let overlay_visible = shell.game_mode.overlay_active;
         let on_screen = active
             && shell
                 .game_mode
@@ -1963,7 +2063,9 @@ impl State {
         let (state_changed, focus_changed, caps_changed, games_changed) = {
             let mut s = bridge.shared().lock().unwrap();
             let state_changed = s.active != active || s.active_app_id != active_app_id;
-            let focus_changed = s.focused_app_id != focused_app_id || s.on_screen != on_screen;
+            let focus_changed = s.focused_app_id != focused_app_id
+                || s.on_screen != on_screen
+                || s.overlay_visible != overlay_visible;
             let caps_changed = s.refresh_rates != refresh_rates
                 || s.display_refresh_rate != display_refresh_rate
                 || s.display_external != display_external
@@ -1975,6 +2077,7 @@ impl State {
             s.active_app_id = active_app_id;
             s.focused_app_id = focused_app_id;
             s.on_screen = on_screen;
+            s.overlay_visible = overlay_visible;
             s.refresh_rates = refresh_rates;
             s.display_refresh_rate = display_refresh_rate;
             s.display_external = display_external;
@@ -2539,6 +2642,23 @@ impl State {
         let loop_handle = self.common.event_loop_handle.clone();
         // Preserve any client overlay assertion across a cross-app rebuild (the
         // GameMode literal below would otherwise reset it via `..Default`).
+        // Quick access is the game's: when the session goes back to the launcher, as when
+        // the game quits, it closes and its assertion goes with it.
+        let ended = {
+            let shell = self.common.shell.read();
+            game_left_session(shell.game_mode.active, shell.game_mode.app_id, app_id)
+                .then(|| session_quick_access(&shell))
+        };
+        if let Some(quick_access) = &ended {
+            for window in quick_access {
+                window.close();
+            }
+            self.common
+                .shell
+                .write()
+                .game_mode
+                .assert_overlay(false, false);
+        }
         let (prev_overlay_asserted, prev_overlay_blocking, prev_overlay_keyboard) = {
             let gm = &self.common.shell.read().game_mode;
             (
@@ -2872,6 +2992,10 @@ impl State {
             return;
         }
 
+        // Quick access belongs to the session, so it closes with it.
+        for window in &session_quick_access(&shell) {
+            window.close();
+        }
         let mut game_mode = std::mem::take(&mut shell.game_mode);
         set_shown_game(game_mode.session_id, 0);
         shell.game_mode.session_id = game_mode.session_id;
@@ -2979,6 +3103,33 @@ impl State {
             &mut self.common.workspace_state.update(),
         );
         info!(target: GAMING_TARGET, "switched from game mode to the desktop");
+    }
+
+    /// Quick access stands over the game on screen. Once the game leaves the screen, as when
+    /// Play comes forward over it, the session's quick access closes and its assertion goes.
+    fn close_quick_access_left_behind(&mut self) {
+        let quick_access = {
+            let mut shell = self.common.shell.write();
+            let shown = (shell.game_mode.output.as_ref())
+                .is_some_and(|output| shell.game_session_shown(&shell.game_mode, output));
+            if !shell.game_mode.left_screen(shown) {
+                return;
+            }
+            session_quick_access(&shell)
+        };
+        if quick_access.is_empty() {
+            return;
+        }
+        info!(target: GAMING_TARGET, "the game left the screen; quick access closes");
+        for window in &quick_access {
+            window.close();
+        }
+        self.common
+            .shell
+            .write()
+            .game_mode
+            .assert_overlay(false, false);
+        self.refresh_overlay_visible();
     }
 
     /// Brings the game-mode workspace back on screen and focuses its app, if the
@@ -3090,20 +3241,20 @@ impl State {
     /// the overlay composites) and the D-Bus `OverlayVisible`/`FocusChanged`.
     pub fn refresh_overlay_visible(&mut self) {
         let bridge = self.common.game_mode_bridge.clone();
-        let (overlay_active, dbg_asserted, dbg_window_present, dbg_surface_app_id) = {
+        let (overlay_active, dbg_asserted, dbg_window_present, dbg_surface_app_id, parked, busy) = {
             let mut shell = self.common.shell.write();
+            let (parked, busy) = (shell.game_sessions.parked_tick, shell.game_sessions.busy);
             let asserted = shell.game_mode.overlay_asserted;
             let window_present = overlay_window_present(&shell);
-            let active = shell.game_mode.active && (window_present || asserted);
+            let active = shell.game_mode.overlay_up(window_present);
             shell.game_mode.overlay_active = active;
             // Resolve the surface the OverlaySurface render path composites over
             // the game — ONLY for the D-Bus-asserted (Wayland launcher) overlay.
             // A real X11 STEAM_OVERLAY/GAMESCOPE_EXTERNAL_OVERLAY window composites
             // via its own override-redirect render path, so don't stack a launcher
             // for it (that would wrongly show Grid over the game on Shift+Tab).
-            let is_overlay_window = |w: &CosmicSurface| {
-                w.is_overlay() || LAUNCHER_APP_IDS.contains(&w.app_id().to_lowercase().as_str())
-            };
+            let is_overlay_window =
+                |w: &CosmicSurface| w.is_overlay() || is_session_launcher_window(&shell, w);
             let find = |wanted: &dyn Fn(&CosmicSurface) -> bool| {
                 shell.workspaces().spaces().find_map(|ws| {
                     // Normal mapped windows first, then fullscreen surfaces: when
@@ -3123,15 +3274,38 @@ impl State {
             // The quick-access menu's own window while it is open, else the
             // launcher; nothing when the menu is a layer surface.
             let surface = (active && asserted && !launcher_has_overlay_layer(&shell))
-                .then(|| find(&is_quick_access_window).or_else(|| find(&is_overlay_window)))
+                .then(|| {
+                    find(&|w| is_session_quick_access(&shell, w))
+                        .or_else(|| find(&is_overlay_window))
+                })
                 .flatten();
             let surface_app_id = surface.as_ref().map(app_id_of);
             if surface != shell.game_mode.overlay_surface {
                 shell.game_mode.overlay_shown_at_commit = surface.as_ref().and_then(surface_commit);
             }
+            if let Some((qam, output)) = surface
+                .as_ref()
+                .filter(|w| is_session_quick_access(&shell, w))
+                .zip(shell.game_mode.output.clone())
+            {
+                shell.fit_quick_access(qam, &output);
+            }
             shell.game_mode.overlay_surface = surface;
-            (active, asserted, window_present, surface_app_id)
+            (
+                active,
+                asserted,
+                window_present,
+                surface_app_id,
+                parked,
+                busy,
+            )
         };
+        // The X server, `OverlayVisible` and the input grab follow the live session only.
+        // A parked session is refreshed on the same tick, and publishing its state would
+        // flip them every tick.
+        if parked {
+            return;
+        }
         // The overlay takes X input focus, but the game must stay the active X window, or an
         // exclusive-fullscreen game takes itself as deactivated and minimizes.
         let game = overlay_active
@@ -3156,12 +3330,14 @@ impl State {
                 warn!(target: GAMING_TARGET, ?err, "failed to keep the game the active X window");
             }
         }
-        let changed = {
+        // Mid-request the session may not be the focused one: `with_game_session`
+        // publishes the focused one's after.
+        let changed = published_overlay(overlay_active, parked, busy).is_some_and(|visible| {
             let mut s = bridge.shared().lock().unwrap();
-            let changed = s.overlay_visible != overlay_active;
-            s.overlay_visible = overlay_active;
+            let changed = s.overlay_visible != visible;
+            s.overlay_visible = visible;
             changed
-        };
+        });
         if changed {
             // Edge-triggered (only when overlay_active flips) so it's info-safe on
             // release builds. BUG-2 signature: asserted=true with surface_app_id=None
@@ -3246,10 +3422,7 @@ impl State {
                     .spaces()
                     .flat_map(|ws| ws.mapped())
                     .flat_map(|m| m.windows().map(|(s, _)| s))
-                    .find(|w| {
-                        w.is_overlay()
-                            || LAUNCHER_APP_IDS.contains(&w.app_id().to_lowercase().as_str())
-                    })
+                    .find(|w| w.is_overlay() || is_session_launcher_window(&shell, w))
             })
         };
         if let Some(window) = target {
@@ -3379,9 +3552,13 @@ pub fn shows_game(surface: &CosmicSurface) -> bool {
 
 /// The client of the launcher's window. Its overlay-layer surface, quick
 /// settings, is the one layer surface drawn over a game.
+/// A boxed app that names a window after the launcher's is not it.
 pub fn launcher_client(shell: &Shell) -> Option<smithay::reexports::wayland_server::Client> {
     let (launcher, ..) = find_game_surface(shell, LAUNCHER_APP_ID)?;
-    launcher.wl_surface()?.client()
+    launcher
+        .wl_surface()?
+        .client()
+        .filter(client_may_be_launcher)
 }
 
 /// Whether the launcher has quick settings up on a layer surface of its own,
@@ -3715,6 +3892,168 @@ fn reported_focus(focused: u32, on_screen: bool, shown: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_launcher_app_may_draw_over_a_game_from_a_workspace() {
+        use crate::display_grants::{AGENT_ENGINE, APP_ENGINE};
+        // The desktop session's own launcher, outside any box.
+        assert!(launcher_sandbox_allowed(None));
+        assert!(launcher_sandbox_allowed(Some((
+            Some(APP_ENGINE),
+            Some("inc.kora.grid")
+        ))));
+        assert!(launcher_sandbox_allowed(Some((
+            Some(APP_ENGINE),
+            Some("inc.kora.grid.desktop")
+        ))));
+        // Another app naming its windows after the launcher's is still another app.
+        assert!(!launcher_sandbox_allowed(Some((
+            Some(APP_ENGINE),
+            Some("org.example.Notes")
+        ))));
+        assert!(!launcher_sandbox_allowed(Some((
+            Some(AGENT_ENGINE),
+            Some("inc.kora.grid")
+        ))));
+        assert!(!launcher_sandbox_allowed(Some((
+            Some("org.example.Sandbox"),
+            Some("inc.kora.grid")
+        ))));
+        assert!(!launcher_sandbox_allowed(Some((Some(APP_ENGINE), None))));
+    }
+
+    #[test]
+    fn another_apps_quick_access_window_is_not_drawn_over_the_game() {
+        let (launcher, notes) = (1, 2);
+        assert!(quick_access_from_launcher(
+            Some(&launcher),
+            Some(&launcher),
+            true
+        ));
+        // Another app in the session's workspace naming its window as quick access.
+        assert!(!quick_access_from_launcher(
+            Some(&notes),
+            Some(&launcher),
+            true
+        ));
+        // A boxed app posing as the launcher is no launcher, so nobody's menu is drawn.
+        assert!(!quick_access_from_launcher(Some(&notes), None, true));
+        assert!(!quick_access_from_launcher::<i32>(None, None, true));
+        // The launcher's client, but the window is from another workspace's session.
+        assert!(!quick_access_from_launcher(
+            Some(&launcher),
+            Some(&launcher),
+            false
+        ));
+    }
+
+    fn output_at(mode: (i32, i32), scale: f64) -> Output {
+        let output = Output::new(
+            "qam-test".into(),
+            smithay::output::PhysicalProperties {
+                size: (300, 200).into(),
+                subpixel: smithay::output::Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: String::new(),
+            },
+        );
+        let mode = smithay::output::Mode {
+            size: mode.into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            None,
+            Some(smithay::output::Scale::Fractional(scale)),
+            Some((0, 0).into()),
+        );
+        output
+    }
+
+    #[test]
+    fn quick_access_takes_the_full_height_of_its_output() {
+        let full_hd = output_at((1920, 1080), 1.0);
+        assert_eq!(quick_access_size(640, &full_hd), Size::from((640, 1080)));
+        // The laptop's panel at 150%: 1600 physical rows are 1067 logical ones.
+        let laptop = output_at((2560, 1600), 1.5);
+        assert_eq!(quick_access_size(720, &laptop), Size::from((720, 1067)));
+    }
+
+    #[test]
+    fn overlay_visible_holds_while_parked_sessions_refresh() {
+        // One refresh tick with quick access open over the live game and a launcher
+        // session parked: the parked one refreshes first, then the live one.
+        let mut published = false;
+        let mut flips = 0;
+        for _ in 0..10 {
+            for (overlay_active, parked_tick, busy) in [(false, true, true), (true, false, false)] {
+                if let Some(visible) = published_overlay(overlay_active, parked_tick, busy) {
+                    flips += usize::from(visible != published);
+                    published = visible;
+                }
+            }
+        }
+        assert!(published);
+        assert_eq!(flips, 1);
+        // A request swapped another session in leaves it to the publish that follows.
+        assert_eq!(published_overlay(false, false, true), None);
+    }
+
+    #[test]
+    fn quick_access_closes_when_the_game_leaves_the_session() {
+        let game = 2;
+        // The game quit, or the person went Home: the launcher is back.
+        assert!(game_left_session(true, Some(game), LAUNCHER_APP_ID));
+        // The launcher alone, a game following another, or no session: nothing to close.
+        assert!(!game_left_session(
+            true,
+            Some(LAUNCHER_APP_ID),
+            LAUNCHER_APP_ID
+        ));
+        assert!(!game_left_session(true, Some(game), 3));
+        assert!(!game_left_session(true, Some(game), game));
+        assert!(!game_left_session(false, Some(game), LAUNCHER_APP_ID));
+        assert!(!game_left_session(true, None, LAUNCHER_APP_ID));
+    }
+
+    #[test]
+    fn tearing_comes_back_once_quick_access_closes() {
+        let mut gm = crate::shell::GameMode {
+            active: true,
+            ..Default::default()
+        };
+        assert!(gm.tears(true));
+        gm.assert_overlay(true, true);
+        gm.overlay_active = gm.overlay_up(false);
+        assert!(gm.overlay_active && gm.overlay_blocking);
+        assert!(!gm.tears(true));
+        gm.assert_overlay(false, true);
+        gm.overlay_active = gm.overlay_up(false);
+        assert!(!gm.overlay_active && !gm.overlay_blocking);
+        assert!(gm.tears(true));
+        // Tearing the person turned off stays off.
+        assert!(!gm.tears(false));
+    }
+
+    #[test]
+    fn quick_access_closes_once_the_game_leaves_the_screen() {
+        let mut gm = crate::shell::GameMode {
+            active: true,
+            ..Default::default()
+        };
+        // The game comes up, and quick access opens over it.
+        assert!(!gm.left_screen(false));
+        assert!(!gm.left_screen(true));
+        assert!(!gm.left_screen(true));
+        // Play comes forward over the game, which keeps its session: once.
+        assert!(gm.left_screen(false));
+        assert!(!gm.left_screen(false));
+        // Quick access opened over Play's Home stays; back to the game, nothing closes.
+        assert!(!gm.left_screen(true));
+        // A session started anew has shown nothing yet.
+        assert!(!crate::shell::GameMode::default().left_screen(false));
+    }
 
     #[test]
     fn a_click_on_the_launcher_puts_it_over_the_apps_carried_onto_its_desktop() {
