@@ -68,6 +68,25 @@ impl WorkspaceHandler for State {
                     let mut guard = self.common.workspace_state.update();
                     shell.assign_desktop(&workspace, &group, &mut guard);
                 }
+                Request::Rename { workspace, name } => {
+                    let mut shell = self.common.shell.write();
+                    let mut update = self.common.workspace_state.update();
+                    let Some(desktop) = shell.workspaces_mut().space_for_handle_mut(&workspace)
+                    else {
+                        continue;
+                    };
+                    // An empty name gives the desktop its number back.
+                    let name = name.trim();
+                    desktop.name = (!name.is_empty()).then(|| name.to_owned());
+                    let (pinned, name) = (desktop.pinned, desktop.name.clone());
+                    match name {
+                        Some(name) => update.set_workspace_name(&workspace, name),
+                        None => shell.workspaces().renumber(&mut update),
+                    }
+                    if pinned {
+                        shell.workspaces().persist(&self.common.config);
+                    }
+                }
                 Request::SetTilingState { workspace, state } => {
                     let mut shell = self.common.shell.write();
                     let seat = shell.seats.last_active().clone();
