@@ -24,6 +24,8 @@ pub type SessionData = Mutex<SessionUserData>;
 pub struct SessionUserData {
     pub dt: OutputDamageTracker,
     pub offscreen: Option<(ContextId<GlesTexture>, GlesRenderbuffer)>,
+    /// When a picture last went out, to pace previews kept live.
+    pub last_sent: Option<std::time::Instant>,
 }
 
 impl SessionUserData {
@@ -31,6 +33,7 @@ impl SessionUserData {
         SessionUserData {
             dt: tracker,
             offscreen: None,
+            last_sent: None,
         }
     }
 }

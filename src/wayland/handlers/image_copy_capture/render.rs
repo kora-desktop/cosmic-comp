@@ -50,7 +50,8 @@ use crate::{
     utils::prelude::{Global, OutputExt, PointExt, PointGlobalExt, RectExt, RectLocalExt, SeatExt},
     wayland::{
         handlers::image_copy_capture::{
-            SessionData, SessionUserData, constraints_for_output_sized, constraints_for_toplevel,
+            LIVE_CAPTURE_TICK, ParkedTarget, SessionData, SessionUserData,
+            constraints_for_output_sized, constraints_for_toplevel, toplevel_capture_size,
             workspace_capture_size, workspace_damage_tracker,
         },
         protocols::{kora_image_capture_size::capture_size_hint, workspace::WorkspaceHandle},
@@ -360,7 +361,7 @@ where
         session_user_data.offscreen = None;
     }
 
-    let SessionUserData { dt, offscreen } = &mut *session_user_data;
+    let SessionUserData { dt, offscreen, .. } = &mut *session_user_data;
     let mut fb = offscreen
         .as_mut()
         .map(|(_, tex)| renderer.bind(tex).map_err(DTError::Rendering))
@@ -721,10 +722,10 @@ pub fn render_workspace_to_buffer(
         ),
         // Nothing changed: the frame waits for the desktop to, looked in on by
         // the tick, and costs nothing meanwhile.
-        Some(Rendered::Unchanged(frame)) => common.parked_workspace_captures.park(
+        Some(Rendered::Unchanged(frame)) => common.parked_captures.park(
             session.clone(),
             frame,
-            handle,
+            ParkedTarget::Workspace(handle),
             &common.event_loop_handle,
         ),
         Some(Rendered::Sent(None)) | None => {}
@@ -776,19 +777,38 @@ pub fn render_window_to_buffer(
     let buffer = frame.buffer();
     let geometry = toplevel.geometry();
     let buffer_size = buffer_dimensions(&buffer).unwrap();
-    if buffer_size != geometry.size.to_buffer(1, Transform::Normal) {
-        let Some(constraints) = constraints_for_toplevel(toplevel, &mut state.backend) else {
+    let hint = capture_size_hint(&session.source());
+    let capture_size = toplevel_capture_size(toplevel, hint);
+    if buffer_size != capture_size {
+        let Some(constraints) = constraints_for_toplevel(toplevel, hint, &mut state.backend) else {
             toplevel.clone().remove_session(session);
             return;
         };
         session.update_constraints(constraints);
 
         if let Some(data) = session.user_data().get::<SessionData>() {
-            let size = geometry.size.to_physical(1);
+            let size = capture_size.to_logical(1, Transform::Normal).to_physical(1);
             *data.lock().unwrap() =
                 SessionUserData::new(OutputDamageTracker::new(size, 1.0, Transform::Normal));
         }
         frame.fail(CaptureFailureReason::BufferConstraints);
+        return;
+    }
+
+    // A live preview gets at most one picture per tick, however often the window draws.
+    let paced = hint.is_some()
+        && session
+            .user_data()
+            .get::<SessionData>()
+            .and_then(|data| data.lock().unwrap().last_sent)
+            .is_some_and(|at| at.elapsed() < LIVE_CAPTURE_TICK);
+    if paced {
+        state.common.parked_captures.park(
+            session.clone(),
+            frame,
+            ParkedTarget::Toplevel(toplevel.clone()),
+            &state.common.event_loop_handle,
+        );
         return;
     }
 
@@ -803,6 +823,7 @@ pub fn render_window_to_buffer(
         common: &mut Common,
         toplevel: &CosmicSurface,
         geometry: Rectangle<i32, Logical>,
+        capture_size: Size<i32, BufferCoords>,
     ) -> Result<
         (
             RenderOutputResult<'d>,
@@ -817,15 +838,18 @@ pub fn render_window_to_buffer(
         CosmicMappedRenderElement<R>: RenderElement<R>,
     {
         let _capture = CapturePass::begin();
+        // A preview-sized capture draws the window scaled down into it.
+        let scale = if geometry.size.w > 0 {
+            f64::from(capture_size.w) / f64::from(geometry.size.w)
+        } else {
+            1.0
+        };
+        let captured = capture_size.to_logical(1, Transform::Normal);
         let mut elements: Vec<_> = additional_damage
             .into_iter()
             .filter_map(|rect| {
-                let logical_rect = rect.to_logical(
-                    1,
-                    Transform::Normal,
-                    &geometry.size.to_buffer(1, Transform::Normal),
-                );
-                logical_rect.intersection(Rectangle::from_size(geometry.size))
+                let logical_rect = rect.to_logical(1, Transform::Normal, &capture_size);
+                logical_rect.intersection(Rectangle::from_size(captured))
             })
             .map(DamageElement::new)
             .map(WindowCaptureElement::<R>::from)
@@ -839,7 +863,12 @@ pub fn render_window_to_buffer(
         let outputs = shell.outputs().map(|o| o.geometry()).collect::<Vec<_>>();
         let location = pointed_window_geometry(&shell, toplevel, &pointer)
             .filter(|global_geo| global_geo.contains(pointer_loc))
-            .map(|global_geo| (pointer_loc - global_geo.loc).as_logical().to_f64());
+            .map(|global_geo| {
+                (pointer_loc - global_geo.loc)
+                    .as_logical()
+                    .to_f64()
+                    .upscale(scale)
+            });
         std::mem::drop(shell);
 
         if let Some(location) = location {
@@ -848,7 +877,7 @@ pub fn render_window_to_buffer(
                     renderer,
                     &seat,
                     location,
-                    1.0.into(),
+                    scale.into(),
                     1.0,
                     common.clock.now(),
                     blur_strength,
@@ -894,8 +923,13 @@ pub fn render_window_to_buffer(
 
         toplevel.push_render_elements(
             renderer,
-            (-geometry.loc.x, -geometry.loc.y).into(),
-            Scale::from(1.0),
+            geometry
+                .loc
+                .to_f64()
+                .upscale(-scale)
+                .to_physical(1.0)
+                .to_i32_round(),
+            Scale::from(scale),
             1.0,
             None,
             None,
@@ -951,7 +985,7 @@ pub fn render_window_to_buffer(
         }
     };
     let result = match renderer {
-        RendererRef::Glow(renderer) => match render_session(
+        RendererRef::Glow(renderer) => match render_session_holding(
             renderer,
             session.user_data().get::<SessionData>().unwrap(),
             frame,
@@ -968,16 +1002,17 @@ pub fn render_window_to_buffer(
                     common,
                     toplevel,
                     geometry,
+                    capture_size,
                 )
             },
         ) {
-            Ok(frame) => frame,
+            Ok(rendered) => Some(rendered),
             Err(err) => {
                 tracing::warn!(?err, "Failed to render to screencopy buffer");
                 None
             }
         },
-        RendererRef::GlMulti(mut renderer) => match render_session(
+        RendererRef::GlMulti(mut renderer) => match render_session_holding(
             &mut renderer,
             session.user_data().get::<SessionData>().unwrap(),
             frame,
@@ -994,10 +1029,11 @@ pub fn render_window_to_buffer(
                     common,
                     toplevel,
                     geometry,
+                    capture_size,
                 )
             },
         ) {
-            Ok(frame) => frame,
+            Ok(rendered) => Some(rendered),
             Err(err) => {
                 tracing::warn!(?err, "Failed to render to screencopy buffer");
                 None
@@ -1005,12 +1041,28 @@ pub fn render_window_to_buffer(
         },
     };
 
-    if let Some(pending_image_copy_data) = result {
-        pending_image_copy_data.send_success_when_ready(
-            Transform::Normal,
+    match result {
+        Some(Rendered::Sent(Some(pending))) => {
+            if let Some(data) = session.user_data().get::<SessionData>() {
+                data.lock().unwrap().last_sent = Some(std::time::Instant::now());
+            }
+            pending.send_success_when_ready(
+                Transform::Normal,
+                &common.event_loop_handle,
+                common.clock.now(),
+            );
+        }
+        // A preview kept live waits for the window to change, as a desktop's does.
+        Some(Rendered::Unchanged(frame)) if hint.is_some() => common.parked_captures.park(
+            session.clone(),
+            frame,
+            ParkedTarget::Toplevel(toplevel.clone()),
             &common.event_loop_handle,
-            common.clock.now(),
-        );
+        ),
+        Some(Rendered::Unchanged(frame)) => {
+            frame.success(Transform::Normal, None, presented_now());
+        }
+        Some(Rendered::Sent(None)) | None => {}
     }
 }
 
