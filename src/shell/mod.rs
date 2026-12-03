@@ -353,6 +353,20 @@ fn agnostic_layer_output<'a>(
         .unwrap_or(active)
 }
 
+/// A surface taking the keyboard opens where the person works, never over a game on another
+/// screen: placed by the pointer, the desktop launcher covered the game.
+fn keep_off_game(
+    chosen: Output,
+    focus: Option<Output>,
+    takes_keyboard: bool,
+    game_shown: impl Fn(&Output) -> bool,
+) -> Output {
+    match focus {
+        Some(focus) if takes_keyboard && focus != chosen && game_shown(&chosen) => focus,
+        _ => chosen,
+    }
+}
+
 /// Smallest the desktop/windows area may be reserved at while resizing the side
 /// panel. Once the panel would shrink the windows below this, its exclusive zone is
 /// capped here and the panel surface grows *over* the windows instead, so app
@@ -4636,14 +4650,17 @@ impl Shell {
                 .is_some_and(|ws| session.workspace == Some(ws.handle))
     }
 
-    /// Whether Super goes to the launcher: while a game runs in the Kora workspace on screen,
-    /// whatever has focus, so the desktop launcher never opens beside the game.
-    pub fn game_mode_has_launcher_key(&self) -> bool {
+    /// Whether Super pressed on `output` goes to the launcher. Its own desktop counts while a
+    /// game runs: given to the desktop there, Super opened the desktop launcher over the game.
+    pub fn game_mode_has_launcher_key(&self, output: &Output) -> bool {
+        let shown = self.active_space(output);
+        let launcher_shown = shown.is_some_and(|ws| {
+            ws.get_fullscreen_surfaces()
+                .any(|f| crate::dbus::game_mode::is_session_launcher_window(self, &f.surface))
+        });
         let sessions = std::iter::once(&self.game_mode)
             .chain(self.game_sessions.parked.iter().map(|parked| &parked.mode));
-        launcher_key_is_game_modes(sessions, |handle| {
-            self.workspaces().space_for_handle(handle).is_some()
-        })
+        launcher_key_is_game_modes(output, shown.map(|ws| ws.handle), sessions, launcher_shown)
     }
 
     /// The game session `output` shows, else the live one: what drawing `output` follows.
@@ -8459,13 +8476,30 @@ impl Shell {
         } else {
             LayerFollows::Active
         };
-        agnostic_layer_output(
+        let output = agnostic_layer_output(
             follows,
             seat.get_pointer()
                 .map(|pointer| pointer.current_location().as_global()),
             seat.window_output().or_else(|| seat.focused_output()),
             self.outputs(),
             seat.active_output(),
+        );
+        let takes_keyboard = self.outputs().any(|output| {
+            layer_map_for_output(output).layers().any(|layer| {
+                layer.wl_surface().id() == *surface_id
+                    && layer.cached_state().keyboard_interactivity != KeyboardInteractivity::None
+            })
+        });
+        self.keep_off_game(output, seat, takes_keyboard)
+    }
+
+    /// [`keep_off_game`] for `seat`'s focus.
+    fn keep_off_game(&self, chosen: Output, seat: &Seat<State>, takes_keyboard: bool) -> Output {
+        keep_off_game(
+            chosen,
+            seat.focused_output().or_else(|| seat.window_output()),
+            takes_keyboard,
+            |output| self.game_mode_on_screen(output),
         )
     }
 
@@ -10480,11 +10514,16 @@ impl Shell {
 
         let surface_id = pending.surface.wl_surface().id();
         // Where the pointer or focus is now, not where it was when the surface was made.
-        if (self.pointer_following_layers.contains(&surface_id)
-            || self.focus_following_layers.contains(&surface_id))
-            && self.is_output_agnostic_layer(&surface_id)
-        {
-            pending.output = self.agnostic_layer_output(&surface_id, &pending.seat);
+        if self.is_output_agnostic_layer(&surface_id) {
+            if self.pointer_following_layers.contains(&surface_id)
+                || self.focus_following_layers.contains(&surface_id)
+            {
+                pending.output = self.agnostic_layer_output(&surface_id, &pending.seat);
+            }
+            let takes_keyboard = pending.surface.cached_state().keyboard_interactivity
+                != KeyboardInteractivity::None;
+            pending.output =
+                self.keep_off_game(pending.output.clone(), &pending.seat, takes_keyboard);
         }
         // A workspace client's layer surfaces belong to its workspace, no
         // request needed and none honoured; an assignment made before the
@@ -13742,19 +13781,24 @@ mod fill_toggle_tests {
     }
 }
 
-/// [`Shell::game_mode_has_launcher_key`], `on_screen` telling the desktops of the Kora
-/// workspace on screen. The launcher alone in game mode is no game.
+/// [`Shell::game_mode_has_launcher_key`] for the desktop `shown` on `output`.
 fn launcher_key_is_game_modes<'a>(
+    output: &Output,
+    shown: Option<WorkspaceHandle>,
     sessions: impl IntoIterator<Item = &'a GameMode>,
-    on_screen: impl Fn(&WorkspaceHandle) -> bool,
+    launcher_shown: bool,
 ) -> bool {
-    sessions.into_iter().any(|session| {
-        session.active
-            && session
-                .app_id
-                .is_some_and(|id| id != crate::dbus::game_mode::LAUNCHER_APP_ID)
-            && session.workspace.as_ref().is_some_and(&on_screen)
-    })
+    let Some(shown) = shown else {
+        return false;
+    };
+    let mut running = false;
+    for session in sessions.into_iter().filter(|session| session.active) {
+        if session.output.as_ref() == Some(output) && session.workspace == Some(shown) {
+            return true;
+        }
+        running = true;
+    }
+    running && launcher_shown
 }
 
 #[cfg(test)]

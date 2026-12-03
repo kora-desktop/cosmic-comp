@@ -27,15 +27,14 @@ fn output(name: &str, size: (i32, i32)) -> Output {
     output
 }
 
-/// The laptop's screen and an external one in the Kora workspace on screen, and a desktop of
-/// another Kora workspace.
-fn with_screens(test: impl FnOnce(&WorkspaceSet, &WorkspaceSet, &WorkspaceSet)) {
+/// The laptop's screen and an external one, each with a game desktop, Play's and a desktop.
+fn with_screens(test: impl FnOnce(&Output, &WorkspaceSet, &Output, &WorkspaceSet)) {
     let display = Display::<State>::new().unwrap();
     let mut state = WorkspaceState::<State>::new(&display.handle(), |_| true);
     let theme = crate::comp_theme::CompTheme::default();
     let laptop = output("eDP-1", (2560, 1440));
     let external = output("HDMI-A-1", (2560, 1440));
-    let mut sets = [&laptop, &external, &external].map(|output| {
+    let mut sets = [&laptop, &external].map(|output| {
         WorkspaceSet::new(
             &mut state.update(),
             output,
@@ -45,61 +44,149 @@ fn with_screens(test: impl FnOnce(&WorkspaceSet, &WorkspaceSet, &WorkspaceSet)) 
         )
     });
     for set in &mut sets {
-        while set.workspaces.len() < 2 {
+        while set.workspaces.len() < 3 {
             set.add_empty_workspace(&mut state.update());
         }
     }
-    test(&sets[0], &sets[1], &sets[2]);
+    test(&laptop, &sets[0], &external, &sets[1]);
 }
 
-fn playing_on(set: &WorkspaceSet) -> GameMode {
+const GAME: usize = 0;
+const PLAY: usize = 1;
+const DESKTOP: usize = 2;
+
+fn playing_on(set: &WorkspaceSet, output: &Output) -> GameMode {
     GameMode {
         active: true,
         app_id: Some(4242),
-        workspace: Some(set.workspaces[0].handle),
-        output: Some(set.output.clone()),
+        workspace: Some(set.workspaces[GAME].handle),
+        output: Some(output.clone()),
         ..Default::default()
     }
 }
 
-fn goes_to_play(sessions: &[&GameMode], shown: &[&WorkspaceSet]) -> bool {
-    launcher_key_is_game_modes(sessions.iter().copied(), |handle| {
-        shown
-            .iter()
-            .any(|set| set.workspaces.iter().any(|ws| &ws.handle == handle))
-    })
+fn goes_to_play(
+    output: &Output,
+    set: &WorkspaceSet,
+    shown: usize,
+    sessions: &[&GameMode],
+    launcher_shown: bool,
+) -> bool {
+    launcher_key_is_game_modes(
+        output,
+        Some(set.workspaces[shown].handle),
+        sessions.iter().copied(),
+        launcher_shown,
+    )
 }
 
-/// With the game on either screen, Super went to the desktop launcher whenever focus was on
-/// the other screen or on Play's Home.
+/// Over a game, Super opens Play's quick access on that screen, laptop or external.
 #[test]
-fn super_goes_to_play_while_a_game_runs_on_either_screen() {
-    with_screens(|laptop, external, _| {
-        for screen in [laptop, external] {
-            let game = playing_on(screen);
-            assert!(goes_to_play(&[&game], &[laptop, external]));
-            let idle = GameMode::default();
-            assert!(goes_to_play(&[&idle, &game], &[laptop, external]), "parked");
+fn super_over_a_game_goes_to_play_on_its_own_screen() {
+    with_screens(|laptop, on_laptop, external, on_external| {
+        for (output, set, other, other_set) in [
+            (laptop, on_laptop, external, on_external),
+            (external, on_external, laptop, on_laptop),
+        ] {
+            let game = playing_on(set, output);
+            assert!(goes_to_play(output, set, GAME, &[&game], false));
+            assert!(
+                !goes_to_play(other, other_set, GAME, &[&game], false),
+                "the other screen's desktop keeps Super"
+            );
         }
     });
 }
 
-/// Another Kora workspace on screen, or no game, keeps Super for the desktop.
+/// Play's Home on its own desktop during a game handed Super to the desktop, whose launcher
+/// then took the keyboard and stayed over the game when it resumed.
 #[test]
-fn super_stays_the_desktop_s_without_a_game_on_screen() {
-    with_screens(|laptop, external, elsewhere| {
-        let away = playing_on(elsewhere);
-        assert!(!goes_to_play(&[&away], &[laptop, external]));
-        assert!(!goes_to_play(&[&GameMode::default()], &[laptop, external]));
-        let ended = GameMode {
-            active: false,
-            ..playing_on(external)
-        };
-        assert!(!goes_to_play(&[&ended], &[laptop, external]));
-        let play_alone = GameMode {
-            app_id: Some(crate::dbus::game_mode::LAUNCHER_APP_ID),
-            ..playing_on(external)
-        };
-        assert!(!goes_to_play(&[&play_alone], &[laptop, external]));
+fn super_on_play_during_a_game_goes_to_play() {
+    with_screens(|laptop, on_laptop, external, on_external| {
+        for (output, set) in [(laptop, on_laptop), (external, on_external)] {
+            let game = playing_on(set, output);
+            assert!(goes_to_play(output, set, PLAY, &[&game], true));
+        }
+        // Play on the laptop while its game runs on the external screen.
+        let game = playing_on(on_external, external);
+        assert!(goes_to_play(laptop, on_laptop, PLAY, &[&game], true));
     });
+}
+
+#[test]
+fn a_parked_session_keeps_super_on_play() {
+    with_screens(|laptop, on_laptop, external, on_external| {
+        let idle = GameMode::default();
+        let parked = playing_on(on_external, external);
+        assert!(goes_to_play(
+            external,
+            on_external,
+            GAME,
+            &[&idle, &parked],
+            false
+        ));
+        assert!(goes_to_play(
+            laptop,
+            on_laptop,
+            PLAY,
+            &[&idle, &parked],
+            true
+        ));
+    });
+}
+
+/// The desktop the person switched to beside a game, and Play with no game, keep Super.
+#[test]
+fn super_stays_the_desktop_s_elsewhere() {
+    with_screens(|laptop, on_laptop, external, on_external| {
+        for (output, set) in [(laptop, on_laptop), (external, on_external)] {
+            let game = playing_on(set, output);
+            assert!(!goes_to_play(output, set, DESKTOP, &[&game], false));
+            assert!(!goes_to_play(
+                output,
+                set,
+                PLAY,
+                &[&GameMode::default()],
+                true
+            ));
+        }
+        let game = playing_on(on_external, external);
+        assert!(!launcher_key_is_game_modes(external, None, [&game], true));
+    });
+}
+
+/// Opened with the pointer on the game's screen and focus on the other, the desktop launcher
+/// was placed over the game.
+#[test]
+fn the_desktop_launcher_opens_where_the_person_works_not_over_the_game() {
+    let laptop = output("eDP-1", (2560, 1440));
+    let external = output("HDMI-A-1", (2560, 1440));
+    for (game, desktop) in [(&external, &laptop), (&laptop, &external)] {
+        let shown = |output: &Output| output == game;
+        let place = |pointer: &Output, focus: &Output, takes_keyboard| {
+            keep_off_game(pointer.clone(), Some(focus.clone()), takes_keyboard, shown)
+        };
+        assert_eq!(&place(game, desktop, true), desktop);
+        assert_eq!(&place(desktop, desktop, true), desktop);
+        assert_eq!(
+            &place(game, game, true),
+            game,
+            "called up over the game, as Kora Capture is"
+        );
+        assert_eq!(
+            &place(game, desktop, false),
+            game,
+            "an indicator without the keyboard stays"
+        );
+        assert_eq!(
+            &keep_off_game(game.clone(), None, true, shown),
+            game,
+            "no focus to follow"
+        );
+    }
+    assert_eq!(
+        keep_off_game(external.clone(), Some(laptop.clone()), true, |_| false),
+        external,
+        "no game"
+    );
 }
