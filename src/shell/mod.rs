@@ -1163,6 +1163,82 @@ fn migrate_desktop(
     true
 }
 
+/// Exchange `a` and `b`, desktops on two outputs: each takes the other's place
+/// and, where it was on screen, shows there. One step, so neither output passes
+/// through another desktop or gains a spare.
+fn swap_desktops(
+    sets: &mut IndexMap<Output, WorkspaceSet>,
+    mode: WorkspaceMode,
+    a: &WorkspaceHandle,
+    b: &WorkspaceHandle,
+    workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+) -> bool {
+    if mode == WorkspaceMode::Global {
+        return false;
+    }
+    let place = |handle: &WorkspaceHandle| {
+        sets.iter().enumerate().find_map(|(set_idx, (_, set))| {
+            let idx = set.workspaces.iter().position(|w| w.handle == *handle)?;
+            Some((set_idx, idx))
+        })
+    };
+    let (Some((set_a, idx_a)), Some((set_b, idx_b))) = (place(a), place(b)) else {
+        return false;
+    };
+    if set_a == set_b {
+        return false;
+    }
+    let (out_a, out_b) = (
+        sets.get_index(set_a).unwrap().0.clone(),
+        sets.get_index(set_b).unwrap().0.clone(),
+    );
+    let (group_a, group_b) = (sets[set_a].group, sets[set_b].group);
+    let mut from_a = sets[set_a].workspaces.remove(idx_a);
+    let mut from_b = sets[set_b].workspaces.remove(idx_b);
+    for (workspace, output, group, active) in [
+        (&mut from_a, &out_b, group_b, sets[set_b].active == idx_b),
+        (&mut from_b, &out_a, group_a, sets[set_a].active == idx_a),
+    ] {
+        workspace_state.move_workspace_to_group(group, workspace.handle);
+        if active {
+            workspace_state.add_workspace_state(&workspace.handle, WState::Active);
+        } else {
+            workspace_state.remove_workspace_state(&workspace.handle, WState::Active);
+        }
+        workspace.set_output(output, true);
+        workspace.refresh();
+    }
+    sets[set_a].workspaces.insert(idx_a, from_b);
+    sets[set_b].workspaces.insert(idx_b, from_a);
+    sets[set_a].update_workspace_idxs(workspace_state);
+    sets[set_b].update_workspace_idxs(workspace_state);
+    true
+}
+
+/// Pairs of `assigns` (desktop, group it is given) where each desktop goes to
+/// the other's group: a client's swap, kept whole rather than run as two moves.
+pub fn crossing_assigns<G: PartialEq + Copy>(
+    assigns: &[(WorkspaceHandle, G)],
+    group_of: impl Fn(&WorkspaceHandle) -> Option<G>,
+) -> Vec<(WorkspaceHandle, WorkspaceHandle)> {
+    let mut pairs = Vec::new();
+    let mut used = vec![false; assigns.len()];
+    for i in 0..assigns.len() {
+        for j in i + 1..assigns.len() {
+            if used[i] || used[j] {
+                continue;
+            }
+            let ((a, to_a), (b, to_b)) = (assigns[i], assigns[j]);
+            if group_of(&a) == Some(to_b) && group_of(&b) == Some(to_a) && to_a != to_b {
+                used[i] = true;
+                used[j] = true;
+                pairs.push((a, b));
+            }
+        }
+    }
+    pairs
+}
+
 /// A desktop's name: its own, else "Main" for the first and "Desktop N" after it.
 pub fn desktop_label(idx: usize, name: Option<&str>) -> String {
     match name.filter(|name| !name.is_empty()) {
@@ -2318,6 +2394,32 @@ impl Workspaces {
         assign_desktop(&mut self.sets, self.mode, handle, group, workspace_state)
     }
 
+    /// Exchange two desktops on different outputs. A fullscreen window's own
+    /// desktop stays where its window is.
+    pub fn swap_desktops(
+        &mut self,
+        a: &WorkspaceHandle,
+        b: &WorkspaceHandle,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> bool {
+        if self
+            .fullscreen_desktops
+            .iter()
+            .any(|f| f.desktop == *a || f.desktop == *b)
+        {
+            return false;
+        }
+        swap_desktops(&mut self.sets, self.mode, a, b, workspace_state)
+    }
+
+    /// The group of the set holding `handle`.
+    pub fn group_of(&self, handle: &WorkspaceHandle) -> Option<WorkspaceGroupHandle> {
+        self.sets
+            .values()
+            .find(|set| set.workspaces.iter().any(|w| w.handle == *handle))
+            .map(|set| set.group)
+    }
+
     // Move a workspace before/after a different workspace
     pub fn move_workspace(
         &mut self,
@@ -3288,6 +3390,20 @@ impl Shell {
             self.refresh_removable(workspace_state);
         }
         moved
+    }
+
+    /// Exchange two desktops on different outputs, inside the realm on screen.
+    pub fn swap_desktops(
+        &mut self,
+        a: &WorkspaceHandle,
+        b: &WorkspaceHandle,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> bool {
+        let swapped = self.workspaces_mut().swap_desktops(a, b, workspace_state);
+        if swapped {
+            self.refresh_removable(workspace_state);
+        }
+        swapped
     }
 
     /// Remove `handle`. A desktop with windows hands them to the one before it
