@@ -142,7 +142,9 @@ const GESTURE_VELOCITY_THRESHOLD: f64 = 0.02;
 const MOVE_GRAB_Y_OFFSET: f64 = 16.;
 /// When dragging a zone-filling window, shrink it to this fraction of the zone.
 const DRAG_UNMAXIMIZE_FRACTION: (i32, i32) = (2, 3);
-const ACTIVATION_TOKEN_EXPIRE_TIME: Duration = Duration::from_secs(5);
+/// A click's token often reaches its window through a new process started in a workspace, which
+/// takes seconds on a loaded machine; one that expired first leaves the window behind.
+const ACTIVATION_TOKEN_EXPIRE_TIME: Duration = Duration::from_secs(30);
 
 /// Compositor-owned ext-session-lock fade durations (desktop <-> lock cover).
 const UNLOCK_FADE_DURATION: Duration = Duration::from_millis(250);
@@ -13007,6 +13009,18 @@ mod transition_tests;
 
 #[cfg(test)]
 mod fullscreen_desktop_tests;
+
+#[cfg(test)]
+mod activation_token_tests {
+    use super::ACTIVATION_TOKEN_EXPIRE_TIME;
+    use std::time::Duration;
+
+    // A notification click launches through the workspace before the window can use its token.
+    #[test]
+    fn a_token_outlives_a_slow_launch() {
+        assert!(ACTIVATION_TOKEN_EXPIRE_TIME >= Duration::from_secs(20));
+    }
+}
 
 #[cfg(test)]
 mod assign_desktop_tests;
