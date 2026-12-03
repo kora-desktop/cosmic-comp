@@ -1,0 +1,155 @@
+use super::*;
+use smithay::{
+    output::{Mode, PhysicalProperties, Subpixel},
+    reexports::wayland_server::Display,
+};
+
+fn output(name: &str, size: (i32, i32)) -> Output {
+    let output = Output::new(
+        name.into(),
+        PhysicalProperties {
+            size: (300, 200).into(),
+            subpixel: Subpixel::Unknown,
+            make: "test".into(),
+            model: "test".into(),
+            serial_number: String::new(),
+        },
+    );
+    output.change_current_state(
+        Some(Mode {
+            size: size.into(),
+            refresh: 60_000,
+        }),
+        None,
+        None,
+        None,
+    );
+    output
+}
+
+/// The laptop's screen and an external one, each with a game desktop, Play's and a desktop.
+fn with_screens(test: impl FnOnce(&Output, &WorkspaceSet, &Output, &WorkspaceSet)) {
+    let display = Display::<State>::new().unwrap();
+    let mut state = WorkspaceState::<State>::new(&display.handle(), |_| true);
+    let theme = crate::comp_theme::CompTheme::default();
+    let laptop = output("eDP-1", (2560, 1440));
+    let external = output("HDMI-A-1", (2560, 1440));
+    let mut sets = [&laptop, &external].map(|output| {
+        WorkspaceSet::new(
+            &mut state.update(),
+            output,
+            false,
+            &theme,
+            AppearanceConfig::default(),
+        )
+    });
+    for set in &mut sets {
+        set.add_empty_workspace(&mut state.update());
+        set.add_empty_workspace(&mut state.update());
+    }
+    test(&laptop, &sets[0], &external, &sets[1]);
+}
+
+const GAME: usize = 0;
+const PLAY: usize = 1;
+const DESKTOP: usize = 2;
+
+fn playing_on(set: &WorkspaceSet, output: &Output) -> GameMode {
+    GameMode {
+        active: true,
+        app_id: Some(4242),
+        workspace: Some(set.workspaces[GAME].handle),
+        output: Some(output.clone()),
+        ..Default::default()
+    }
+}
+
+fn goes_to_play(
+    output: &Output,
+    set: &WorkspaceSet,
+    shown: usize,
+    sessions: &[&GameMode],
+    launcher_shown: bool,
+) -> bool {
+    launcher_key_is_game_modes(
+        output,
+        Some(set.workspaces[shown].handle),
+        sessions.iter().copied(),
+        launcher_shown,
+    )
+}
+
+/// Over a game, Super opens Play's quick access on that screen, laptop or external.
+#[test]
+fn super_over_a_game_goes_to_play_on_its_own_screen() {
+    with_screens(|laptop, on_laptop, external, on_external| {
+        for (output, set, other, other_set) in [
+            (laptop, on_laptop, external, on_external),
+            (external, on_external, laptop, on_laptop),
+        ] {
+            let game = playing_on(set, output);
+            assert!(goes_to_play(output, set, GAME, &[&game], false));
+            assert!(
+                !goes_to_play(other, other_set, GAME, &[&game], false),
+                "the other screen's desktop keeps Super"
+            );
+        }
+    });
+}
+
+/// Play's Home on its own desktop during a game handed Super to the desktop, whose launcher
+/// then took the keyboard and stayed over the game when it resumed.
+#[test]
+fn super_on_play_during_a_game_goes_to_play() {
+    with_screens(|laptop, on_laptop, external, on_external| {
+        for (output, set) in [(laptop, on_laptop), (external, on_external)] {
+            let game = playing_on(set, output);
+            assert!(goes_to_play(output, set, PLAY, &[&game], true));
+        }
+        // Play on the laptop while its game runs on the external screen.
+        let game = playing_on(on_external, external);
+        assert!(goes_to_play(laptop, on_laptop, PLAY, &[&game], true));
+    });
+}
+
+#[test]
+fn a_parked_session_keeps_super_on_play() {
+    with_screens(|laptop, on_laptop, external, on_external| {
+        let idle = GameMode::default();
+        let parked = playing_on(on_external, external);
+        assert!(goes_to_play(
+            external,
+            on_external,
+            GAME,
+            &[&idle, &parked],
+            false
+        ));
+        assert!(goes_to_play(
+            laptop,
+            on_laptop,
+            PLAY,
+            &[&idle, &parked],
+            true
+        ));
+    });
+}
+
+/// The desktop the person switched to beside a game, and Play with no game, keep Super.
+#[test]
+fn super_stays_the_desktop_s_elsewhere() {
+    with_screens(|laptop, on_laptop, external, on_external| {
+        for (output, set) in [(laptop, on_laptop), (external, on_external)] {
+            let game = playing_on(set, output);
+            assert!(!goes_to_play(output, set, DESKTOP, &[&game], false));
+            assert!(!goes_to_play(
+                output,
+                set,
+                PLAY,
+                &[&GameMode::default()],
+                true
+            ));
+        }
+        let game = playing_on(on_external, external);
+        assert!(!launcher_key_is_game_modes(external, None, [&game], true));
+    });
+}
