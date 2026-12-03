@@ -412,6 +412,7 @@ impl State {
             return false;
         };
         self.common.event_loop_handle.remove(virt.timer);
+        self.common.shell.write().stream_places.clear_output(name);
         for (_, frame) in virt.output.take_pending_frames() {
             frame.fail(CaptureFailureReason::Stopped);
         }

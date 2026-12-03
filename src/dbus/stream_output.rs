@@ -13,7 +13,7 @@ use calloop::{LoopHandle, channel::Sender};
 use futures_channel::oneshot;
 use futures_executor::ThreadPool;
 use futures_util::StreamExt;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::{backend::virtual_output::StreamMode, state::State};
 
@@ -28,6 +28,12 @@ pub enum Command {
     },
     Remove {
         name: String,
+        owner: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Place {
+        name: String,
+        unit: String,
         owner: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
@@ -161,6 +167,30 @@ impl Interface {
         Ok(name)
     }
 
+    /// Open every window of the processes in systemd unit `unit` (a game's scope) on
+    /// this connection's stream output `name`, fullscreen, from now until the output
+    /// goes or the game is moved off it. Call it before the game starts.
+    async fn place_on_stream_output(
+        &self,
+        name: String,
+        unit: String,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        crate::stream_place::valid_unit(&unit).map_err(zbus::fdo::Error::InvalidArgs)?;
+        let owner = self.allow(&header, "PlaceOnStreamOutput").await?;
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Place {
+            name,
+            unit,
+            owner,
+            reply,
+        })?;
+        answer
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))?
+            .map_err(zbus::fdo::Error::InvalidArgs)
+    }
+
     /// Remove an output this connection added.
     async fn remove_stream_output(
         &self,
@@ -233,6 +263,40 @@ impl State {
                 let result = match self.common.virtual_outputs.owner_of(&name) {
                     Some(o) if o == owner => {
                         self.remove_virtual_output(&name);
+                        Ok(())
+                    }
+                    _ => Err(format!("no stream output {name} of this connection")),
+                };
+                let _ = reply.send(result);
+            }
+            Command::Place {
+                name,
+                unit,
+                owner,
+                reply,
+            } => {
+                let result = match self.common.virtual_outputs.owner_of(&name) {
+                    Some(o) if o == owner => {
+                        info!(%name, %unit, "windows of the unit open on the stream output");
+                        let stream = self
+                            .common
+                            .shell
+                            .read()
+                            .outputs()
+                            .find(|output| output.name() == name)
+                            .cloned();
+                        let shell = self.common.shell.clone();
+                        let mut shell = shell.write();
+                        shell.stream_places.place(&unit, &name);
+                        // Windows the unit already has move now, not only the ones it opens.
+                        if let Some(stream) = stream {
+                            shell.move_unit_to_stream(
+                                &unit,
+                                &stream,
+                                &mut self.common.workspace_state.update(),
+                                &self.common.event_loop_handle,
+                            );
+                        }
                         Ok(())
                     }
                     _ => Err(format!("no stream output {name} of this connection")),

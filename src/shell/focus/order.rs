@@ -186,8 +186,11 @@ fn game_popup(
 ) -> Option<Placement> {
     let app_id = shell.game_mode_for(workspace.output()).app_id;
     (game_override_role(view.base, app_id, or) == OverrideRole::Game
-        && shell.x11_in_active_workspace(or))
-    .then(|| workspace.game_popup_place(windows, or.last_configure().as_global()))
+        && shell.override_redirect_shown(or))
+    .then(|| {
+        let rect = shell.override_redirect_rect(or, or.last_configure().as_global());
+        workspace.game_popup_place(windows, rect)
+    })
     .flatten()
 }
 
@@ -334,7 +337,7 @@ fn render_input_order_internal<R: 'static>(
         !game_mode_exclusive
             && above_shell(
                 or.window_type(),
-                or.last_configure().as_global(),
+                shell.override_redirect_rect(or, or.last_configure().as_global()),
                 output.geometry(),
             )
     };
@@ -345,9 +348,9 @@ fn render_input_order_internal<R: 'static>(
             .rev()
             .filter(|or| or_above_shell(or))
         {
-            let rect = surface.last_configure().as_global();
+            let rect = shell.override_redirect_rect(surface, surface.last_configure().as_global());
             if rect.intersection(output.geometry()).is_some()
-                && shell.x11_in_active_workspace(surface)
+                && shell.override_redirect_shown(surface)
             {
                 callback(Stage::OverrideRedirect {
                     surface,
@@ -566,7 +569,7 @@ fn render_input_order_internal<R: 'static>(
             .rev()
             .filter(|or| !or_above_shell(or))
             .filter_map(|or| {
-                let rect = or.last_configure().as_global();
+                let rect = shell.override_redirect_rect(or, or.last_configure().as_global());
                 // Not under strict control, every window renders as it is.
                 let Some(view) = game_mode_controlled else {
                     return Some((or, rect, None));
@@ -593,7 +596,7 @@ fn render_input_order_internal<R: 'static>(
                 }
             })
             .filter(|(_, rect, _)| rect.intersection(output.geometry()).is_some())
-            .filter(|(or, ..)| shell.x11_in_active_workspace(or))
+            .filter(|(or, ..)| shell.override_redirect_shown(or))
         {
             callback(Stage::OverrideRedirect {
                 surface,

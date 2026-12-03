@@ -74,6 +74,7 @@ pub mod session;
 pub mod shell;
 pub mod spin;
 pub mod state;
+pub mod stream_place;
 #[cfg(feature = "systemd")]
 pub mod systemd;
 pub mod theme;
