@@ -2025,7 +2025,7 @@ impl State {
             self.exit_game_mode();
         }
         self.follow_shown_desktop();
-        self.close_quick_access_left_behind();
+        self.follow_game_on_screen();
         // What the overlay composites changes without a new assertion, as when
         // the launcher's quick-settings layer goes away under a raised keyboard.
         if self.common.shell.read().game_mode.overlay_asserted {
