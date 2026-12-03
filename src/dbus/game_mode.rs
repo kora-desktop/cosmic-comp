@@ -42,7 +42,7 @@ use crate::shell::focus::FocusTarget;
 use crate::shell::focus::target::KeyboardFocusTarget;
 use crate::shell::{CosmicSurface, GameMode, SeatExt, Shell, WorkspaceDelta};
 use crate::state::State;
-use crate::utils::prelude::OutputExt;
+use crate::utils::prelude::{Local, OutputExt};
 use crate::wayland::protocols::workspace::WorkspaceHandle;
 
 // The contract's names, shared with its readers in `game-mode-client`.
@@ -246,6 +246,12 @@ fn published_overlay(overlay_active: bool, parked_tick: bool, busy: bool) -> Opt
 /// whole logical height, as a side panel down the right edge.
 pub fn quick_access_size(width: i32, output: &Output) -> Size<i32, Logical> {
     Size::from((width, output.geometry().size.h))
+}
+
+/// Where quick access maps on `output` as a window, at the right edge, as game mode
+/// draws it: over Play with its game off screen it stays an ordinary window there.
+pub fn quick_access_position(width: i32, output: &Output) -> Point<i32, Local> {
+    Point::from(((output.geometry().size.w - width).max(0), 0))
 }
 
 /// Where the game-mode overlay sits on its output: the launcher covers it
@@ -4124,6 +4130,17 @@ mod tests {
         // The laptop's panel at 150%: 1600 physical rows are 1067 logical ones.
         let laptop = output_at((2560, 1600), 1.5);
         assert_eq!(quick_access_size(720, &laptop), Size::from((720, 1067)));
+    }
+
+    #[test]
+    fn quick_access_maps_at_the_right_edge_of_its_output() {
+        // Over Play's own window it is an ordinary window: not centred, not letterboxed.
+        let laptop = output_at((1280, 720), 1.0);
+        assert_eq!(quick_access_position(530, &laptop), Point::from((750, 0)));
+        let scaled = output_at((2560, 1600), 1.5);
+        assert_eq!(quick_access_position(720, &scaled), Point::from((987, 0)));
+        // Wider than the output: pinned to its left edge, never off it.
+        assert_eq!(quick_access_position(2000, &laptop), Point::from((0, 0)));
     }
 
     #[test]
