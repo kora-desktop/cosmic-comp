@@ -1091,6 +1091,7 @@ impl XwmHandler for State {
 
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
         CosmicSurface::cache_x11_pid(&window);
+        tag_x11_client_workspace(&window);
         if let Err(err) = window.set_mapped(true) {
             warn!(?window, ?err, "Failed to send Xwayland Mapped-Event",);
         }
@@ -1293,6 +1294,7 @@ impl XwmHandler for State {
     fn mapped_override_redirect_window(&mut self, xwm: XwmId, window: X11Surface) {
         // Wine sets no `_NET_WM_PID` on its menus; game mode matches them to the game by this.
         CosmicSurface::cache_x11_pid(&window);
+        tag_x11_client_workspace(&window);
         let mut shell = self.common.shell.write();
         let already_present = shell
             .override_redirect_windows
@@ -1850,6 +1852,22 @@ impl XwmHandler for State {
         self.common
             .event_loop_handle
             .insert_idle(move |state| state.xwayland_lost(xwm));
+    }
+}
+
+/// A session server's window from a process in a workspace's slice belongs to that workspace,
+/// as a Wayland client's does: a machine service starts installers there for a workspace.
+fn tag_x11_client_workspace(window: &X11Surface) {
+    if window.user_data().get::<XwaylandRealm>().is_some() {
+        return;
+    }
+    // The server's pid for the client, never `_NET_WM_PID`, which a client sets as it likes.
+    if let Some(workspace) =
+        CosmicSurface::x11_server_pid(window).and_then(crate::workspace_tag::of_pid)
+    {
+        window
+            .user_data()
+            .insert_if_missing_threadsafe(|| XwaylandRealm(workspace));
     }
 }
 
