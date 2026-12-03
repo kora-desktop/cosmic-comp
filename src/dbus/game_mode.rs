@@ -1715,6 +1715,10 @@ impl State {
                 cmd,
             } => {
                 // A game belongs to the workspace it runs in, whoever registers it.
+                let shows = match &*cmd {
+                    GameModeCommand::Enter { app_id } => Some(*app_id),
+                    _ => None,
+                };
                 let (workspace, starts_game) = match &*cmd {
                     GameModeCommand::RegisterGameProcess { pidfd, .. } => (
                         pid_of_pidfd(pidfd)
@@ -1740,7 +1744,7 @@ impl State {
                 let route_workspace = workspace.clone();
                 self.with_game_session(
                     move |shell, focused| {
-                        shell.route_game_session(route_workspace, focused, starts_game)
+                        shell.route_game_session(route_workspace, focused, starts_game, shows)
                     },
                     move |state| {
                         // Games it launches are the controller's descendants, which is how
