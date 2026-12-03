@@ -4627,6 +4627,15 @@ impl Shell {
                 .any(|parked| self.game_session_shown(&parked.mode, output))
     }
 
+    /// Whether `session`'s desktop is the one `output` shows.
+    pub fn game_session_shown(&self, session: &GameMode, output: &Output) -> bool {
+        session.active
+            && session.output.as_ref() == Some(output)
+            && self
+                .active_space(output)
+                .is_some_and(|ws| session.workspace == Some(ws.handle))
+    }
+
     /// Whether Super pressed on `output` goes to the launcher. Its own desktop counts while a
     /// game runs: given to the desktop there, Super opened the desktop launcher over the game.
     pub fn game_mode_has_launcher_key(&self, output: &Output) -> bool {
@@ -4638,15 +4647,6 @@ impl Shell {
         let sessions = std::iter::once(&self.game_mode)
             .chain(self.game_sessions.parked.iter().map(|parked| &parked.mode));
         launcher_key_is_game_modes(output, shown.map(|ws| ws.handle), sessions, launcher_shown)
-    }
-
-    /// Whether `session`'s desktop is the one `output` shows.
-    pub fn game_session_shown(&self, session: &GameMode, output: &Output) -> bool {
-        session.active
-            && session.output.as_ref() == Some(output)
-            && self
-                .active_space(output)
-                .is_some_and(|ws| session.workspace == Some(ws.handle))
     }
 
     /// The game session `output` shows, else the live one: what drawing `output` follows.
