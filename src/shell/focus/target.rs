@@ -470,6 +470,10 @@ impl PointerTarget<State> for PointerFocusTarget {
                 session.set_cursor_hotspot((0, 0));
             }
         }
+        // Smithay resets the cursor right after this; the window's bars show it again.
+        if let Some(surface) = self.wl_surface() {
+            super::letterbox::remember(&surface, seat.cursor_image_status());
+        }
 
         self.inner_pointer_target().leave(seat, data, serial, time);
     }

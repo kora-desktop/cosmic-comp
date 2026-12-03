@@ -27,6 +27,7 @@ use self::target::{KeyboardFocusTarget, WindowGroup};
 
 use super::{SeatExt, grabs::SeatMoveGrabState, layout::floating::FloatingLayout};
 
+pub(crate) mod letterbox;
 pub(crate) mod order;
 mod pointer_sync;
 pub mod target;
@@ -1078,6 +1079,7 @@ pub(crate) fn update_pointer_focus(state: &mut State, seat: &Seat<State>) {
             );
             pointer.frame(state);
         }
+        letterbox::sync(state, seat);
     }
 }
 

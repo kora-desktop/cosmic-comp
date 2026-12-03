@@ -21,7 +21,7 @@ impl PointerConstraintsHandler for State {
             .find(|s| s.get_pointer().as_ref() == Some(pointer))
             .cloned();
 
-        let (is_under, is_focused, surface_point) = if let Some(seat) = seat {
+        let (is_under, is_focused, surface_point) = if let Some(seat) = &seat {
             seat.set_pointer_constraint_hint(None);
             let current_output = seat.active_output();
             let position = seat.get_pointer().unwrap().current_location().as_global();
@@ -71,6 +71,10 @@ impl PointerConstraintsHandler for State {
                     }
                 }
             });
+        }
+        // A pointer on the window's letterbox is pulled in, so the constraint holds.
+        if let Some(seat) = seat {
+            crate::shell::focus::letterbox::sync(self, &seat);
         }
     }
 

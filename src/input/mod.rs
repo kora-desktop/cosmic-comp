@@ -878,6 +878,7 @@ impl State {
 
                     drop(shell);
                     self.update_edge_resize_hover(&seat);
+                    crate::shell::focus::letterbox::sync(self, &seat);
                 }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
@@ -1008,6 +1009,7 @@ impl State {
 
                     drop(shell);
                     self.update_edge_resize_hover(&seat);
+                    crate::shell::focus::letterbox::sync(self, &seat);
                 }
             }
             InputEvent::PointerButton { event, .. } => {
