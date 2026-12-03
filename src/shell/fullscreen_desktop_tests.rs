@@ -318,3 +318,20 @@ fn an_output_follows_a_fullscreen_window_whichever_output_has_the_pointer() {
         assert!(!shows_its_fullscreen_desktop(shown, hidden));
     });
 }
+
+#[test]
+fn a_moved_desktop_holding_only_a_fullscreen_window_becomes_its_own() {
+    assert!(fullscreen_owns_moved_desktop(0, 1));
+    // Other windows keep the desktop theirs too, and two fullscreen windows share it.
+    assert!(!fullscreen_owns_moved_desktop(1, 1));
+    assert!(!fullscreen_owns_moved_desktop(0, 2));
+    assert!(!fullscreen_owns_moved_desktop(0, 0));
+}
+
+#[test]
+fn a_fullscreen_desktop_goes_by_the_app_name_until_the_title_arrives() {
+    let app = || Some("Play".to_owned());
+    assert_eq!(fullscreen_desktop_name(String::new(), app), "Play");
+    assert_eq!(fullscreen_desktop_name(" ".into(), || None), " ");
+    assert_eq!(fullscreen_desktop_name("Game".into(), app), "Game");
+}

@@ -1181,6 +1181,33 @@ fn desktop_choices(
         .collect()
 }
 
+/// The fullscreen window a desktop moving off a removed output becomes the own desktop of:
+/// one it holds alone, so the desktop goes when the window closes or leaves fullscreen.
+fn moved_fullscreen_owner(workspace: &Workspace) -> Option<CosmicSurface> {
+    let fullscreen: Vec<_> = workspace
+        .get_fullscreen_surfaces()
+        .map(|f| f.surface.clone())
+        .collect();
+    let others = workspace.mapped().count() + workspace.minimized_windows.len();
+    fullscreen_owns_moved_desktop(others, fullscreen.len())
+        .then(|| fullscreen.into_iter().next())
+        .flatten()
+}
+
+fn fullscreen_owns_moved_desktop(other_windows: usize, fullscreen_windows: usize) -> bool {
+    other_windows == 0 && fullscreen_windows == 1
+}
+
+/// What a fullscreen window's own desktop is called: the window's title, or its app's name
+/// until the title arrives.
+fn fullscreen_desktop_name(title: String, app_name: impl FnOnce() -> Option<String>) -> String {
+    if title.trim().is_empty() {
+        app_name().unwrap_or(title)
+    } else {
+        title
+    }
+}
+
 /// Only sessions that run workspaces give fullscreen a desktop of its own.
 fn fullscreen_moves_to_own_desktop(workspaces: bool, game_here: bool) -> bool {
     workspaces && !game_here
@@ -2199,6 +2226,23 @@ impl Workspaces {
                         );
                         new_set.workspaces[target].refresh();
                     } else {
+                        // A desktop the output gave a lone fullscreen window is that window's
+                        // own here too, or closing it would leave an empty desktop behind.
+                        if desktops
+                            && self.mode == WorkspaceMode::OutputBound
+                            && !self
+                                .fullscreen_desktops
+                                .iter()
+                                .any(|f| f.desktop == workspace.handle)
+                            && let Some(window) = moved_fullscreen_owner(&workspace)
+                            && let Some(home) = new_set.workspaces.get(new_set.active)
+                        {
+                            self.fullscreen_desktops.push(FullscreenDesktop {
+                                window,
+                                desktop: workspace.handle,
+                                home: home.handle,
+                            });
+                        }
                         if i == set.active {
                             self.left_on_screen.push(workspace.handle);
                         }
@@ -8704,6 +8748,7 @@ impl Shell {
         }
 
         self.settle_fullscreen_desktops(workspace_state);
+        self.name_fullscreen_desktops(workspace_state);
         self.workspaces_mut()
             .refresh(workspace_state, xdg_activation_state);
         self.refresh_removable(workspace_state);
@@ -12284,7 +12329,9 @@ impl Shell {
             realm.mode,
             output,
             idx,
-            &window.title(),
+            &fullscreen_desktop_name(window.title(), || {
+                crate::utils::screenshot::app_name(&window.app_id())
+            }),
             workspace_state,
         )?;
         realm.fullscreen_desktops.push(FullscreenDesktop {
@@ -12434,6 +12481,37 @@ impl Shell {
                 WorkspaceDelta::new_fullscreen(false),
                 workspace_state,
             );
+        }
+    }
+
+    /// Name each fullscreen desktop after its window's title, which can arrive after the
+    /// window maps, on every output when desktops span them.
+    fn name_fullscreen_desktops(&mut self, workspace_state: &mut WorkspaceUpdateGuard<'_, State>) {
+        for realm in self.realms.values_mut() {
+            for entry in &realm.fullscreen_desktops {
+                let title = entry.window.title();
+                if title.trim().is_empty() {
+                    continue;
+                }
+                let Some(idx) = realm.sets.values().find_map(|set| {
+                    set.workspaces
+                        .iter()
+                        .position(|w| w.handle == entry.desktop)
+                }) else {
+                    continue;
+                };
+                for set in realm.sets.values_mut() {
+                    let Some(workspace) = set.workspaces.get_mut(idx).filter(|w| {
+                        realm.mode == WorkspaceMode::Global || w.handle == entry.desktop
+                    }) else {
+                        continue;
+                    };
+                    if workspace.name.as_deref() != Some(title.as_str()) {
+                        workspace_state.set_workspace_name(&workspace.handle, title.as_str());
+                        workspace.name = Some(title.clone());
+                    }
+                }
+            }
         }
     }
 
