@@ -4636,17 +4636,14 @@ impl Shell {
                 .is_some_and(|ws| session.workspace == Some(ws.handle))
     }
 
-    /// Whether Super pressed on `output` goes to the launcher. Its own desktop counts while a
-    /// game runs: given to the desktop there, Super opened the desktop launcher over the game.
-    pub fn game_mode_has_launcher_key(&self, output: &Output) -> bool {
-        let shown = self.active_space(output);
-        let launcher_shown = shown.is_some_and(|ws| {
-            ws.get_fullscreen_surfaces()
-                .any(|f| crate::dbus::game_mode::is_session_launcher_window(self, &f.surface))
-        });
+    /// Whether Super goes to the launcher: while a game runs in the Kora workspace on screen,
+    /// whatever has focus, so the desktop launcher never opens beside the game.
+    pub fn game_mode_has_launcher_key(&self) -> bool {
         let sessions = std::iter::once(&self.game_mode)
             .chain(self.game_sessions.parked.iter().map(|parked| &parked.mode));
-        launcher_key_is_game_modes(output, shown.map(|ws| ws.handle), sessions, launcher_shown)
+        launcher_key_is_game_modes(sessions, |handle| {
+            self.workspaces().space_for_handle(handle).is_some()
+        })
     }
 
     /// The game session `output` shows, else the live one: what drawing `output` follows.
@@ -13745,24 +13742,19 @@ mod fill_toggle_tests {
     }
 }
 
-/// [`Shell::game_mode_has_launcher_key`] for the desktop `shown` on `output`.
+/// [`Shell::game_mode_has_launcher_key`], `on_screen` telling the desktops of the Kora
+/// workspace on screen. The launcher alone in game mode is no game.
 fn launcher_key_is_game_modes<'a>(
-    output: &Output,
-    shown: Option<WorkspaceHandle>,
     sessions: impl IntoIterator<Item = &'a GameMode>,
-    launcher_shown: bool,
+    on_screen: impl Fn(&WorkspaceHandle) -> bool,
 ) -> bool {
-    let Some(shown) = shown else {
-        return false;
-    };
-    let mut running = false;
-    for session in sessions.into_iter().filter(|session| session.active) {
-        if session.output.as_ref() == Some(output) && session.workspace == Some(shown) {
-            return true;
-        }
-        running = true;
-    }
-    running && launcher_shown
+    sessions.into_iter().any(|session| {
+        session.active
+            && session
+                .app_id
+                .is_some_and(|id| id != crate::dbus::game_mode::LAUNCHER_APP_ID)
+            && session.workspace.as_ref().is_some_and(&on_screen)
+    })
 }
 
 #[cfg(test)]
