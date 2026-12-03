@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{borrow::Borrow, collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    borrow::Borrow,
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use calloop::{
     LoopHandle, RegistrationToken,
@@ -37,7 +42,7 @@ use smithay::{
 
 use crate::{
     shell::{CosmicSurface, CursorGeometry, Shell},
-    state::{BackendData, State},
+    state::{BackendData, Common, State},
     utils::prelude::{
         OutputExt, PointExt, PointGlobalExt, PointLocalExt, RectExt, RectLocalExt, SeatExt,
     },
@@ -598,6 +603,39 @@ fn retry_parked_captures(state: &mut State) {
     }
 }
 
+/// How soon a watched window may be asked to draw again: once per live tick,
+/// with room for the tick's timer firing a little early.
+const ASK_SPACING: Duration = Duration::from_millis(LIVE_CAPTURE_TICK.as_millis() as u64 / 2);
+
+fn asks_to_draw(last_asked: Option<Instant>, now: Instant) -> bool {
+    last_asked.is_none_or(|at| now.saturating_duration_since(at) >= ASK_SPACING)
+}
+
+/// Asks a window whose preview waits for a newer picture to draw one. A window
+/// behind the overview gets no frame callbacks from any output, and a client
+/// that draws only when asked would leave its preview frozen.
+pub fn ask_to_draw(common: &Common, session: &SessionRef, toplevel: &CosmicSurface) {
+    let Some(data) = session.user_data().get::<SessionData>() else {
+        return;
+    };
+    let now = Instant::now();
+    {
+        let mut data = data.lock().unwrap();
+        if !asks_to_draw(data.last_asked, now) {
+            return;
+        }
+        data.last_asked = Some(now);
+    }
+    let shell = common.shell.read();
+    // Any output does: the callback goes out as an overdue one, not a scanout one.
+    let Some(output) = shell.outputs().next() else {
+        return;
+    };
+    toplevel.send_frame(output, common.clock.now(), Some(Duration::ZERO), |_, _| {
+        None
+    });
+}
+
 /// Stop every capture session bound to a toplevel that is going away, so that
 /// clients are told rather than left waiting on a window that will never render.
 pub fn stop_sessions_for_toplevel(surface: &mut CosmicSurface) {
@@ -686,4 +724,26 @@ fn constraints_for_renderer(
     }
 
     constraints
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LIVE_CAPTURE_TICK, asks_to_draw};
+    use std::time::{Duration, Instant};
+
+    /// A clock window behind the overview froze its preview: nothing asked it to draw.
+    #[test]
+    fn a_waiting_preview_asks_its_window_once_per_tick() {
+        let start = Instant::now();
+        assert!(asks_to_draw(None, start), "the first wait asks");
+        assert!(
+            !asks_to_draw(Some(start), start + Duration::from_millis(1)),
+            "a frame held again in the same tick does not ask twice"
+        );
+        let early_tick = start + LIVE_CAPTURE_TICK - Duration::from_millis(5);
+        assert!(
+            asks_to_draw(Some(start), early_tick),
+            "a tick firing early still asks"
+        );
+    }
 }

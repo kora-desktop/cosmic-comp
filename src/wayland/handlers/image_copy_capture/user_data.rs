@@ -26,6 +26,8 @@ pub struct SessionUserData {
     pub offscreen: Option<(ContextId<GlesTexture>, GlesRenderbuffer)>,
     /// When a picture last went out, to pace previews kept live.
     pub last_sent: Option<std::time::Instant>,
+    /// When the window was last asked to draw for this preview.
+    pub last_asked: Option<std::time::Instant>,
 }
 
 impl SessionUserData {
@@ -34,6 +36,7 @@ impl SessionUserData {
             dt: tracker,
             offscreen: None,
             last_sent: None,
+            last_asked: None,
         }
     }
 }

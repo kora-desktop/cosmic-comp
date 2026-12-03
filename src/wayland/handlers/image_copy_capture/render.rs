@@ -50,7 +50,7 @@ use crate::{
     utils::prelude::{Global, OutputExt, PointExt, PointGlobalExt, RectExt, RectLocalExt, SeatExt},
     wayland::{
         handlers::image_copy_capture::{
-            LIVE_CAPTURE_TICK, ParkedTarget, SessionData, SessionUserData,
+            LIVE_CAPTURE_TICK, ParkedTarget, SessionData, SessionUserData, ask_to_draw,
             constraints_for_output_sized, constraints_for_toplevel, toplevel_capture_size,
             workspace_capture_size, workspace_damage_tracker,
         },
@@ -803,6 +803,7 @@ pub fn render_window_to_buffer(
             .and_then(|data| data.lock().unwrap().last_sent)
             .is_some_and(|at| at.elapsed() < LIVE_CAPTURE_TICK);
     if paced {
+        ask_to_draw(&state.common, session, toplevel);
         state.common.parked_captures.park(
             session.clone(),
             frame,
@@ -1053,12 +1054,15 @@ pub fn render_window_to_buffer(
             );
         }
         // A preview kept live waits for the window to change, as a desktop's does.
-        Some(Rendered::Unchanged(frame)) if hint.is_some() => common.parked_captures.park(
-            session.clone(),
-            frame,
-            ParkedTarget::Toplevel(toplevel.clone()),
-            &common.event_loop_handle,
-        ),
+        Some(Rendered::Unchanged(frame)) if hint.is_some() => {
+            ask_to_draw(common, session, toplevel);
+            common.parked_captures.park(
+                session.clone(),
+                frame,
+                ParkedTarget::Toplevel(toplevel.clone()),
+                &common.event_loop_handle,
+            )
+        }
         Some(Rendered::Unchanged(frame)) => {
             frame.success(Transform::Normal, None, presented_now());
         }
