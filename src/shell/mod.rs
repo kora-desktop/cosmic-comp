@@ -4627,6 +4627,19 @@ impl Shell {
                 .any(|parked| self.game_session_shown(&parked.mode, output))
     }
 
+    /// Whether Super pressed on `output` goes to the launcher. Its own desktop counts while a
+    /// game runs: given to the desktop there, Super opened the desktop launcher over the game.
+    pub fn game_mode_has_launcher_key(&self, output: &Output) -> bool {
+        let shown = self.active_space(output);
+        let launcher_shown = shown.is_some_and(|ws| {
+            ws.get_fullscreen_surfaces()
+                .any(|f| crate::dbus::game_mode::is_session_launcher_window(self, &f.surface))
+        });
+        let sessions = std::iter::once(&self.game_mode)
+            .chain(self.game_sessions.parked.iter().map(|parked| &parked.mode));
+        launcher_key_is_game_modes(output, shown.map(|ws| ws.handle), sessions, launcher_shown)
+    }
+
     /// Whether `session`'s desktop is the one `output` shows.
     pub fn game_session_shown(&self, session: &GameMode, output: &Output) -> bool {
         session.active
@@ -13732,6 +13745,26 @@ mod fill_toggle_tests {
     }
 }
 
+/// [`Shell::game_mode_has_launcher_key`] for the desktop `shown` on `output`.
+fn launcher_key_is_game_modes<'a>(
+    output: &Output,
+    shown: Option<WorkspaceHandle>,
+    sessions: impl IntoIterator<Item = &'a GameMode>,
+    launcher_shown: bool,
+) -> bool {
+    let Some(shown) = shown else {
+        return false;
+    };
+    let mut running = false;
+    for session in sessions.into_iter().filter(|session| session.active) {
+        if session.output.as_ref() == Some(output) && session.workspace == Some(shown) {
+            return true;
+        }
+        running = true;
+    }
+    running && launcher_shown
+}
+
 #[cfg(test)]
 mod transition_tests;
 
@@ -13756,6 +13789,8 @@ mod assign_desktop_tests;
 mod desktop_choice_tests;
 #[cfg(test)]
 mod game_follow_tests;
+#[cfg(test)]
+mod launcher_key_tests;
 #[cfg(test)]
 mod layer_output_tests;
 #[cfg(test)]

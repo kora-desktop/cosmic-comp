@@ -2279,7 +2279,7 @@ impl State {
         let key_pressed = event.state() == KeyState::Pressed;
         let is_super = matches!(keysym, Keysym::Super_L | Keysym::Super_R);
         if is_super
-            && (shell.game_mode_on_screen(&focused_output)
+            && (shell.game_mode_has_launcher_key(&focused_output)
                 || (!key_pressed && self.common.launcher_key.is_held()))
         {
             drop(shell);
