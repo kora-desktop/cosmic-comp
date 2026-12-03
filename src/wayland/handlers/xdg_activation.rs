@@ -11,6 +11,7 @@ use cosmic_comp_config::ActivationPolicy;
 use smithay::{
     desktop::{WindowSurfaceType, layer_map_for_output},
     input::Seat,
+    output::Output,
     reexports::wayland_server::{Resource, backend::ClientId, protocol::wl_surface::WlSurface},
     wayland::xdg_activation::{
         XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
@@ -94,7 +95,7 @@ impl XdgActivationHandler for State {
                     let shell = self.common.shell.read();
                     shell.seats.last_active().clone()
                 });
-            let output = seat.active_output();
+            let output = self.token_output(&data, &seat);
             let mut shell = self.common.shell.write();
             let Some(workspace) = shell.active_space_mut(&output) else {
                 debug!(?token, "created urgent token for privileged client");
@@ -130,7 +131,7 @@ impl XdgActivationHandler for State {
             .unwrap_or(false);
 
         if valid {
-            let output = seat.active_output();
+            let output = self.token_output(&data, &seat);
             let mut shell = self.common.shell.write();
             let Some(workspace) = shell.active_space_mut(&output) else {
                 data.user_data
@@ -145,7 +146,7 @@ impl XdgActivationHandler for State {
         } else if is_trusted_activator(&self.common.display_handle, data.client_id.as_ref()) {
             // Trusted activator with a stale serial — grant full workspace
             // token so the target window can be focused immediately.
-            let output = seat.active_output();
+            let output = self.token_output(&data, &seat);
             let mut shell = self.common.shell.write();
             let workspace = shell.active_space_mut(&output).unwrap();
             let handle = workspace.handle;
@@ -259,7 +260,23 @@ fn fullscreen_activation(on_screen: bool, validated: bool) -> FullscreenActivati
     }
 }
 
+/// The output a token opens its window on: the one showing the surface that asked for it,
+/// such as the panel that was clicked, else the pointer's.
+fn token_output_for(asking_surface: Option<Output>, pointer: Output) -> Output {
+    asking_surface.unwrap_or(pointer)
+}
+
 impl State {
+    fn token_output(&self, data: &XdgActivationTokenData, seat: &Seat<State>) -> Output {
+        let shell = self.common.shell.read();
+        let asking = data
+            .surface
+            .as_ref()
+            .and_then(|surface| shell.visible_output_for_surface(surface))
+            .cloned();
+        token_output_for(asking, seat.active_output())
+    }
+
     /// The keyboard-focus target for `surface`, if it is a mapped layer surface
     /// that can take focus.
     ///
@@ -445,6 +462,35 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::{FullscreenActivation, fullscreen_activation};
+
+    fn output(name: &str) -> smithay::output::Output {
+        smithay::output::Output::new(
+            name.into(),
+            smithay::output::PhysicalProperties {
+                size: (300, 200).into(),
+                subpixel: smithay::output::Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: String::new(),
+            },
+        )
+    }
+
+    // The panel on the external screen was clicked while the pointer has since moved on.
+    #[test]
+    fn a_token_opens_on_the_asking_surfaces_output_not_the_pointers() {
+        let (internal, external) = (output("eDP-1"), output("HDMI-A-1"));
+        assert_eq!(
+            super::token_output_for(Some(external.clone()), internal),
+            external
+        );
+    }
+
+    #[test]
+    fn a_token_without_a_surface_opens_under_the_pointer() {
+        let internal = output("eDP-1");
+        assert_eq!(super::token_output_for(None, internal.clone()), internal);
+    }
 
     #[test]
     fn a_validated_token_brings_a_fullscreen_window_on_another_desktop_forward() {
