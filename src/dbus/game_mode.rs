@@ -1974,6 +1974,7 @@ impl State {
             self.enter_game_mode(LAUNCHER_APP_ID);
         }
         self.follow_shown_desktop();
+        self.close_quick_access_left_behind();
         // What the overlay composites changes without a new assertion, as when
         // the launcher's quick-settings layer goes away under a raised keyboard.
         if self.common.shell.read().game_mode.overlay_asserted {
@@ -3099,6 +3100,33 @@ impl State {
         info!(target: GAMING_TARGET, "switched from game mode to the desktop");
     }
 
+    /// Quick access stands over the game on screen. Once the game leaves the screen, as when
+    /// Play comes forward over it, the session's quick access closes and its assertion goes.
+    fn close_quick_access_left_behind(&mut self) {
+        let quick_access = {
+            let mut shell = self.common.shell.write();
+            let shown = (shell.game_mode.output.as_ref())
+                .is_some_and(|output| shell.game_session_shown(&shell.game_mode, output));
+            if !shell.game_mode.left_screen(shown) {
+                return;
+            }
+            session_quick_access(&shell)
+        };
+        if quick_access.is_empty() {
+            return;
+        }
+        info!(target: GAMING_TARGET, "the game left the screen; quick access closes");
+        for window in &quick_access {
+            window.close();
+        }
+        self.common
+            .shell
+            .write()
+            .game_mode
+            .assert_overlay(false, false);
+        self.refresh_overlay_visible();
+    }
+
     /// Brings the game-mode workspace back on screen and focuses its app, if the
     /// user had switched to the desktop.
     fn show_game_mode_workspace(&mut self) {
@@ -4001,6 +4029,25 @@ mod tests {
         assert!(gm.tears(true));
         // Tearing the person turned off stays off.
         assert!(!gm.tears(false));
+    }
+
+    #[test]
+    fn quick_access_closes_once_the_game_leaves_the_screen() {
+        let mut gm = crate::shell::GameMode {
+            active: true,
+            ..Default::default()
+        };
+        // The game comes up, and quick access opens over it.
+        assert!(!gm.left_screen(false));
+        assert!(!gm.left_screen(true));
+        assert!(!gm.left_screen(true));
+        // Play comes forward over the game, which keeps its session: once.
+        assert!(gm.left_screen(false));
+        assert!(!gm.left_screen(false));
+        // Quick access opened over Play's Home stays; back to the game, nothing closes.
+        assert!(!gm.left_screen(true));
+        // A session started anew has shown nothing yet.
+        assert!(!crate::shell::GameMode::default().left_screen(false));
     }
 
     #[test]

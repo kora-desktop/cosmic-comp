@@ -503,6 +503,8 @@ pub struct GameMode {
     /// QAM, which can't set the X11 overlay marker). OR'd with real overlay
     /// presence into `overlay_active`.
     pub overlay_asserted: bool,
+    /// Whether the session's game was on screen at the last refresh; see [`GameMode::left_screen`].
+    pub game_shown: bool,
     /// Whether that assertion takes input (`SetOverlay(_, blocking)`): the
     /// overlay gets the pointer and the keyboard, not the game behind it.
     pub overlay_blocking: bool,
@@ -543,6 +545,12 @@ impl GameMode {
     /// Whether an overlay is up over the game, given whether an overlay window is present.
     pub fn overlay_up(&self, window_present: bool) -> bool {
         self.active && (window_present || self.overlay_asserted)
+    }
+
+    /// Records whether the game is on screen now, and says whether it just left it, as when
+    /// the launcher comes forward over it: quick access over the game closes then.
+    pub fn left_screen(&mut self, shown: bool) -> bool {
+        std::mem::replace(&mut self.game_shown, shown) && !shown
     }
 
     /// Whether the game may tear: never under an overlay, which must composite above it.
