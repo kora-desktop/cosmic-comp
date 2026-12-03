@@ -208,6 +208,28 @@ pub fn game_gone(
     }
 }
 
+/// Whether a game registered as `(app id, workspace)` runs for a request for `app_id` made
+/// from `workspace`. Another workspace's game with the same id is not it.
+pub fn requested_game_runs<'a>(
+    mut games: impl Iterator<Item = (u32, Option<&'a str>)>,
+    app_id: u32,
+    workspace: Option<&str>,
+) -> bool {
+    games.any(|(id, game_workspace)| {
+        id == app_id && crate::dbus::game_mode::same_workspace(game_workspace, workspace)
+    })
+}
+
+/// Whether a session still waits for the first window of the game it was asked for. A
+/// request sent just before the game quit arrives with nothing left to map one.
+pub fn keeps_waiting(
+    running: bool,
+    waited: std::time::Duration,
+    wait: std::time::Duration,
+) -> bool {
+    running || waited < wait
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,5 +444,41 @@ mod tests {
         );
         // None came: the session ends rather than becoming the launcher's.
         assert_eq!(game_gone(None, false, Some(secs(8)), wait), GameGone::End);
+    }
+
+    #[test]
+    fn a_request_arriving_after_its_game_quit_ends_the_session() {
+        let wait = std::time::Duration::from_secs(30);
+        let secs = std::time::Duration::from_secs;
+        // Both games share the custom id 2: A runs in gameframe, B in saltwake quit.
+        let running = [(2, Some("gameframe"))];
+        let b_runs = requested_game_runs(running.iter().copied(), 2, Some("saltwake"));
+        assert!(!b_runs, "A's game keeps no request of B's workspace");
+        assert!(requested_game_runs(
+            running.iter().copied(),
+            2,
+            Some("gameframe")
+        ));
+        // B's request, sent as B quit, arrived after its session ended: it waits no longer
+        // than `wait`, and the session then leaves `Games`.
+        assert!(keeps_waiting(b_runs, secs(2), wait));
+        assert!(!keeps_waiting(b_runs, wait, wait));
+        let mut sessions = GameSessions::default();
+        sessions.parked.push(ParkedSession {
+            mode: GameMode {
+                session_id: 2,
+                controller_workspace: Some("saltwake".into()),
+                pending_app_id: Some(2),
+                ..GameMode::default()
+            },
+            tunables: GameTunables::default(),
+        });
+        sessions.drop_unused();
+        assert_eq!(sessions.parked.len(), 1, "waiting, it is still in use");
+        sessions.parked[0].mode.pending_app_id = None;
+        sessions.drop_unused();
+        assert!(sessions.parked.is_empty());
+        // A launch whose game runs waits however long its first window takes.
+        assert!(keeps_waiting(true, secs(600), wait));
     }
 }
