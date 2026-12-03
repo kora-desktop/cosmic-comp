@@ -133,13 +133,79 @@ pub fn route(
     }
 }
 
-/// The session to make live when `focused` shows a parked one and the live one is
-/// not shown there.
-pub fn follow_focus(live_shown_on_focused: bool, parked_shown: &[bool]) -> Option<usize> {
-    if live_shown_on_focused {
+/// Whether asking for `app_id` can start a session. Play's launcher is an ordinary app:
+/// its window alone is no game, so it never holds a session or turns game mode on.
+pub fn starts_session(app_id: u32) -> bool {
+    app_id != crate::dbus::game_mode::LAUNCHER_APP_ID
+}
+
+/// The session to make live when `focused` shows a parked one and the live one is not
+/// shown there, or, when the live one is unused, a session with a game elsewhere.
+/// Each entry is (shown on the focused output, in use).
+pub fn follow_focus(live: (bool, bool), parked: &[(bool, bool)]) -> Option<usize> {
+    let (live_shown, live_in_use) = live;
+    if live_shown {
         return None;
     }
-    parked_shown.iter().position(|shown| *shown)
+    (parked.iter().position(|(shown, _)| *shown)).or_else(|| {
+        (!live_in_use)
+            .then(|| parked.iter().position(|(_, in_use)| *in_use))
+            .flatten()
+    })
+}
+
+/// Whether a window of workspace `window` may be the game of a session run from `controller`.
+/// A window of a workspace another session runs in is that session's alone.
+pub fn belongs_to_session<'a>(
+    window: Option<&str>,
+    controller: Option<&str>,
+    mut others: impl Iterator<Item = Option<&'a str>>,
+) -> bool {
+    crate::dbus::game_mode::same_workspace(window, controller)
+        && (controller.is_some() || window.is_none_or(|window| !others.any(|o| o == Some(window))))
+}
+
+/// Whether a window of registered game process `candidate` can replace `current`'s window.
+/// Every non-Steam game shares one app id, so the id alone cannot tell two games apart.
+pub fn same_game(current: Option<u32>, candidate: Option<u32>) -> bool {
+    current.is_none_or(|current| candidate == Some(current))
+}
+
+/// Whether a caller in `caller` becomes the controller of a session run from `session`. One in
+/// no workspace never does: the session would then claim every workspace's windows.
+pub fn takes_controller(caller: Option<&str>, session: Option<&str>) -> bool {
+    caller.is_some() || session.is_none()
+}
+
+/// What happens to a session whose game window is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameGone {
+    /// Start waiting for a replacement window.
+    Wait,
+    /// Still waiting.
+    Waiting,
+    /// The session ends.
+    End,
+}
+
+/// A game may replace its window, so its session waits for one, unless what ran it is
+/// gone: its registered process exited (`running`), or, for a game nobody registered,
+/// its Wayland client disconnected.
+pub fn game_gone(
+    running: Option<bool>,
+    client_gone: bool,
+    waited: Option<std::time::Duration>,
+    wait: std::time::Duration,
+) -> GameGone {
+    if running.unwrap_or(!client_gone) {
+        match waited {
+            None => GameGone::Wait,
+            Some(waited) if waited < wait => GameGone::Waiting,
+            Some(_) => GameGone::End,
+        }
+    } else {
+        GameGone::End
+    }
 }
 
 #[cfg(test)]
@@ -207,9 +273,154 @@ mod tests {
 
     #[test]
     fn focus_moves_to_the_session_shown_on_the_focused_output() {
-        assert_eq!(follow_focus(true, &[true]), None);
-        assert_eq!(follow_focus(false, &[false, true]), Some(1));
+        assert_eq!(follow_focus((true, true), &[(true, true)]), None);
+        assert_eq!(
+            follow_focus((false, true), &[(false, true), (true, true)]),
+            Some(1)
+        );
         // Nothing shown there: the compatibility properties keep the last session.
-        assert_eq!(follow_focus(false, &[false]), None);
+        assert_eq!(follow_focus((false, true), &[(false, true)]), None);
+    }
+
+    #[test]
+    fn game_mode_stays_active_while_a_game_plays_on_another_output() {
+        // The focused output's game quit; the other output's game is still a session.
+        assert_eq!(
+            follow_focus((false, false), &[(false, false), (false, true)]),
+            Some(1)
+        );
+        assert_eq!(follow_focus((false, false), &[(false, false)]), None);
+    }
+
+    #[test]
+    fn a_launcher_only_session_leaves_game_mode_inactive() {
+        use crate::dbus::game_mode::LAUNCHER_APP_ID;
+        assert!(!starts_session(LAUNCHER_APP_ID));
+        assert!(starts_session(1_237_320));
+        // So the launcher's session is unused: a game takes it over rather than parking
+        // it, and it is dropped when parked.
+        let mode = GameMode::default();
+        let launcher = SessionView::of(&mode);
+        assert!(!launcher.in_use);
+        assert_eq!(route(launcher, &[], Some("a"), "DP-1", true), Route::Live);
+        let mut sessions = GameSessions::default();
+        sessions.parked.push(ParkedSession {
+            mode: GameMode::default(),
+            tunables: GameTunables::default(),
+        });
+        sessions.drop_unused();
+        assert!(sessions.parked.is_empty());
+    }
+
+    #[test]
+    fn restarting_play_three_times_leaves_one_session_at_most() {
+        use crate::dbus::game_mode::LAUNCHER_APP_ID;
+        let mut live = GameMode::default();
+        let mut sessions = GameSessions::default();
+        for _ in 0..3 {
+            // Each new Play asks to be shown, as playserve does when it connects.
+            let view = SessionView::of(&live);
+            match route(view, &[], None, "DP-1", false) {
+                Route::Live => {
+                    if live.session_id == 0 {
+                        live.session_id = sessions.next_id();
+                    }
+                    if starts_session(LAUNCHER_APP_ID) {
+                        live.active = true;
+                        live.app_id = Some(LAUNCHER_APP_ID);
+                    }
+                }
+                other => panic!("a launcher request routed to {other:?}"),
+            }
+            sessions.drop_unused();
+        }
+        assert!(!live.active);
+        assert!(sessions.parked.is_empty());
+    }
+
+    #[test]
+    fn a_game_window_stays_with_its_own_workspace_session() {
+        let others = |list: &'static [Option<&'static str>]| list.iter().copied();
+        // A's session runs in qa-k1; B's window runs in default.
+        assert!(!belongs_to_session(
+            Some("default"),
+            Some("qa-k1"),
+            others(&[Some("default")])
+        ));
+        assert!(belongs_to_session(
+            Some("qa-k1"),
+            Some("qa-k1"),
+            others(&[Some("default")])
+        ));
+        // A session in no workspace never takes a window whose workspace has a session.
+        assert!(!belongs_to_session(
+            Some("default"),
+            None,
+            others(&[Some("default")])
+        ));
+        assert!(belongs_to_session(Some("default"), None, others(&[])));
+        // Outside Kora workspaces there is the one session.
+        assert!(belongs_to_session(None, None, others(&[])));
+    }
+
+    #[test]
+    fn another_game_with_the_same_app_id_is_no_replacement() {
+        // A (pid 10) and B (pid 20) both carry app id 2.
+        assert!(!same_game(Some(10), Some(20)));
+        assert!(!same_game(Some(10), None));
+        // A's loading banner and its real window come from one registered process.
+        assert!(same_game(Some(10), Some(10)));
+        // An unregistered game (Steam's own) keeps following its windows.
+        assert!(same_game(None, Some(20)));
+        assert!(same_game(None, None));
+    }
+
+    #[test]
+    fn a_caller_in_no_workspace_never_takes_a_workspace_session() {
+        assert!(!takes_controller(None, Some("qa-k1")));
+        assert!(takes_controller(Some("qa-k1"), Some("qa-k1")));
+        assert!(takes_controller(Some("default"), None));
+        assert!(takes_controller(None, None));
+    }
+
+    #[test]
+    fn a_paused_game_keeps_its_session() {
+        let wait = std::time::Duration::from_secs(8);
+        // A stopped game's process still runs and its client stays connected: even if
+        // its window went away, the session only waits for a new one.
+        assert_eq!(game_gone(Some(true), false, None, wait), GameGone::Wait);
+        assert_eq!(game_gone(None, false, None, wait), GameGone::Wait);
+    }
+
+    #[test]
+    fn game_mode_stays_active_for_a_paused_game_when_the_other_quits() {
+        // B (live, on screen) quit; A is paused on a desktop not shown: A's session
+        // becomes the live one, so Active stays true, and it is not on screen.
+        assert_eq!(
+            follow_focus((false, false), &[(false, true)]),
+            Some(0),
+            "A's session is live again"
+        );
+        // Once A quits too, nothing is in use: game mode is off.
+        assert_eq!(follow_focus((false, false), &[]), None);
+    }
+
+    #[test]
+    fn a_session_ends_with_its_game() {
+        let wait = std::time::Duration::from_secs(8);
+        let secs = std::time::Duration::from_secs;
+        // The client disconnected and nothing registered the game: it is gone now.
+        assert_eq!(game_gone(None, true, None, wait), GameGone::End);
+        // Its registered process exited: gone, whatever the client does.
+        assert_eq!(game_gone(Some(false), false, None, wait), GameGone::End);
+        // Still running, or nothing to tell: a replacement window may come.
+        assert_eq!(game_gone(Some(true), true, None, wait), GameGone::Wait);
+        assert_eq!(game_gone(None, false, None, wait), GameGone::Wait);
+        assert_eq!(
+            game_gone(None, false, Some(secs(2)), wait),
+            GameGone::Waiting
+        );
+        // None came: the session ends rather than becoming the launcher's.
+        assert_eq!(game_gone(None, false, Some(secs(8)), wait), GameGone::End);
     }
 }
