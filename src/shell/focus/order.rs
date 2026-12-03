@@ -378,7 +378,12 @@ fn render_input_order_internal<R: 'static>(
                 from_launcher: launcher.is_some() && client == launcher,
                 osd_indicator: indicator_namespace(layer.namespace())
                     && layer.cached_state().keyboard_interactivity == KeyboardInteractivity::None,
-                keyboard_client: client.is_some_and(|client| summoned.contains(&client)),
+                keyboard_client: client
+                    .as_ref()
+                    .is_some_and(|client| summoned.contains(client)),
+                sandboxed: client
+                    .as_ref()
+                    .is_some_and(crate::display_grants::sandboxed),
                 notification_banner: crate::shell::notification_banners::is_notification_banner(
                     layer,
                 ),
@@ -971,6 +976,9 @@ struct OverGame {
     osd_indicator: bool,
     /// Its app holds the keyboard with an overlay of its own.
     keyboard_client: bool,
+    /// Its app runs in a sandbox, as an app in a workspace does: the namespace and the
+    /// keyboard are its own to choose, so only being the game's launcher counts.
+    sandboxed: bool,
     /// The session notification daemon's: every app's banners show over a game.
     notification_banner: bool,
 }
@@ -979,7 +987,17 @@ struct OverGame {
 /// keyboard with an overlay, as the window switcher or Kora Capture does, gets every key
 /// either way, so all of its overlay shows, its toolbar included.
 fn shows_over_game(layer: OverGame) -> bool {
+    if layer.sandboxed {
+        return layer.from_launcher;
+    }
     layer.from_launcher || layer.osd_indicator || layer.keyboard_client || layer.notification_banner
+}
+
+/// Puts the sandboxed apps' surfaces of one layer, listed top first, under the session's
+/// own, each group in its order: an app's overlay never covers a prompt of the shell's, nor
+/// takes the clicks meant for it.
+fn sandboxed_below<T>(layers: &mut [T], sandboxed: impl Fn(&T) -> bool) {
+    layers.sort_by_key(|item| sandboxed(item));
 }
 
 /// The apps with an overlay-layer surface up that takes the keyboard.
@@ -1014,11 +1032,17 @@ fn layer_surfaces<'a>(
     // we want to avoid deadlocks on the layer-map in callbacks, so we need to clone the layer surfaces
     let layers = {
         let layer_map = layer_map_for_output(output);
-        layer_map
+        let mut layers = layer_map
             .layers_on(layer)
             .rev()
             .map(|s| (s.clone(), layer_map.layer_geometry(s).unwrap().loc))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        sandboxed_below(&mut layers, |(s, _)| {
+            s.wl_surface()
+                .client()
+                .is_some_and(|client| crate::display_grants::sandboxed(&client))
+        });
+        layers
     };
 
     layers.into_iter().filter_map(move |(s, loc)| {
@@ -1159,6 +1183,25 @@ mod tests {
         }
     }
 
+    /// An app in a workspace with layer shell picks its own namespace and keyboard mode, so
+    /// neither may take it over a game; only the game's launcher's quick settings show.
+    #[test]
+    fn a_sandboxed_apps_overlay_shows_over_a_game_only_as_its_launcher() {
+        for (osd_indicator, keyboard_client) in [(true, false), (false, true), (true, true)] {
+            assert!(!shows_over_game(OverGame {
+                osd_indicator,
+                keyboard_client,
+                sandboxed: true,
+                ..OverGame::default()
+            }));
+        }
+        assert!(shows_over_game(OverGame {
+            from_launcher: true,
+            sandboxed: true,
+            ..OverGame::default()
+        }));
+    }
+
     /// Players missed replies and finished work while banners were hidden under the game.
     #[test]
     fn notification_banners_show_over_a_game() {
@@ -1166,6 +1209,23 @@ mod tests {
             notification_banner: true,
             ..OverGame::default()
         }));
+    }
+
+    /// An app's overlay mapped after a prompt of the shell's covered it and took its clicks.
+    #[test]
+    fn the_sessions_own_layer_surfaces_stay_above_a_sandboxed_apps() {
+        // Top first, as drawn and hit: (name, sandboxed).
+        let mut layers = [
+            ("app overlay", true),
+            ("polkit prompt", false),
+            ("other app", true),
+            ("osd", false),
+        ];
+        sandboxed_below(&mut layers, |(_, sandboxed)| *sandboxed);
+        assert_eq!(
+            layers.map(|(name, _)| name),
+            ["polkit prompt", "osd", "app overlay", "other app"]
+        );
     }
 
     #[test]

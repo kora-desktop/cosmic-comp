@@ -21,6 +21,13 @@
 //!
 //! A clipboard request from the process whose own window has the keyboard is
 //! a copy or paste through focus, so it is not held.
+//!
+//! Layer shell is not a row: the registry opens [`LAYER_SHELL`] to the apps
+//! that Kora or their catalog item allow, in every workspace, and no one is
+//! asked. Their layer surfaces stay in their workspace and under the shell's
+//! own (see `Shell::sandboxed_layer_may_focus` and `shell::focus::order`).
+//! A client granted it after its registry listed the globals hears of a layer shell
+//! global made for it then (see [`LayerShellOffers`]), so it needs no restart.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::OwnedFd;
@@ -31,13 +38,14 @@ use kora_workspaces_client::display::{Grant, Verdict};
 use smithay::{
     reexports::wayland_server::{
         Client, DisplayHandle, Resource,
-        backend::{ClientId, DisconnectReason, ObjectId},
+        backend::{ClientId, DisconnectReason, GlobalId, ObjectId},
     },
     wayland::{
         image_copy_capture::{CaptureFailureReason, CursorSessionRef, Frame, FrameRef, SessionRef},
         pending::{Effect, Pending},
         seat::WaylandFocus,
         security_context::SecurityContext,
+        shell::wlr_layer::WlrLayerShellState,
     },
 };
 use tracing::info;
@@ -53,6 +61,12 @@ pub const AGENT_ENGINE: &str = "inc.kora.Workspaces.Agent";
 /// Where what the grants hold, ask and refuse is logged: on at info by default, since a held or
 /// refused request otherwise leaves no trace in a release build.
 pub const LOG_TARGET: &str = "display-grants";
+
+/// The class the registry opens to an app that may use layer shell.
+pub const LAYER_SHELL: &str = "layer-shell";
+
+/// The layer shell global, taken back from a client that loses it.
+const LAYER_SHELL_GLOBAL: &str = "zwlr_layer_shell_v1";
 
 /// How long an app's "Allow once" lasts at most, as the registry keeps it.
 const APP_ONCE: Duration = Duration::from_secs(10 * 60);
@@ -152,18 +166,28 @@ impl Subject {
 }
 
 /// Each workspace's subjects' standing per class; a class not listed asks.
+/// Beside it, the apps the registry opens layer shell to, by workspace.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Table(HashMap<(String, Subject), HashMap<Class, Standing>>);
+pub struct Table(
+    HashMap<(String, Subject), HashMap<Class, Standing>>,
+    HashSet<(String, String)>,
+);
 
 impl Table {
     /// From the registry's `DisplayGrants`; unknown kinds and classes are
     /// skipped, so a newer registry opens nothing this compositor does not know.
     pub fn from_grants(grants: Vec<Grant>) -> Self {
         let mut table = HashMap::<_, HashMap<Class, Standing>>::new();
+        let mut layer_shell = HashSet::new();
         for grant in grants {
             let Some(subject) = Subject::parse(&grant.kind, grant.id) else {
                 continue;
             };
+            if let Subject::App(id) = &subject
+                && grant.open.iter().any(|c| c == LAYER_SHELL)
+            {
+                layer_shell.insert((grant.workspace.clone(), desktop_id(id).to_string()));
+            }
             let classes = table.entry((grant.workspace, subject)).or_default();
             for (names, standing) in [(grant.open, Standing::Open), (grant.off, Standing::Off)] {
                 for class in names.iter().filter_map(|c| Class::parse(c)) {
@@ -171,7 +195,17 @@ impl Table {
                 }
             }
         }
-        Table(table)
+        Table(table, layer_shell)
+    }
+
+    /// Whether the registry opens layer shell to `subject` in `workspace`: an app only, and
+    /// never one in no workspace, whose surfaces would show in every one.
+    pub fn layer_shell(&self, workspace: Option<&str>, subject: &Subject) -> bool {
+        let (Some(workspace), Subject::App(id)) = (workspace, subject) else {
+            return false;
+        };
+        self.1
+            .contains(&(workspace.to_string(), desktop_id(id).to_string()))
     }
 
     /// A client in no workspace has no rows: Off.
@@ -192,6 +226,65 @@ pub struct DisplayGrants {
     table: Arc<parking_lot::RwLock<Table>>,
     /// The boxed clients logged as kept from a class that is off, so each is logged once.
     told_off: Arc<parking_lot::Mutex<HashSet<(ClientId, Class)>>>,
+    /// Which layer shell global each client was told of.
+    layer_shell: Arc<parking_lot::Mutex<LayerShellOffers<ClientId, GlobalId>>>,
+}
+
+/// The layer shell globals and the one each client was told of. Wayland tells a client of a
+/// global when its registry lists them or when the global is made, so a client granted layer
+/// shell after its registry listed the globals hears of it only through a global made then.
+/// Each client is told of one only: the first its filter let it see.
+#[derive(Debug)]
+struct LayerShellOffers<C, G> {
+    /// Per client, the global it was told of, by number; 0 is the first, made at start.
+    told: HashMap<C, u32>,
+    /// The globals made later, by number.
+    late: Vec<(u32, G)>,
+    /// The number of the newest global.
+    newest: u32,
+}
+
+impl<C, G> Default for LayerShellOffers<C, G> {
+    fn default() -> Self {
+        Self {
+            told: HashMap::new(),
+            late: Vec::new(),
+            newest: 0,
+        }
+    }
+}
+
+impl<C: std::hash::Hash + Eq, G> LayerShellOffers<C, G> {
+    /// Whether `client`, granted layer shell, may be told of global `global`: yes unless it was
+    /// told of another.
+    fn tell(&mut self, client: C, global: u32) -> bool {
+        *self.told.entry(client).or_insert(global) == global
+    }
+
+    /// Whether `client` was told of none yet.
+    fn untold(&self, client: &C) -> bool {
+        !self.told.contains_key(client)
+    }
+
+    /// The number for the next late global.
+    fn next(&mut self) -> u32 {
+        self.newest += 1;
+        self.newest
+    }
+
+    /// Forget `client`, which went.
+    fn forget(&mut self, client: &C) {
+        self.told.remove(client);
+    }
+
+    /// Takes out the late globals no client was told of, or none still connected.
+    fn unused(&mut self) -> Vec<G> {
+        let (unused, used) = std::mem::take(&mut self.late)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(n, _)| !self.told.values().any(|t| t == n));
+        self.late = used;
+        unused.into_iter().map(|(_, global)| global).collect()
+    }
 }
 
 impl DisplayGrants {
@@ -233,14 +326,54 @@ impl DisplayGrants {
     }
 
     /// Forget what was logged of a client that went.
-    fn forget(&self, id: &ClientId) {
+    fn forget(&self, id: &ClientId, dh: &DisplayHandle) {
         self.told_off.lock().retain(|(client, _)| client != id);
+        self.layer_shell.lock().forget(id);
+        self.remove_unused_layer_shells(dh);
     }
 
     /// A filter for a global of `class` whose requests can be held.
     pub fn filter(&self, class: Class) -> impl Fn(&Client) -> bool + Send + Sync + Clone + 'static {
         let grants = self.clone();
         move |client: &Client| grants.may(client, class, true)
+    }
+
+    /// Whether `client` may see layer shell: the session's own clients and other
+    /// unsandboxed ones as before, a registry-boxed app only where the registry opens it,
+    /// any other sandbox never.
+    pub fn may_layer_shell(&self, client: &Client) -> bool {
+        let Some(state) = client.get_data::<ClientState>() else {
+            return false;
+        };
+        if state.not_sandboxed() {
+            return true;
+        }
+        state
+            .security_context
+            .as_ref()
+            .and_then(Subject::of)
+            .is_some_and(|subject| {
+                self.table
+                    .read()
+                    .layer_shell(state.workspace.as_deref(), &subject)
+            })
+    }
+
+    /// The filter for the layer shell global made at start; see [`Self::may_layer_shell`].
+    pub fn filter_layer_shell(&self) -> impl Fn(&Client) -> bool + Send + Sync + Clone + 'static {
+        self.filter_layer_shell_global(0)
+    }
+
+    /// The filter for layer shell global number `global`: a client that may use layer shell
+    /// and was told of no other.
+    fn filter_layer_shell_global(
+        &self,
+        global: u32,
+    ) -> impl Fn(&Client) -> bool + Send + Sync + Clone + 'static {
+        let grants = self.clone();
+        move |client: &Client| {
+            grants.may_layer_shell(client) && grants.layer_shell.lock().tell(client.id(), global)
+        }
     }
 
     /// A filter for a global of `class` that only sends events.
@@ -260,6 +393,7 @@ impl DisplayGrants {
         let handle = dh.backend_handle();
         let mut clients = Vec::new();
         handle.with_all_clients(|id| clients.push(id));
+        let mut untold = false;
         for id in clients {
             let Ok(data) = handle.get_client_data(id.clone()) else {
                 continue;
@@ -270,6 +404,8 @@ impl DisplayGrants {
             let Some(subject) = state.security_context.as_ref().and_then(Subject::of) else {
                 continue;
             };
+            untold |= gains_layer_shell(&old, &new, state.workspace.as_deref(), &subject)
+                && self.layer_shell.lock().untold(&id);
             let lost = lost(&old, &new, state.workspace.as_deref(), &subject);
             if !lost.is_empty() && holds_any(dh, &id, &lost) {
                 info!(
@@ -280,7 +416,35 @@ impl DisplayGrants {
                 handle.kill_client(id, DisconnectReason::ConnectionClosed);
             }
         }
+        if untold {
+            self.offer_layer_shell(dh);
+        }
         old
+    }
+
+    /// Make a layer shell global for the clients granted it since their registry listed the
+    /// globals: Wayland tells each of them of it now. The others were told of one already.
+    fn offer_layer_shell(&self, dh: &DisplayHandle) {
+        let number = self.layer_shell.lock().next();
+        let global = WlrLayerShellState::new_with_filter::<State, _>(
+            dh,
+            self.filter_layer_shell_global(number),
+        )
+        .shell_global();
+        info!(
+            target: LOG_TARGET,
+            "offered layer shell to the clients granted it since they started"
+        );
+        self.layer_shell.lock().late.push((number, global));
+        self.remove_unused_layer_shells(dh);
+    }
+
+    /// Remove the late layer shell globals no connected client was told of.
+    fn remove_unused_layer_shells(&self, dh: &DisplayHandle) {
+        let unused = self.layer_shell.lock().unused();
+        for global in unused {
+            dh.remove_global::<State>(global);
+        }
     }
 }
 
@@ -308,6 +472,19 @@ fn sees(
     }
 }
 
+/// An app id as the registry tags a socket and lists its grants, without `.desktop`.
+fn desktop_id(id: &str) -> &str {
+    id.strip_suffix(".desktop").unwrap_or(id)
+}
+
+/// Whether `client` runs in a sandbox: a security context other than the panel's. Its
+/// layer surfaces never cover the session's own or take the keyboard from them.
+pub fn sandboxed(client: &Client) -> bool {
+    client
+        .get_data::<ClientState>()
+        .is_some_and(|state| !state.not_sandboxed())
+}
+
 /// Whether the registry made `client`'s socket. Shell-only globals are hidden
 /// from such clients alone, so other sandboxes keep what they had.
 pub fn boxed(client: &Client) -> bool {
@@ -321,7 +498,14 @@ pub fn boxed(client: &Client) -> bool {
 /// What a boxed client may no longer hold once `old` becomes `new`: the events-only protocols of
 /// a class no longer open. A class turned off refuses each later request of the others instead,
 /// so a Deny the registry keeps as Off leaves the app running.
+/// Whether `subject` in `workspace` is granted layer shell by `new` and was not by `old`.
+fn gains_layer_shell(old: &Table, new: &Table, workspace: Option<&str>, subject: &Subject) -> bool {
+    !old.layer_shell(workspace, subject) && new.layer_shell(workspace, subject)
+}
+
 fn lost(old: &Table, new: &Table, workspace: Option<&str>, subject: &Subject) -> Vec<&'static str> {
+    let layer_shell = (old.layer_shell(workspace, subject) && !new.layer_shell(workspace, subject))
+        .then_some(LAYER_SHELL_GLOBAL);
     Class::ALL
         .into_iter()
         .filter(|&c| {
@@ -332,6 +516,7 @@ fn lost(old: &Table, new: &Table, workspace: Option<&str>, subject: &Subject) ->
             now != Standing::Open && was == Standing::Open || now == Standing::Off
         })
         .flat_map(|c| c.open_only().iter().copied())
+        .chain(layer_shell)
         .collect()
 }
 
@@ -775,7 +960,8 @@ pub fn runs_changed(state: &mut State) {
 /// `id` disconnected. What [`outlives_client`] still runs once allowed; the
 /// rest it held is dropped.
 pub fn client_gone(state: &mut State, id: &ClientId) {
-    state.common.display_grants.forget(id);
+    let dh = state.common.display_handle.clone();
+    state.common.display_grants.forget(id, &dh);
     let asks = &mut state.common.display_asks;
     let Some(asker) = asks.clients.get_mut(id) else {
         return;
@@ -1086,5 +1272,97 @@ mod tests {
                 .open_only()
                 .contains(&name_of::<ExtForeignToplevelListV1>())
         );
+    }
+
+    /// Layer shell is opened to an app in a workspace by the registry's row alone: an app
+    /// with no row, an agent, a client in no workspace and another workspace get nothing.
+    #[test]
+    fn layer_shell_is_open_only_where_the_registry_opens_it() {
+        let grid = Subject::App("inc.kora.grid".into());
+        let table = Table::from_grants(vec![
+            grant("games", "app", "inc.kora.grid", &[LAYER_SHELL], &[]),
+            grant("games", "agent", "kora", &[LAYER_SHELL], &[]),
+            grant(
+                "games",
+                "app",
+                "org.example.Mail",
+                &["screen"],
+                &[LAYER_SHELL],
+            ),
+        ]);
+        assert!(table.layer_shell(Some("games"), &grid));
+        // The socket's tag may carry the desktop file's extension.
+        assert!(table.layer_shell(Some("games"), &Subject::App("inc.kora.grid.desktop".into())));
+        assert!(!table.layer_shell(Some("default"), &grid));
+        assert!(!table.layer_shell(None, &grid));
+        assert!(!table.layer_shell(Some("games"), &Subject::Agent("kora".into())));
+        let mail = Subject::App("org.example.Mail".into());
+        assert!(!table.layer_shell(Some("games"), &mail));
+        assert!(!Table::default().layer_shell(Some("games"), &grid));
+        // It is no class: the app's rows are as they were without it.
+        for class in Class::ALL {
+            assert_eq!(table.standing(Some("games"), &grid, class), Standing::Ask);
+        }
+        assert_eq!(
+            table.standing(Some("games"), &mail, Class::Screen),
+            Standing::Open
+        );
+    }
+
+    /// A Play that started before its grant arrived gets layer shell from a global made when
+    /// the grant comes; nobody is told of two, and globals nobody was told of go.
+    #[test]
+    fn a_late_grant_offers_layer_shell_once() {
+        let grid = Subject::App("inc.kora.grid".into());
+        let none = Table::default();
+        let open = Table::from_grants(vec![grant(
+            "games",
+            "app",
+            "inc.kora.grid",
+            &[LAYER_SHELL],
+            &[],
+        )]);
+        assert!(gains_layer_shell(&none, &open, Some("games"), &grid));
+        assert!(!gains_layer_shell(&open, &open, Some("games"), &grid));
+        assert!(!gains_layer_shell(&open, &none, Some("games"), &grid));
+        assert!(!gains_layer_shell(&none, &open, Some("default"), &grid));
+
+        // Client 1 listed the globals while granted; client 2 before its grant.
+        let mut offers = LayerShellOffers::<u32, &str>::default();
+        assert!(offers.tell(1, 0));
+        assert!(!offers.untold(&1));
+        assert!(offers.untold(&2));
+        let late = offers.next();
+        offers.late.push((late, "late"));
+        // The late global is made: only client 2 is told of it.
+        assert!(!offers.tell(1, late));
+        assert!(offers.tell(2, late));
+        // A new registry of client 2 lists the first global, then the late one: it sees only
+        // the late one, the one it was told of.
+        assert!(!offers.tell(2, 0));
+        assert!(offers.tell(2, late));
+        assert!(offers.unused().is_empty());
+        offers.forget(&2);
+        assert_eq!(offers.unused(), vec!["late"]);
+        assert!(offers.late.is_empty());
+    }
+
+    /// An app whose catalog item stops allowing layer shell loses the global it holds.
+    #[test]
+    fn layer_shell_taken_back_is_lost() {
+        use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::ZwlrLayerShellV1;
+        assert_eq!(LAYER_SHELL_GLOBAL, name_of::<ZwlrLayerShellV1>());
+        let grid = Subject::App("inc.kora.grid".into());
+        let open = Table::from_grants(vec![grant(
+            "games",
+            "app",
+            "inc.kora.grid",
+            &[LAYER_SHELL],
+            &[],
+        )]);
+        let none = Table::default();
+        assert!(lost(&open, &none, Some("games"), &grid).contains(&LAYER_SHELL_GLOBAL));
+        assert!(!lost(&none, &open, Some("games"), &grid).contains(&LAYER_SHELL_GLOBAL));
+        assert!(!lost(&open, &open, Some("games"), &grid).contains(&LAYER_SHELL_GLOBAL));
     }
 }
