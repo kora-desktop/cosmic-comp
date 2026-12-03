@@ -464,7 +464,13 @@ mod tests {
 
     #[test]
     fn a_fullscreen_window_on_screen_takes_focus_either_way() {
-        assert_eq!(fullscreen_activation(true, true), FullscreenActivation::Focus);
-        assert_eq!(fullscreen_activation(true, false), FullscreenActivation::Focus);
+        assert_eq!(
+            fullscreen_activation(true, true),
+            FullscreenActivation::Focus
+        );
+        assert_eq!(
+            fullscreen_activation(true, false),
+            FullscreenActivation::Focus
+        );
     }
 }
