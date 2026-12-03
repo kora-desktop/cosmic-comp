@@ -241,6 +241,24 @@ impl XdgActivationHandler for State {
     }
 }
 
+/// What an activation does to a fullscreen window, which sits on a desktop of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FullscreenActivation {
+    Focus,
+    SwitchAndFocus,
+    MarkUrgent,
+}
+
+/// Off screen, only a validated token brings the window's desktop forward; any other request
+/// marks it urgent, so a window cannot pull the user away from what they are looking at.
+fn fullscreen_activation(on_screen: bool, validated: bool) -> FullscreenActivation {
+    match (on_screen, validated) {
+        (true, _) => FullscreenActivation::Focus,
+        (false, true) => FullscreenActivation::SwitchAndFocus,
+        (false, false) => FullscreenActivation::MarkUrgent,
+    }
+}
+
 impl State {
     /// The keyboard-focus target for `surface`, if it is a mapped layer surface
     /// that can take focus.
@@ -361,34 +379,55 @@ impl State {
                 None,
                 false,
             );
-        } else if let Some((workspace, _)) = shell.workspace_for_surface(surface) {
-            let current_workspace = shell.active_space(&current_output).unwrap();
-            if workspace == current_workspace.handle {
-                let Some(target) = shell
-                    .workspaces()
-                    .space_for_handle(&workspace)
-                    .unwrap()
-                    .get_fullscreen(&seat)
-                    .map(|f| f.surface.clone())
-                    .map(KeyboardFocusTarget::Fullscreen)
-                else {
-                    return;
-                };
+        } else if let Some((workspace, output)) = shell.workspace_for_surface(surface) {
+            let on_screen = workspace == shell.active_space(&current_output).unwrap().handle;
+            let Some(space) = shell.workspaces().space_for_handle(&workspace) else {
+                return;
+            };
+            // The fullscreen window the request names, or the one in front on its desktop.
+            let target = space
+                .get_fullscreen_surfaces()
+                .find(|f| f.surface.has_surface(surface, WindowSurfaceType::ALL))
+                .or_else(|| space.get_fullscreen(&seat))
+                .map(|f| f.surface.clone());
+            let Some(target) = target else {
+                return;
+            };
 
-                std::mem::drop(shell);
-                Shell::set_focus(self, Some(&target), &seat, None, false);
-            } else {
-                if let Some(surface) = shell
-                    .workspaces()
-                    .space_for_handle(&workspace)
-                    .and_then(|w| w.get_fullscreen(&seat))
-                    .map(|f| f.surface.clone())
-                {
-                    shell.append_focus_stack(surface, &seat)
+            match fullscreen_activation(on_screen, pending_activation.is_some()) {
+                FullscreenActivation::Focus => {}
+                FullscreenActivation::SwitchAndFocus => {
+                    let Some(idx) = shell.workspaces().idx_for_handle(&output, &workspace) else {
+                        warn!("Couldn't determine idx for the fullscreen window's workspace?");
+                        return;
+                    };
+                    debug!(idx, "activation switches to a fullscreen window's desktop");
+                    if let Err(err) = shell.activate(
+                        &output,
+                        idx,
+                        WorkspaceDelta::new_shortcut(),
+                        &mut self.common.workspace_state.update(),
+                    ) {
+                        warn!("Failed to activate the workspace: {err:?}");
+                        return;
+                    }
                 }
-                let mut workspace_guard = self.common.workspace_state.update();
-                workspace_guard.add_workspace_state(&workspace, WState::Urgent);
+                FullscreenActivation::MarkUrgent => {
+                    shell.append_focus_stack(target, &seat);
+                    let mut workspace_guard = self.common.workspace_state.update();
+                    workspace_guard.add_workspace_state(&workspace, WState::Urgent);
+                    return;
+                }
             }
+
+            std::mem::drop(shell);
+            Shell::set_focus(
+                self,
+                Some(&KeyboardFocusTarget::Fullscreen(target)),
+                &seat,
+                None,
+                false,
+            );
         } else if let Some((activation_key, context)) = pending_activation {
             // A window in a workspace off screen comes forward once the switch there lands.
             if let Some(realm) = surface
@@ -400,5 +439,32 @@ impl State {
             }
             shell.pending_activations.insert(activation_key, context);
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FullscreenActivation, fullscreen_activation};
+
+    #[test]
+    fn a_validated_token_brings_a_fullscreen_window_on_another_desktop_forward() {
+        assert_eq!(
+            fullscreen_activation(false, true),
+            FullscreenActivation::SwitchAndFocus
+        );
+    }
+
+    #[test]
+    fn an_unvalidated_request_only_marks_a_fullscreen_window_off_screen_urgent() {
+        assert_eq!(
+            fullscreen_activation(false, false),
+            FullscreenActivation::MarkUrgent
+        );
+    }
+
+    #[test]
+    fn a_fullscreen_window_on_screen_takes_focus_either_way() {
+        assert_eq!(fullscreen_activation(true, true), FullscreenActivation::Focus);
+        assert_eq!(fullscreen_activation(true, false), FullscreenActivation::Focus);
     }
 }
