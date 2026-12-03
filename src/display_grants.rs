@@ -21,6 +21,11 @@
 //!
 //! A clipboard request from the process whose own window has the keyboard is
 //! a copy or paste through focus, so it is not held.
+//!
+//! Layer shell is not a row: the registry opens [`LAYER_SHELL`] to the apps
+//! that Kora or their catalog item allow, in every workspace, and no one is
+//! asked. Their layer surfaces stay in their workspace and under the shell's
+//! own (see `Shell::sandboxed_layer_may_focus` and `shell::focus::order`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::OwnedFd;
@@ -53,6 +58,12 @@ pub const AGENT_ENGINE: &str = "inc.kora.Workspaces.Agent";
 /// Where what the grants hold, ask and refuse is logged: on at info by default, since a held or
 /// refused request otherwise leaves no trace in a release build.
 pub const LOG_TARGET: &str = "display-grants";
+
+/// The class the registry opens to an app that may use layer shell.
+pub const LAYER_SHELL: &str = "layer-shell";
+
+/// The layer shell global, taken back from a client that loses it.
+const LAYER_SHELL_GLOBAL: &str = "zwlr_layer_shell_v1";
 
 /// How long an app's "Allow once" lasts at most, as the registry keeps it.
 const APP_ONCE: Duration = Duration::from_secs(10 * 60);
@@ -152,18 +163,28 @@ impl Subject {
 }
 
 /// Each workspace's subjects' standing per class; a class not listed asks.
+/// Beside it, the apps the registry opens layer shell to, by workspace.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Table(HashMap<(String, Subject), HashMap<Class, Standing>>);
+pub struct Table(
+    HashMap<(String, Subject), HashMap<Class, Standing>>,
+    HashSet<(String, String)>,
+);
 
 impl Table {
     /// From the registry's `DisplayGrants`; unknown kinds and classes are
     /// skipped, so a newer registry opens nothing this compositor does not know.
     pub fn from_grants(grants: Vec<Grant>) -> Self {
         let mut table = HashMap::<_, HashMap<Class, Standing>>::new();
+        let mut layer_shell = HashSet::new();
         for grant in grants {
             let Some(subject) = Subject::parse(&grant.kind, grant.id) else {
                 continue;
             };
+            if let Subject::App(id) = &subject
+                && grant.open.iter().any(|c| c == LAYER_SHELL)
+            {
+                layer_shell.insert((grant.workspace.clone(), desktop_id(id).to_string()));
+            }
             let classes = table.entry((grant.workspace, subject)).or_default();
             for (names, standing) in [(grant.open, Standing::Open), (grant.off, Standing::Off)] {
                 for class in names.iter().filter_map(|c| Class::parse(c)) {
@@ -171,7 +192,17 @@ impl Table {
                 }
             }
         }
-        Table(table)
+        Table(table, layer_shell)
+    }
+
+    /// Whether the registry opens layer shell to `subject` in `workspace`: an app only, and
+    /// never one in no workspace, whose surfaces would show in every one.
+    pub fn layer_shell(&self, workspace: Option<&str>, subject: &Subject) -> bool {
+        let (Some(workspace), Subject::App(id)) = (workspace, subject) else {
+            return false;
+        };
+        self.1
+            .contains(&(workspace.to_string(), desktop_id(id).to_string()))
     }
 
     /// A client in no workspace has no rows: Off.
@@ -243,6 +274,33 @@ impl DisplayGrants {
         move |client: &Client| grants.may(client, class, true)
     }
 
+    /// Whether `client` may see layer shell: the session's own clients and other
+    /// unsandboxed ones as before, a registry-boxed app only where the registry opens it,
+    /// any other sandbox never.
+    pub fn may_layer_shell(&self, client: &Client) -> bool {
+        let Some(state) = client.get_data::<ClientState>() else {
+            return false;
+        };
+        if state.not_sandboxed() {
+            return true;
+        }
+        state
+            .security_context
+            .as_ref()
+            .and_then(Subject::of)
+            .is_some_and(|subject| {
+                self.table
+                    .read()
+                    .layer_shell(state.workspace.as_deref(), &subject)
+            })
+    }
+
+    /// The filter for the layer shell global; see [`Self::may_layer_shell`].
+    pub fn filter_layer_shell(&self) -> impl Fn(&Client) -> bool + Send + Sync + Clone + 'static {
+        let grants = self.clone();
+        move |client: &Client| grants.may_layer_shell(client)
+    }
+
     /// A filter for a global of `class` that only sends events.
     pub fn filter_open(
         &self,
@@ -308,6 +366,19 @@ fn sees(
     }
 }
 
+/// An app id as the registry tags a socket and lists its grants, without `.desktop`.
+fn desktop_id(id: &str) -> &str {
+    id.strip_suffix(".desktop").unwrap_or(id)
+}
+
+/// Whether `client` runs in a sandbox: a security context other than the panel's. Its
+/// layer surfaces never cover the session's own or take the keyboard from them.
+pub fn sandboxed(client: &Client) -> bool {
+    client
+        .get_data::<ClientState>()
+        .is_some_and(|state| !state.not_sandboxed())
+}
+
 /// Whether the registry made `client`'s socket. Shell-only globals are hidden
 /// from such clients alone, so other sandboxes keep what they had.
 pub fn boxed(client: &Client) -> bool {
@@ -322,6 +393,8 @@ pub fn boxed(client: &Client) -> bool {
 /// a class no longer open. A class turned off refuses each later request of the others instead,
 /// so a Deny the registry keeps as Off leaves the app running.
 fn lost(old: &Table, new: &Table, workspace: Option<&str>, subject: &Subject) -> Vec<&'static str> {
+    let layer_shell = (old.layer_shell(workspace, subject) && !new.layer_shell(workspace, subject))
+        .then_some(LAYER_SHELL_GLOBAL);
     Class::ALL
         .into_iter()
         .filter(|&c| {
@@ -332,6 +405,7 @@ fn lost(old: &Table, new: &Table, workspace: Option<&str>, subject: &Subject) ->
             now != Standing::Open && was == Standing::Open || now == Standing::Off
         })
         .flat_map(|c| c.open_only().iter().copied())
+        .chain(layer_shell)
         .collect()
 }
 
@@ -1086,5 +1160,59 @@ mod tests {
                 .open_only()
                 .contains(&name_of::<ExtForeignToplevelListV1>())
         );
+    }
+
+    /// Layer shell is opened to an app in a workspace by the registry's row alone: an app
+    /// with no row, an agent, a client in no workspace and another workspace get nothing.
+    #[test]
+    fn layer_shell_is_open_only_where_the_registry_opens_it() {
+        let grid = Subject::App("inc.kora.grid".into());
+        let table = Table::from_grants(vec![
+            grant("games", "app", "inc.kora.grid", &[LAYER_SHELL], &[]),
+            grant("games", "agent", "kora", &[LAYER_SHELL], &[]),
+            grant(
+                "games",
+                "app",
+                "org.example.Mail",
+                &["screen"],
+                &[LAYER_SHELL],
+            ),
+        ]);
+        assert!(table.layer_shell(Some("games"), &grid));
+        // The socket's tag may carry the desktop file's extension.
+        assert!(table.layer_shell(Some("games"), &Subject::App("inc.kora.grid.desktop".into())));
+        assert!(!table.layer_shell(Some("default"), &grid));
+        assert!(!table.layer_shell(None, &grid));
+        assert!(!table.layer_shell(Some("games"), &Subject::Agent("kora".into())));
+        let mail = Subject::App("org.example.Mail".into());
+        assert!(!table.layer_shell(Some("games"), &mail));
+        assert!(!Table::default().layer_shell(Some("games"), &grid));
+        // It is no class: the app's rows are as they were without it.
+        for class in Class::ALL {
+            assert_eq!(table.standing(Some("games"), &grid, class), Standing::Ask);
+        }
+        assert_eq!(
+            table.standing(Some("games"), &mail, Class::Screen),
+            Standing::Open
+        );
+    }
+
+    /// An app whose catalog item stops allowing layer shell loses the global it holds.
+    #[test]
+    fn layer_shell_taken_back_is_lost() {
+        use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::ZwlrLayerShellV1;
+        assert_eq!(LAYER_SHELL_GLOBAL, name_of::<ZwlrLayerShellV1>());
+        let grid = Subject::App("inc.kora.grid".into());
+        let open = Table::from_grants(vec![grant(
+            "games",
+            "app",
+            "inc.kora.grid",
+            &[LAYER_SHELL],
+            &[],
+        )]);
+        let none = Table::default();
+        assert!(lost(&open, &none, Some("games"), &grid).contains(&LAYER_SHELL_GLOBAL));
+        assert!(!lost(&none, &open, Some("games"), &grid).contains(&LAYER_SHELL_GLOBAL));
+        assert!(!lost(&open, &open, Some("games"), &grid).contains(&LAYER_SHELL_GLOBAL));
     }
 }
