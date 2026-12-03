@@ -1181,6 +1181,17 @@ fn desktop_choices(
         .collect()
 }
 
+/// Only sessions that run workspaces give fullscreen a desktop of its own.
+fn fullscreen_moves_to_own_desktop(workspaces: bool, game_here: bool) -> bool {
+    workspaces && !game_here
+}
+
+/// A window opening straight into fullscreen keeps an empty desktop, and
+/// otherwise gets one of its own as if it went fullscreen later.
+fn opens_on_own_desktop(moves: bool, others_there: bool) -> bool {
+    moves && others_there
+}
+
 /// The fullscreen window a desktop moving off a removed output becomes the own desktop of:
 /// one it holds alone, so the desktop goes when the window closes or leaves fullscreen.
 fn moved_fullscreen_owner(workspace: &Workspace) -> Option<CosmicSurface> {
@@ -1206,17 +1217,6 @@ fn fullscreen_desktop_name(title: String, app_name: impl FnOnce() -> Option<Stri
     } else {
         title
     }
-}
-
-/// Only sessions that run workspaces give fullscreen a desktop of its own.
-fn fullscreen_moves_to_own_desktop(workspaces: bool, game_here: bool) -> bool {
-    workspaces && !game_here
-}
-
-/// A window opening straight into fullscreen keeps an empty desktop, and
-/// otherwise gets one of its own as if it went fullscreen later.
-fn opens_on_own_desktop(moves: bool, others_there: bool) -> bool {
-    moves && others_there
 }
 
 /// The window a new one belongs with: a dialog's parent, the X11 window it is transient for,
