@@ -38,6 +38,17 @@ pub fn head_is_enabled(output: &Output) -> bool {
         .is_some_and(|inner| inner.lock().unwrap().enabled)
 }
 
+/// Marks `output` as an enabled head, as the protocol does when it adds one.
+#[cfg(test)]
+pub fn enable_head_for_test(output: &Output) {
+    output.user_data().insert_if_missing(|| {
+        OutputState::new(OutputStateInner {
+            enabled: true,
+            global: None,
+        })
+    });
+}
+
 #[derive(Debug)]
 pub struct OutputConfigurationState<D> {
     outputs: Vec<Output>,

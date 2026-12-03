@@ -64,6 +64,7 @@ impl WlrLayerShellHandler for State {
             }
         };
         let layer_surface = LayerSurface::new(surface, namespace);
+        crate::shell::notification_banners::mark(&layer_surface);
         if no_output {
             shell
                 .output_agnostic_layers
