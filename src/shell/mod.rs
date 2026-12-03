@@ -5330,18 +5330,6 @@ impl Shell {
         })
     }
 
-    /// Whether `window` is on a desktop shown on some output, other than the game's, where
-    /// game mode shows only the game.
-    pub fn window_on_screen(&self, window: &CosmicSurface) -> bool {
-        self.outputs()
-            .filter_map(|o| self.active_space(o))
-            .filter(|ws| self.game_mode.workspace != Some(ws.handle))
-            .any(|ws| {
-                ws.get_fullscreen_surfaces().any(|f| &f.surface == window)
-                    || ws.mapped().any(|m| m.windows().any(|(w, _)| &w == window))
-            })
-    }
-
     pub fn active_space(&self, output: &Output) -> Option<&Workspace> {
         self.workspaces().active(output).map(|(_, active)| active)
     }
