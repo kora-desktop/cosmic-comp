@@ -118,3 +118,13 @@ fn a_second_return_shows_what_the_output_showed_last() {
         assert_eq!(realm.output_showing(&second), Some(external));
     });
 }
+
+/// A fullscreen window moved from a removed output was left behind the desktop on screen there,
+/// or shown with the shell over it; it comes on screen whatever that desktop holds.
+#[test]
+fn a_fullscreen_window_comes_on_screen_where_its_output_went() {
+    assert!(moved_desktop_comes_on_screen(true, false, true));
+    assert!(moved_desktop_comes_on_screen(true, true, false));
+    assert!(!moved_desktop_comes_on_screen(true, false, false));
+    assert!(!moved_desktop_comes_on_screen(false, true, true));
+}
