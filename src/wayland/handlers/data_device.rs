@@ -11,11 +11,15 @@ use smithay::{
         dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType},
         pointer::{CursorImageStatus, CursorImageSurfaceData, Focus},
     },
-    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    reexports::wayland_server::protocol::{
+        wl_data_device_manager::DndAction as WlDndAction, wl_surface::WlSurface,
+    },
     utils::{IsAlive, Logical, Point, Rectangle},
     wayland::{
         compositor::{self, SurfaceAttributes},
-        selection::data_device::{DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler},
+        selection::data_device::{
+            DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, default_action_chooser,
+        },
     },
 };
 use std::sync::Mutex;
@@ -228,11 +232,69 @@ impl DataDeviceHandler for State {
     fn data_device_state(&mut self) -> &mut DataDeviceState {
         &mut self.common.data_device_state
     }
+
+    // Asked whenever the drop target offers its actions, which it does again as the pointer
+    // moves, so a modifier pressed mid-drag takes effect.
+    fn action_choice(&mut self, available: WlDndAction, preferred: WlDndAction) -> WlDndAction {
+        let modifiers = self
+            .common
+            .shell
+            .read()
+            .seats
+            .last_active_checked()
+            .and_then(|seat| seat.get_keyboard())
+            .map(|keyboard| keyboard.modifier_state());
+        let (ctrl, shift) = modifiers.map_or((false, false), |m| (m.ctrl, m.shift));
+        choose_action(available, preferred, ctrl, shift)
+    }
+}
+
+/// Ctrl asks for a copy and Shift for a move, when the source and target both allow it;
+/// otherwise the target's preference stands.
+pub fn choose_action(
+    available: WlDndAction,
+    preferred: WlDndAction,
+    ctrl: bool,
+    shift: bool,
+) -> WlDndAction {
+    match (ctrl, shift) {
+        (true, false) if available.contains(WlDndAction::Copy) => WlDndAction::Copy,
+        (false, true) if available.contains(WlDndAction::Move) => WlDndAction::Move,
+        _ => default_action_chooser(available, preferred),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::keep_on_screen;
+    use super::{WlDndAction, choose_action, keep_on_screen};
+
+    #[test]
+    fn ctrl_copies_and_shift_moves_when_both_are_allowed() {
+        let both = WlDndAction::Copy | WlDndAction::Move;
+        let pick = |ctrl, shift| choose_action(both, WlDndAction::Move, ctrl, shift);
+        assert_eq!(
+            pick(false, false),
+            WlDndAction::Move,
+            "the target's preference"
+        );
+        assert_eq!(pick(true, false), WlDndAction::Copy, "Ctrl copies");
+        assert_eq!(
+            choose_action(both, WlDndAction::Copy, false, true),
+            WlDndAction::Move,
+            "Shift moves"
+        );
+        assert_eq!(
+            pick(true, true),
+            WlDndAction::Move,
+            "both held: no override"
+        );
+    }
+
+    #[test]
+    fn ctrl_never_picks_an_action_the_source_refuses() {
+        let pick = choose_action(WlDndAction::Move, WlDndAction::Move, true, false);
+        assert_eq!(pick, WlDndAction::Move);
+    }
     use smithay::utils::{Logical, Rectangle};
 
     fn screen() -> Rectangle<i32, Logical> {
