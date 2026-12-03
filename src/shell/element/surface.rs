@@ -449,6 +449,11 @@ impl CosmicSurface {
             .or_else(|| surface.pid())
     }
 
+    /// The client's PID as the X server reports it, once [`Self::cache_x11_pid`] has asked.
+    pub fn x11_server_pid(surface: &X11Surface) -> Option<u32> {
+        surface.user_data().get::<X11ClientPid>()?.0
+    }
+
     /// Cache the server's PID before mapping; window properties may use a sandbox's PID namespace.
     pub fn cache_x11_pid(surface: &X11Surface) {
         surface
