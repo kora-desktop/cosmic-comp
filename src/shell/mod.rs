@@ -112,6 +112,7 @@ pub mod layer_open;
 pub mod layer_resize_anim;
 pub mod layer_slide;
 pub mod layout;
+pub mod notification_banners;
 mod seats;
 mod workspace;
 pub mod zoom;

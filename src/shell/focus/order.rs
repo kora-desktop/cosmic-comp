@@ -379,6 +379,9 @@ fn render_input_order_internal<R: 'static>(
                 osd_indicator: indicator_namespace(layer.namespace())
                     && layer.cached_state().keyboard_interactivity == KeyboardInteractivity::None,
                 keyboard_client: client.is_some_and(|client| summoned.contains(&client)),
+                notification_banner: crate::shell::notification_banners::is_notification_banner(
+                    layer,
+                ),
             })
     };
     for (layer, popup, location, _alpha) in
@@ -968,13 +971,15 @@ struct OverGame {
     osd_indicator: bool,
     /// Its app holds the keyboard with an overlay of its own.
     keyboard_client: bool,
+    /// The session notification daemon's: every app's banners show over a game.
+    notification_banner: bool,
 }
 
-/// Only what the person calls up shows over a game. An app that took the keyboard with an
-/// overlay, as the window switcher or Kora Capture does, gets every key either way, so all
-/// of its overlay shows, its toolbar included.
+/// Only what the person calls up, and notifications, show over a game. An app that took the
+/// keyboard with an overlay, as the window switcher or Kora Capture does, gets every key
+/// either way, so all of its overlay shows, its toolbar included.
 fn shows_over_game(layer: OverGame) -> bool {
-    layer.from_launcher || layer.osd_indicator || layer.keyboard_client
+    layer.from_launcher || layer.osd_indicator || layer.keyboard_client || layer.notification_banner
 }
 
 /// The apps with an overlay-layer surface up that takes the keyboard.
@@ -1154,9 +1159,21 @@ mod tests {
         }
     }
 
+    /// Players missed replies and finished work while banners were hidden under the game.
+    #[test]
+    fn notification_banners_show_over_a_game() {
+        assert!(shows_over_game(OverGame {
+            notification_banner: true,
+            ..OverGame::default()
+        }));
+    }
+
     #[test]
     fn nothing_else_shows_over_a_game() {
-        assert!(!shows_over_game(OverGame::default()), "a notification");
+        assert!(
+            !shows_over_game(OverGame::default()),
+            "another app's overlay"
+        );
         assert!(shows_over_game(OverGame {
             from_launcher: true,
             ..OverGame::default()
