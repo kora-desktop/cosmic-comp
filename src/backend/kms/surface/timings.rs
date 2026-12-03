@@ -179,6 +179,26 @@ impl Timings {
             None
         };
 
+        Self::with_vendor(refresh_interval_ns, min_refresh_interval_ns, vrr, vendor)
+    }
+
+    /// A clock with no display behind it, ticking every `refresh_interval` (under a second).
+    pub fn fixed(refresh_interval: Duration) -> Self {
+        assert_eq!(refresh_interval.as_secs(), 0);
+        Self::with_vendor(
+            NonZeroU64::new(refresh_interval.subsec_nanos().into()),
+            None,
+            false,
+            None,
+        )
+    }
+
+    fn with_vendor(
+        refresh_interval_ns: Option<NonZeroU64>,
+        min_refresh_interval_ns: Option<NonZeroU64>,
+        vrr: bool,
+        vendor: Option<u32>,
+    ) -> Self {
         Self {
             refresh_interval_ns,
             min_refresh_interval_ns,

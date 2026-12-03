@@ -571,7 +571,7 @@ fn allow_any_client() -> bool {
 /// path string can be pointed at an impostor via a symlink or a bind-mount in a
 /// private mount namespace, whereas the identity of the file cannot be forged
 /// without write access to the real binary.
-fn client_binary_allowed(pid: u32) -> bool {
+pub(crate) fn client_binary_allowed(pid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
 
     if allow_any_client() {
