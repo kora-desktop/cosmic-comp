@@ -63,8 +63,8 @@ impl WlrLayerShellHandler for State {
                 return;
             }
         };
-        let layer_surface = LayerSurface::new(surface, namespace.clone());
-        crate::shell::game_reply::mark(&layer_surface, &namespace);
+        let layer_surface = LayerSurface::new(surface, namespace);
+        crate::shell::notification_banners::mark(&layer_surface);
         if no_output {
             shell
                 .output_agnostic_layers

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Kora's answer to a question asked from a game, the one notification drawn over a game.
-//! It is told apart by who made it, not only by its namespace, which any app can copy.
+//! The session notification daemon's surfaces, which draw over a game as anywhere else.
+//! They are told apart by who made them: any app can copy a namespace.
 
 use std::{
     os::unix::fs::MetadataExt,
@@ -14,13 +14,10 @@ use smithay::{
 
 use crate::state::ClientState;
 
-/// The namespace the notification daemon gives the reply banner, and nothing else.
-pub const NAMESPACE: &str = "kora-notifications-game-reply";
+/// Set on a layer surface made by the session's notification daemon.
+struct DaemonSurface;
 
-/// Set on a layer surface made by the session's notification daemon with [`NAMESPACE`].
-struct GameReplyBanner;
-
-/// Who asked for a layer surface, as far as the banner's check goes.
+/// Who asked for a layer surface, as far as the daemon's check goes.
 #[derive(Debug, Clone, Copy, Default)]
 struct Maker {
     /// Its executable is the session's notification daemon.
@@ -31,46 +28,45 @@ struct Maker {
     sandboxed: bool,
 }
 
-/// Only the daemon itself, on the machine plane and outside any sandbox, may put up the
-/// banner: a workspace could otherwise run the same binary against a bus of its own.
-fn is_banner(namespace: &str, maker: Maker) -> bool {
-    namespace == NAMESPACE && maker.daemon && !maker.in_workspace && !maker.sandboxed
+/// Only the daemon itself, on the machine plane and outside any sandbox, counts: a workspace
+/// could otherwise run the same binary against a bus of its own.
+fn is_daemons(maker: Maker) -> bool {
+    maker.daemon && !maker.in_workspace && !maker.sandboxed
 }
 
-/// Marks `layer` if it is the reply banner. Checked once: a namespace never changes.
-pub fn mark(layer: &LayerSurface, namespace: &str) {
-    if namespace != NAMESPACE {
-        return;
-    }
+/// Marks `layer` if the notification daemon made it. Checked once, when the surface is made.
+pub fn mark(layer: &LayerSurface) {
     let client = layer.wl_surface().client();
-    let state = client.as_ref().and_then(|c| c.get_data::<ClientState>());
-    let maker = state.map_or(Maker::default(), |state| Maker {
-        daemon: state.pid.is_some_and(is_daemon),
+    let Some(state) = client.as_ref().and_then(|c| c.get_data::<ClientState>()) else {
+        return;
+    };
+    let mut maker = Maker {
+        daemon: false,
         in_workspace: state.workspace.is_some(),
         sandboxed: !state.not_sandboxed(),
-    });
-    if is_banner(namespace, maker) {
-        set_banner(layer.user_data());
-    } else {
-        tracing::warn!(
-            ?maker,
-            "a layer surface claimed the game reply banner's namespace"
-        );
+    };
+    // Reading the executable only for a client that could pass.
+    if maker.in_workspace || maker.sandboxed {
+        return;
+    }
+    maker.daemon = state.pid.is_some_and(is_daemon);
+    if is_daemons(maker) {
+        set_mark(layer.user_data());
     }
 }
 
-/// Whether `layer` is the notification daemon's reply banner.
-pub fn is_game_reply(layer: &LayerSurface) -> bool {
-    has_banner(layer.user_data())
+/// Whether the session's notification daemon made `layer`.
+pub fn is_notification_banner(layer: &LayerSurface) -> bool {
+    has_mark(layer.user_data())
 }
 
 /// Threadsafe: each output renders on its own thread, which would not see a thread-local mark.
-fn set_banner(data: &UserDataMap) {
-    data.insert_if_missing_threadsafe(|| GameReplyBanner);
+fn set_mark(data: &UserDataMap) {
+    data.insert_if_missing_threadsafe(|| DaemonSurface);
 }
 
-fn has_banner(data: &UserDataMap) -> bool {
-    data.get::<GameReplyBanner>().is_some()
+fn has_mark(data: &UserDataMap) -> bool {
+    data.get::<DaemonSurface>().is_some()
 }
 
 /// Whether `pid` runs the session's notification daemon (`SESSION_NOTIFICATIONS`), matched
@@ -116,20 +112,20 @@ mod tests {
     };
 
     #[test]
-    fn the_daemons_reply_banner_is_the_banner() {
-        assert!(is_banner(NAMESPACE, DAEMON));
+    fn the_daemons_surfaces_count() {
+        assert!(is_daemons(DAEMON));
     }
 
-    /// Any app may name its surface after the banner; only the daemon's counts.
+    /// Any app may name its surface after the daemon's; only the daemon's own count.
     #[test]
-    fn a_look_alike_from_another_client_is_not() {
-        assert!(!is_banner(NAMESPACE, Maker::default()));
+    fn a_look_alike_from_another_client_does_not() {
+        assert!(!is_daemons(Maker::default()), "another app");
         let in_workspace = Maker {
             in_workspace: true,
             ..DAEMON
         };
         assert!(
-            !is_banner(NAMESPACE, in_workspace),
+            !is_daemons(in_workspace),
             "the daemon's binary run in a workspace"
         );
         let sandboxed = Maker {
@@ -137,34 +133,26 @@ mod tests {
             ..DAEMON
         };
         assert!(
-            !is_banner(NAMESPACE, sandboxed),
+            !is_daemons(sandboxed),
             "the daemon's binary run in a sandbox"
         );
-    }
-
-    /// The daemon's other surfaces, its routine banners included, stay what they were.
-    #[test]
-    fn the_daemons_other_surfaces_are_not() {
-        for namespace in ["kora-notifications", "kora-notifications-toast", "osd", ""] {
-            assert!(!is_banner(namespace, DAEMON), "{namespace}");
-        }
     }
 
     /// Marked on the event loop, read by an output's render thread.
     #[test]
     fn the_mark_is_seen_from_a_render_thread() {
         let data = UserDataMap::new();
-        set_banner(&data);
-        assert!(has_banner(&data));
+        set_mark(&data);
+        assert!(has_mark(&data));
         std::thread::scope(|scope| {
-            let seen = scope.spawn(|| has_banner(&data)).join().unwrap();
-            assert!(seen, "an output's render thread sees the banner");
+            let seen = scope.spawn(|| has_mark(&data)).join().unwrap();
+            assert!(seen, "an output's render thread sees the mark");
         });
     }
 
     #[test]
     fn a_wrapped_daemon_runs_its_libexec_binary() {
-        let dir = std::env::temp_dir().join(format!("game-reply-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("notification-banners-{}", std::process::id()));
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let wrapper = bin.join("notifier");
