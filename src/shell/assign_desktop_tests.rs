@@ -271,6 +271,7 @@ fn a_game_s_session_follows_its_desktop_to_the_other_output() {
             app_id: Some(4242),
             workspace: Some(desktop),
             output: Some(edp.clone()),
+            session_output: Some(edp.name()),
             ..Default::default()
         };
         let group = sets[1].group;
@@ -288,5 +289,10 @@ fn a_game_s_session_follows_its_desktop_to_the_other_output() {
             .map(|(output, _)| output);
         assert!(game_mode.follow_desktop_to(holder));
         assert_eq!(game_mode.output.as_ref(), Some(&hdmi));
+        assert_eq!(
+            game_mode.session_output,
+            Some(hdmi.name()),
+            "resuming the game there must find this session, not start a second"
+        );
     });
 }
