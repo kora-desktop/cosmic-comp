@@ -398,6 +398,36 @@ impl State {
                 false,
             );
         } else if let Some((workspace, output)) = shell.workspace_for_surface(surface) {
+            // A token from another screen brings an app on its own fullscreen desktop there.
+            let asked = match &pending_activation {
+                Some((_, ActivationContext::Workspace(handle))) => {
+                    shell.workspaces().output_holding(handle).cloned()
+                }
+                _ => None,
+            };
+            let owner = shell
+                .workspaces()
+                .space_for_handle(&workspace)
+                .and_then(|space| {
+                    space
+                        .get_fullscreen_surfaces()
+                        .find(|f| f.surface.has_surface(surface, WindowSurfaceType::ALL))
+                        .map(|f| f.surface.clone())
+                });
+            let (workspace, output) = match (asked.filter(|asked| *asked != output), owner) {
+                (Some(to), Some(owner))
+                    if shell
+                        .bring_own_desktop_to(
+                            &owner,
+                            &to,
+                            &mut self.common.workspace_state.update(),
+                        )
+                        .is_some() =>
+                {
+                    (workspace, to)
+                }
+                _ => (workspace, output),
+            };
             let on_screen = workspace == shell.active_space(&current_output).unwrap().handle;
             let Some(space) = shell.workspaces().space_for_handle(&workspace) else {
                 return;
