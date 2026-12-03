@@ -183,6 +183,12 @@ fn game_left_session(active: bool, shown: Option<u32>, next: u32) -> bool {
     active && next == LAUNCHER_APP_ID && shown.is_some_and(|shown| shown != LAUNCHER_APP_ID)
 }
 
+/// Whether an overlay claim draws a window over the game. The launcher's window is drawn
+/// there only while it is off screen: shown on its own desktop, its menus are its own.
+fn drawn_over_game(x11_overlay: bool, session_launcher: bool, on_screen: bool) -> bool {
+    x11_overlay || (session_launcher && !on_screen)
+}
+
 /// The rule behind [`is_session_quick_access`] for a window named as quick access.
 fn quick_access_from_launcher<C: PartialEq>(
     window_client: Option<&C>,
@@ -3368,8 +3374,13 @@ impl State {
             // A real X11 STEAM_OVERLAY/GAMESCOPE_EXTERNAL_OVERLAY window composites
             // via its own override-redirect render path, so don't stack a launcher
             // for it (that would wrongly show Grid over the game on Shift+Tab).
-            let is_overlay_window =
-                |w: &CosmicSurface| w.is_overlay() || is_session_launcher_window(&shell, w);
+            let is_overlay_window = |w: &CosmicSurface| {
+                drawn_over_game(
+                    w.is_overlay(),
+                    is_session_launcher_window(&shell, w),
+                    shell.window_on_screen(w),
+                )
+            };
             let find = |wanted: &dyn Fn(&CosmicSurface) -> bool| {
                 shell.workspaces().spaces().find_map(|ws| {
                     // Normal mapped windows first, then fullscreen surfaces: when
@@ -4045,6 +4056,16 @@ mod tests {
             Some("inc.kora.grid")
         ))));
         assert!(!launcher_sandbox_allowed(Some((Some(APP_ENGINE), None))));
+    }
+
+    #[test]
+    fn the_launcher_on_screen_is_not_mirrored_over_its_game() {
+        // The launcher on one screen and its game on another: its menu stays on its screen.
+        assert!(!drawn_over_game(false, true, true));
+        // Behind the game, it is drawn over it, as quick access was before its own window.
+        assert!(drawn_over_game(false, true, false));
+        assert!(!drawn_over_game(false, false, false));
+        assert!(drawn_over_game(true, false, true));
     }
 
     #[test]
