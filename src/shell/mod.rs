@@ -1160,7 +1160,8 @@ fn desktop_capabilities(removable: bool, assignable: bool) -> WorkspaceCapabilit
     let mut capabilities = WorkspaceCapabilities::Activate
         | WorkspaceCapabilities::SetTilingState
         | WorkspaceCapabilities::Pin
-        | WorkspaceCapabilities::Move;
+        | WorkspaceCapabilities::Move
+        | WorkspaceCapabilities::Rename;
     if removable {
         capabilities |= WorkspaceCapabilities::Remove;
     }
@@ -2253,6 +2254,13 @@ fn static_workspaces_requested(value: Option<&str>) -> bool {
 }
 
 impl Workspaces {
+    /// Name every desktop again: its own name, or its number.
+    pub fn renumber(&self, workspace_state: &mut WorkspaceUpdateGuard<'_, State>) {
+        for set in self.sets.values() {
+            set.update_workspace_idxs(workspace_state);
+        }
+    }
+
     pub fn new(config: &Config, theme: crate::comp_theme::CompTheme) -> Workspaces {
         Workspaces {
             sets: IndexMap::new(),
