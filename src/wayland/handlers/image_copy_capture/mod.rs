@@ -106,7 +106,7 @@ impl ImageCopyCaptureHandler for State {
             }
             ImageCaptureSourceKind::Toplevel(window) => {
                 if let Some(window) = window.upgrade() {
-                    constraints_for_toplevel(&window, &mut self.backend)
+                    constraints_for_toplevel(&window, capture_size_hint(source), &mut self.backend)
                 } else {
                     None
                 }
@@ -188,7 +188,9 @@ impl ImageCopyCaptureHandler for State {
                     return;
                 }
 
-                let size = toplevel.geometry().size.to_physical(1);
+                let size = toplevel_capture_size(&toplevel, capture_size_hint(&session.source()))
+                    .to_logical(1, Transform::Normal)
+                    .to_physical(1);
                 session.user_data().insert_if_missing_threadsafe(|| {
                     Mutex::new(SessionUserData::new(OutputDamageTracker::new(
                         size,
@@ -355,7 +357,7 @@ impl ImageCopyCaptureHandler for State {
 
     fn frame_aborted(&mut self, frame: FrameRef) {
         crate::display_grants::frame_aborted(self, &frame);
-        self.common.parked_workspace_captures.remove_frame(&frame);
+        self.common.parked_captures.remove_frame(&frame);
         let shell = self.common.shell.read();
         for mut output in shell.outputs().cloned() {
             output.remove_frame(&frame);
@@ -370,9 +372,7 @@ impl ImageCopyCaptureHandler for State {
                 }
             }
             ImageCaptureSourceKind::Workspace(handle) => {
-                self.common
-                    .parked_workspace_captures
-                    .remove_session(&session);
+                self.common.parked_captures.remove_session(&session);
                 if let Some(workspace) = self
                     .common
                     .shell
@@ -542,43 +542,49 @@ pub fn workspace_damage_tracker(
 
 /// At most this often is a held capture looked at again: previews are live
 /// at up to thirty frames a second.
-const LIVE_CAPTURE_TICK: Duration = Duration::from_millis(33);
+pub const LIVE_CAPTURE_TICK: Duration = Duration::from_millis(33);
 
-/// Workspace captures waiting for their desktop to change. A capture of an
-/// unchanged desktop is held rather than answered with the same picture, and
+/// Captures waiting for their desktop or window to change. A capture of an
+/// unchanged preview is held rather than answered with the same picture, and
 /// a tick looks in on the held ones while there are any; nothing is drawn or
-/// copied for a desktop that stays as it was.
+/// copied for a preview that stays as it was.
 #[derive(Debug, Default)]
-pub struct ParkedWorkspaceCaptures {
+pub struct ParkedCaptures {
     frames: Vec<ParkedCapture>,
     tick: Option<RegistrationToken>,
+}
+
+#[derive(Debug)]
+pub enum ParkedTarget {
+    Workspace(WorkspaceHandle),
+    Toplevel(CosmicSurface),
 }
 
 #[derive(Debug)]
 struct ParkedCapture {
     session: SessionRef,
     frame: Frame,
-    handle: WorkspaceHandle,
+    target: ParkedTarget,
 }
 
-impl ParkedWorkspaceCaptures {
+impl ParkedCaptures {
     pub fn park(
         &mut self,
         session: SessionRef,
         frame: Frame,
-        handle: WorkspaceHandle,
+        target: ParkedTarget,
         loop_handle: &LoopHandle<'static, State>,
     ) {
         self.frames.push(ParkedCapture {
             session,
             frame,
-            handle,
+            target,
         });
         if self.tick.is_none() {
             self.tick = loop_handle
                 .insert_source(Timer::from_duration(LIVE_CAPTURE_TICK), |_, _, state| {
-                    retry_parked_workspace_captures(state);
-                    let parked = &mut state.common.parked_workspace_captures;
+                    retry_parked_captures(state);
+                    let parked = &mut state.common.parked_captures;
                     if parked.frames.is_empty() {
                         parked.tick = None;
                         TimeoutAction::Drop
@@ -599,16 +605,23 @@ impl ParkedWorkspaceCaptures {
     }
 }
 
-/// Draw every held capture whose desktop changed; the rest are held again.
-fn retry_parked_workspace_captures(state: &mut State) {
-    let parked = std::mem::take(&mut state.common.parked_workspace_captures.frames);
+/// Draw every held capture whose source changed; the rest are held again.
+fn retry_parked_captures(state: &mut State) {
+    let parked = std::mem::take(&mut state.common.parked_captures.frames);
     for ParkedCapture {
         session,
         frame,
-        handle,
+        target,
     } in parked
     {
-        render_workspace_to_buffer(state, &session, frame, handle);
+        match target {
+            ParkedTarget::Workspace(handle) => {
+                render_workspace_to_buffer(state, &session, frame, handle)
+            }
+            ParkedTarget::Toplevel(toplevel) => {
+                render_window_to_buffer(state, &session, frame, &toplevel)
+            }
+        }
     }
 }
 
@@ -623,11 +636,22 @@ pub fn stop_sessions_for_toplevel(surface: &mut CosmicSurface) {
     }
 }
 
+/// The buffer size of a window's captures: its own, or fitted within `hint` so a
+/// preview kept live costs a preview's worth per frame.
+pub fn toplevel_capture_size(
+    surface: &CosmicSurface,
+    hint: Option<Size<i32, BufferCoords>>,
+) -> Size<i32, BufferCoords> {
+    let size = surface.geometry().size.to_buffer(1, Transform::Normal);
+    hint.map_or(size, |bounds| fit_within(size, bounds))
+}
+
 fn constraints_for_toplevel(
     surface: &CosmicSurface,
+    hint: Option<Size<i32, BufferCoords>>,
     backend: &mut BackendData,
 ) -> Option<BufferConstraints> {
-    let size = surface.geometry().size.to_buffer(1, Transform::Normal);
+    let size = toplevel_capture_size(surface, hint);
     let wl_surface = surface.wl_surface()?;
 
     let mut renderer = backend
