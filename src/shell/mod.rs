@@ -587,6 +587,11 @@ impl GameMode {
         self.output = Some(output.clone());
         // The render size the game was sent fit the output it left.
         self.spoof_requested = None;
+        // Requests are routed by output: keyed by the old one, resuming the game made it a
+        // second session.
+        if self.session_output.is_some() {
+            self.session_output = Some(output.name());
+        }
         true
     }
 
@@ -3587,6 +3592,7 @@ impl Shell {
             .assign_desktop(handle, group, workspace_state);
         if moved {
             self.refresh_removable(workspace_state);
+            self.follow_game_desktops();
         }
         moved
     }
