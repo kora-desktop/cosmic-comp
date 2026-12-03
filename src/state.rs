@@ -442,6 +442,7 @@ pub struct Common {
     pub toplevel_capture_source_state: ToplevelCaptureSourceState,
     pub image_copy_capture_state: ImageCopyCaptureState,
     pub parked_workspace_captures: ParkedWorkspaceCaptures,
+    pub virtual_outputs: crate::backend::virtual_output::VirtualOutputs,
     pub surface_embed_state: SurfaceEmbedManagerState,
     /// Pending PID-based embed requests waiting for matching toplevels
     pub pending_pid_embeds: std::collections::HashMap<u32, Vec<crate::wayland::protocols::surface_embed::zcosmic_embedded_surface_v1::ZcosmicEmbeddedSurfaceV1>>,
@@ -560,6 +561,9 @@ impl BackendData {
     }
 
     pub fn schedule_render(&mut self, output: &Output) {
+        if crate::backend::virtual_output::schedule_render(output) {
+            return;
+        }
         match self {
             BackendData::Winit(_) => {} // We cannot do this on the winit backend.
             // Winit has a very strict render-loop and skipping frames breaks atleast the wayland winit-backend.
@@ -767,6 +771,9 @@ impl LockedBackend<'_> {
             };
             output.set_mirroring(mirrored);
         }
+
+        // A screen that grew or arrived would overlap a stream output.
+        crate::backend::virtual_output::place_virtual_outputs(shell_ref.outputs());
 
         // Update layout for changes in resolution, scale, orientation
         shell_ref.workspaces_mut().recalculate();
@@ -996,6 +1003,7 @@ impl State {
         crate::dbus::display_grants::init(&handle, &async_executor);
         crate::dbus::runs::init(&handle, &async_executor);
         crate::dbus::window_places::init(&handle, &async_executor);
+        crate::dbus::stream_output::init(&handle, &async_executor);
         let speech_to_text =
             crate::dbus::speech_to_text::SpeechToText::init(&handle, &async_executor);
         // Share the frame-time slot so the KMS surface thread (via Shell) can feed
@@ -1070,6 +1078,7 @@ impl State {
                 toplevel_capture_source_state,
                 image_copy_capture_state,
                 parked_workspace_captures: ParkedWorkspaceCaptures::default(),
+                virtual_outputs: Default::default(),
                 surface_embed_state,
                 pending_pid_embeds: std::collections::HashMap::new(),
                 embedded_surfaces: std::collections::HashMap::new(),
@@ -1273,7 +1282,7 @@ impl State {
         }
     }
 
-    fn update_inhibitor_locks(&mut self) {
+    pub(crate) fn update_inhibitor_locks(&mut self) {
         #[cfg(feature = "logind")]
         {
             use tracing::{debug, error};
@@ -1306,7 +1315,12 @@ impl State {
             _ => true,
         };
 
-        is_active && outputs.iter().any(|output| output.is_internal()) && outputs.len() >= 2
+        handles_lid(
+            is_active,
+            outputs.iter().any(|output| output.is_internal()),
+            outputs.len(),
+            !self.common.virtual_outputs.is_empty(),
+        )
     }
 
     #[cfg(feature = "logind")]
@@ -1438,7 +1452,7 @@ impl Common {
     ) {
         let shell = self.shell.read();
         let render_element_states = &shell.game_render_states(render_element_states);
-        let owned_processor = |namespace: Option<usize>, owner: Option<&Output>| {
+        let owned_processor = |namespace: Option<usize>, owner: Option<Output>| {
             move |surface: &WlSurface, states: &SurfaceData| {
                 let primary_scanout_output = update_surface_primary_scanout_output(
                     surface,
@@ -1448,7 +1462,7 @@ impl Common {
                     render_element_states,
                     |current, current_state, next, next_state| {
                         owner_scanout_output_compare(
-                            owner,
+                            owner.as_ref(),
                             current,
                             current_state,
                             next,
@@ -1513,18 +1527,18 @@ impl Common {
 
         // normal windows
         for space in shell.workspaces().spaces() {
-            let owner = Some(space.output());
+            let owner = Some(space.output().clone());
             if let Some(fs) = space.get_fullscreen(shell.seats.last_active()) {
-                fs.surface.with_surfaces(owned_processor(None, owner));
+                fs.surface.with_surfaces(owned_processor(None, owner.clone()));
             }
             space.mapped().for_each(|mapped| {
                 for (window, _) in mapped.windows() {
-                    window.with_surfaces(owned_processor(None, owner));
+                    window.with_surfaces(owned_processor(None, owner.clone()));
                 }
             });
             space.minimized_windows.iter().for_each(|m| {
                 for window in m.windows() {
-                    window.with_surfaces(owned_processor(None, owner));
+                    window.with_surfaces(owned_processor(None, owner.clone()));
                 }
             })
         }
@@ -2088,5 +2102,29 @@ mod primary_output_tests {
             "slow",
             "an output it is not on never takes it"
         );
+    }
+}
+
+/// Whether closing the lid only turns the internal screen off, rather than leaving it to
+/// logind to suspend: another screen, or a stream output, still shows the session.
+#[cfg_attr(not(feature = "logind"), allow(dead_code))]
+fn handles_lid(session_active: bool, internal: bool, screens: usize, streams: bool) -> bool {
+    session_active && internal && (screens >= 2 || streams)
+}
+
+#[cfg(test)]
+mod lid_tests {
+    use super::handles_lid;
+
+    #[test]
+    fn a_stream_output_keeps_the_laptop_awake_with_the_lid_closed() {
+        assert!(handles_lid(true, true, 1, true));
+        assert!(
+            !handles_lid(true, true, 1, false),
+            "alone, the lid suspends"
+        );
+        assert!(handles_lid(true, true, 2, false), "an external screen");
+        assert!(!handles_lid(false, true, 1, true), "another session's turn");
+        assert!(!handles_lid(true, false, 1, true), "no internal screen");
     }
 }
