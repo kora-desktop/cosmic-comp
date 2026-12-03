@@ -142,7 +142,9 @@ const GESTURE_VELOCITY_THRESHOLD: f64 = 0.02;
 const MOVE_GRAB_Y_OFFSET: f64 = 16.;
 /// When dragging a zone-filling window, shrink it to this fraction of the zone.
 const DRAG_UNMAXIMIZE_FRACTION: (i32, i32) = (2, 3);
-const ACTIVATION_TOKEN_EXPIRE_TIME: Duration = Duration::from_secs(5);
+/// A click's token often reaches its window through a new process started in a workspace, which
+/// takes seconds on a loaded machine; one that expired first leaves the window behind.
+const ACTIVATION_TOKEN_EXPIRE_TIME: Duration = Duration::from_secs(30);
 
 /// Compositor-owned ext-session-lock fade durations (desktop <-> lock cover).
 const UNLOCK_FADE_DURATION: Duration = Duration::from_millis(250);
@@ -493,6 +495,8 @@ pub struct GameMode {
     pub pending_app_id: Option<u32>,
     /// Since when the game's window has been gone, waiting for a replacement.
     pub missing_since: Option<Instant>,
+    /// The Wayland client of the game's window, to tell a closed game from a replaced window.
+    pub game_client: Option<smithay::reexports::wayland_server::backend::ClientId>,
     /// Whether a gaming overlay is currently up over the game — either a real
     /// overlay window (`STEAM_OVERLAY`/`GAMESCOPE_EXTERNAL_OVERLAY`) or a client
     /// `SetOverlay(true)` assertion. Maintained by `refresh_overlay_visible`;
@@ -1184,6 +1188,82 @@ fn migrate_desktop(
     new_set.workspaces.insert(new_set.active + 1, workspace);
     new_set.update_workspace_idxs(workspace_state);
     true
+}
+
+/// Exchange `a` and `b`, desktops on two outputs: each takes the other's place
+/// and, where it was on screen, shows there. One step, so neither output passes
+/// through another desktop or gains a spare.
+fn swap_desktops(
+    sets: &mut IndexMap<Output, WorkspaceSet>,
+    mode: WorkspaceMode,
+    a: &WorkspaceHandle,
+    b: &WorkspaceHandle,
+    workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+) -> bool {
+    if mode == WorkspaceMode::Global {
+        return false;
+    }
+    let place = |handle: &WorkspaceHandle| {
+        sets.iter().enumerate().find_map(|(set_idx, (_, set))| {
+            let idx = set.workspaces.iter().position(|w| w.handle == *handle)?;
+            Some((set_idx, idx))
+        })
+    };
+    let (Some((set_a, idx_a)), Some((set_b, idx_b))) = (place(a), place(b)) else {
+        return false;
+    };
+    if set_a == set_b {
+        return false;
+    }
+    let (out_a, out_b) = (
+        sets.get_index(set_a).unwrap().0.clone(),
+        sets.get_index(set_b).unwrap().0.clone(),
+    );
+    let (group_a, group_b) = (sets[set_a].group, sets[set_b].group);
+    let mut from_a = sets[set_a].workspaces.remove(idx_a);
+    let mut from_b = sets[set_b].workspaces.remove(idx_b);
+    for (workspace, output, group, active) in [
+        (&mut from_a, &out_b, group_b, sets[set_b].active == idx_b),
+        (&mut from_b, &out_a, group_a, sets[set_a].active == idx_a),
+    ] {
+        workspace_state.move_workspace_to_group(group, workspace.handle);
+        if active {
+            workspace_state.add_workspace_state(&workspace.handle, WState::Active);
+        } else {
+            workspace_state.remove_workspace_state(&workspace.handle, WState::Active);
+        }
+        workspace.set_output(output, true);
+        workspace.refresh();
+    }
+    sets[set_a].workspaces.insert(idx_a, from_b);
+    sets[set_b].workspaces.insert(idx_b, from_a);
+    sets[set_a].update_workspace_idxs(workspace_state);
+    sets[set_b].update_workspace_idxs(workspace_state);
+    true
+}
+
+/// Pairs of `assigns` (desktop, group it is given) where each desktop goes to
+/// the other's group: a client's swap, kept whole rather than run as two moves.
+pub fn crossing_assigns<G: PartialEq + Copy>(
+    assigns: &[(WorkspaceHandle, G)],
+    group_of: impl Fn(&WorkspaceHandle) -> Option<G>,
+) -> Vec<(WorkspaceHandle, WorkspaceHandle)> {
+    let mut pairs = Vec::new();
+    let mut used = vec![false; assigns.len()];
+    for i in 0..assigns.len() {
+        for j in i + 1..assigns.len() {
+            if used[i] || used[j] {
+                continue;
+            }
+            let ((a, to_a), (b, to_b)) = (assigns[i], assigns[j]);
+            if group_of(&a) == Some(to_b) && group_of(&b) == Some(to_a) && to_a != to_b {
+                used[i] = true;
+                used[j] = true;
+                pairs.push((a, b));
+            }
+        }
+    }
+    pairs
 }
 
 /// A desktop's name: its own, else "Main" for the first and "Desktop N" after it.
@@ -2478,6 +2558,32 @@ impl Workspaces {
         assign_desktop(&mut self.sets, self.mode, handle, group, workspace_state)
     }
 
+    /// Exchange two desktops on different outputs. A fullscreen window's own
+    /// desktop stays where its window is.
+    pub fn swap_desktops(
+        &mut self,
+        a: &WorkspaceHandle,
+        b: &WorkspaceHandle,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> bool {
+        if self
+            .fullscreen_desktops
+            .iter()
+            .any(|f| f.desktop == *a || f.desktop == *b)
+        {
+            return false;
+        }
+        swap_desktops(&mut self.sets, self.mode, a, b, workspace_state)
+    }
+
+    /// The group of the set holding `handle`.
+    pub fn group_of(&self, handle: &WorkspaceHandle) -> Option<WorkspaceGroupHandle> {
+        self.sets
+            .values()
+            .find(|set| set.workspaces.iter().any(|w| w.handle == *handle))
+            .map(|set| set.group)
+    }
+
     // Move a workspace before/after a different workspace
     pub fn move_workspace(
         &mut self,
@@ -3447,6 +3553,20 @@ impl Shell {
             self.refresh_removable(workspace_state);
         }
         moved
+    }
+
+    /// Exchange two desktops on different outputs, inside the realm on screen.
+    pub fn swap_desktops(
+        &mut self,
+        a: &WorkspaceHandle,
+        b: &WorkspaceHandle,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> bool {
+        let swapped = self.workspaces_mut().swap_desktops(a, b, workspace_state);
+        if swapped {
+            self.refresh_removable(workspace_state);
+        }
+        swapped
     }
 
     /// Remove `handle`. A desktop with windows hands them to the one before it
@@ -5061,10 +5181,20 @@ impl Shell {
 
     /// Whether `surface` comes from the workspace game mode's controller runs in.
     pub fn in_game_mode_workspace(&self, surface: &CosmicSurface) -> bool {
-        crate::dbus::game_mode::same_workspace(
+        let others = (self.game_sessions.parked.iter())
+            .filter(|parked| game_sessions::SessionView::of(&parked.mode).in_use)
+            .map(|parked| parked.mode.controller_workspace.as_deref());
+        game_sessions::belongs_to_session(
             self.client_workspace(surface).as_deref(),
             self.game_mode.controller_workspace.as_deref(),
+            others,
         )
+    }
+
+    /// Whether `surface` is the game window of a session other than the live one.
+    pub fn another_sessions_game(&self, surface: &CosmicSurface) -> bool {
+        (self.game_sessions.parked.iter())
+            .any(|parked| parked.mode.active && parked.mode.game_surface.as_ref() == Some(surface))
     }
 
     /// Whether strict game-mode control would refuse to RENDER `surface`: game
@@ -13605,6 +13735,18 @@ mod transition_tests;
 
 #[cfg(test)]
 mod fullscreen_desktop_tests;
+
+#[cfg(test)]
+mod activation_token_tests {
+    use super::ACTIVATION_TOKEN_EXPIRE_TIME;
+    use std::time::Duration;
+
+    // A notification click launches through the workspace before the window can use its token.
+    #[test]
+    fn a_token_outlives_a_slow_launch() {
+        assert!(ACTIVATION_TOKEN_EXPIRE_TIME >= Duration::from_secs(20));
+    }
+}
 
 #[cfg(test)]
 mod assign_desktop_tests;
