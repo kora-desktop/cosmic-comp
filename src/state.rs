@@ -2072,6 +2072,7 @@ mod primary_output_tests {
             None,
             None,
         );
+        crate::wayland::protocols::output_configuration::enable_head_for_test(&output);
         output
     }
 
