@@ -493,6 +493,8 @@ pub struct GameMode {
     pub pending_app_id: Option<u32>,
     /// Since when the game's window has been gone, waiting for a replacement.
     pub missing_since: Option<Instant>,
+    /// The Wayland client of the game's window, to tell a closed game from a replaced window.
+    pub game_client: Option<smithay::reexports::wayland_server::backend::ClientId>,
     /// Whether a gaming overlay is currently up over the game — either a real
     /// overlay window (`STEAM_OVERLAY`/`GAMESCOPE_EXTERNAL_OVERLAY`) or a client
     /// `SetOverlay(true)` assertion. Maintained by `refresh_overlay_visible`;
@@ -4879,10 +4881,20 @@ impl Shell {
 
     /// Whether `surface` comes from the workspace game mode's controller runs in.
     pub fn in_game_mode_workspace(&self, surface: &CosmicSurface) -> bool {
-        crate::dbus::game_mode::same_workspace(
+        let others = (self.game_sessions.parked.iter())
+            .filter(|parked| game_sessions::SessionView::of(&parked.mode).in_use)
+            .map(|parked| parked.mode.controller_workspace.as_deref());
+        game_sessions::belongs_to_session(
             self.client_workspace(surface).as_deref(),
             self.game_mode.controller_workspace.as_deref(),
+            others,
         )
+    }
+
+    /// Whether `surface` is the game window of a session other than the live one.
+    pub fn another_sessions_game(&self, surface: &CosmicSurface) -> bool {
+        (self.game_sessions.parked.iter())
+            .any(|parked| parked.mode.active && parked.mode.game_surface.as_ref() == Some(surface))
     }
 
     /// Whether strict game-mode control would refuse to RENDER `surface`: game
