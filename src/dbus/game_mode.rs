@@ -137,6 +137,9 @@ const QUICK_ACCESS_APP_IDS: &[&str] = &["inc.kora.grid.qam", "one.playtron.grid.
 /// How long game mode waits for a replacement once the game's window is gone,
 /// before giving the screen back to the launcher or the desktop.
 const REPLACEMENT_WAIT: Duration = Duration::from_secs(8);
+/// How long a session waits for the first window of a game that is not running, as for a
+/// request sent just as its game quit, or one from a client that registers no process.
+const FIRST_WINDOW_WAIT: Duration = Duration::from_secs(30);
 
 /// Whether `window` is the launcher's own.
 pub fn is_launcher_window(window: &CosmicSurface) -> bool {
@@ -1997,6 +2000,39 @@ impl State {
             self.refresh_overlay_visible();
         }
         self.refresh_missing_game_app();
+        self.end_unanswered_game_request();
+    }
+
+    /// A session never shown a window ends when the game it waits for does not run.
+    fn end_unanswered_game_request(&mut self) {
+        let ends = {
+            let mut shell = self.common.shell.write();
+            let shell = &mut *shell;
+            let gm = &mut shell.game_mode;
+            match gm.pending_app_id {
+                Some(app_id) if !gm.active => {
+                    let running = crate::shell::game_sessions::requested_game_runs(
+                        (shell.game_processes.iter())
+                            .filter(|process| process.alive())
+                            .map(|process| (process.app_id, process.workspace.as_deref())),
+                        app_id,
+                        gm.controller_workspace.as_deref(),
+                    );
+                    let waited = gm.asked_at.get_or_insert_with(Instant::now).elapsed();
+                    (!crate::shell::game_sessions::keeps_waiting(
+                        running,
+                        waited,
+                        FIRST_WINDOW_WAIT,
+                    ))
+                    .then_some(app_id)
+                }
+                _ => None,
+            }
+        };
+        if let Some(app_id) = ends {
+            info!(target: GAMING_TARGET, app_id, "no window came and the game does not run; its game session ends");
+            self.exit_game_mode();
+        }
     }
 
     /// Publish the live session, the one on the focused output, for single-session
@@ -2725,8 +2761,23 @@ impl State {
             if entry != Entry::Asked {
                 return;
             }
-            self.common.shell.write().game_mode.pending_app_id = Some(app_id);
+            {
+                let mut shell = self.common.shell.write();
+                // Asking again for a game that does not run never extends the wait.
+                if shell.game_mode.pending_app_id != Some(app_id) {
+                    shell.game_mode.asked_at = Some(Instant::now());
+                }
+                shell.game_mode.pending_app_id = Some(app_id);
+            }
             info!(target: GAMING_TARGET, app_id, "game mode deferred: no window with this app id yet");
+            // Look again once the wait is over, even if nothing else wakes the loop.
+            let _ = self.common.event_loop_handle.insert_source(
+                calloop::timer::Timer::from_duration(FIRST_WINDOW_WAIT),
+                |_, _, state| {
+                    state.refresh_game_mode_state();
+                    calloop::timer::TimeoutAction::Drop
+                },
+            );
             return;
         };
         if let Entry::Shown(shown) = entry
