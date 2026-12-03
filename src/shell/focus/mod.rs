@@ -185,6 +185,34 @@ impl ActiveFocus {
 }
 
 impl Shell {
+    /// Whether `layer` may have the keyboard. The session's own always may. A sandboxed
+    /// app's, as an app in a workspace has with layer shell, only while its workspace is on
+    /// screen and nothing is locked, while no surface of the session's holds the keyboard
+    /// (a password or polkit prompt), and over a game only as that game's launcher.
+    pub fn layer_may_take_keyboard(&self, layer: &LayerSurface) -> bool {
+        let Some(client) = layer.wl_surface().client() else {
+            return false;
+        };
+        if !crate::display_grants::sandboxed(&client) {
+            return true;
+        }
+        if self.session_lock.is_some()
+            || !self.is_layer_focusable(&layer.wl_surface().id())
+            || matches!(exclusive_layer_surface_layer(self), Some((_, false)))
+        {
+            return false;
+        }
+        let over_game = self.outputs().any(|output| {
+            let gm = self.game_mode_for(output);
+            self.game_mode_on_screen(output)
+                && crate::shell::edge_reveal::game_mode_shows_game(gm.active, gm.app_id)
+                && layer_map_for_output(output).layers().any(|l| l == layer)
+        });
+        !over_game
+            || crate::dbus::game_mode::launcher_client(self)
+                .is_some_and(|launcher| launcher == client)
+    }
+
     /// Set the keyboard focus to the given target
     /// Note: `update_cursor` is used to determine whether to update the pointer location if cursor_follows_focus is enabled
     /// if the focus change was due to a pointer event, this should be set to false
@@ -196,6 +224,15 @@ impl Shell {
         serial: Option<Serial>,
         update_cursor: bool,
     ) {
+        if let Some(KeyboardFocusTarget::LayerSurface(layer)) = target
+            && !state.common.shell.read().layer_may_take_keyboard(layer)
+        {
+            debug!(
+                namespace = layer.namespace(),
+                "kept the keyboard from a sandboxed app's layer surface"
+            );
+            return;
+        }
         // A window with a modal dialog open hands its focus to the dialog.
         let modal = target
             .and_then(|target| state.common.shell.read().modal_child_of(target))
@@ -845,6 +882,13 @@ fn focus_target_is_valid(
     output: &Output,
     target: KeyboardFocusTarget,
 ) -> bool {
+    // A sandboxed app's layer surface never takes the keyboard where the shell keeps it.
+    if let KeyboardFocusTarget::LayerSurface(layer_surface) = &target
+        && !shell.layer_may_take_keyboard(layer_surface)
+    {
+        return false;
+    }
+
     let overlay = game_overlay_grab(shell, output);
     match keyboard_held(
         shell.session_lock.is_some(),
@@ -861,12 +905,13 @@ fn focus_target_is_valid(
             }
         }
         // Only exclusive shell surfaces can have focus, on the highest layer with them.
-        KeyboardHeld::ExclusiveLayer(layer) => {
+        KeyboardHeld::ExclusiveLayer(layer, sandboxed) => {
             return if let KeyboardFocusTarget::LayerSurface(layer_surface) = target {
                 let data = layer_surface.cached_state();
                 (data.keyboard_interactivity, data.layer)
                     == (KeyboardInteractivity::Exclusive, layer)
                     && shell.is_layer_focusable(&layer_surface.wl_surface().id())
+                    && layer_sandboxed(&layer_surface) == sandboxed
             } else {
                 false
             };
@@ -967,7 +1012,7 @@ pub(crate) fn update_focus_target(
             .map(KeyboardFocusTarget::from)
     } else if let Some(grab) = overlay.filter(|_| held == KeyboardHeld::GameOverlay) {
         crate::dbus::game_mode::focus_target_for(shell, &grab)
-    } else if let KeyboardHeld::ExclusiveLayer(layer) = held {
+    } else if let KeyboardHeld::ExclusiveLayer(layer, sandboxed) = held {
         // Else another output's: an overlay on every output closes one surface at a time, and
         // the keyboard stays on what is left of it until the window gets it back.
         std::iter::once(output)
@@ -981,6 +1026,7 @@ pub(crate) fn update_focus_target(
                             == (KeyboardInteractivity::Exclusive, layer)
                             // Skip hidden, hiding and off-screen-workspace surfaces — no focus
                             && shell.is_layer_focusable(&layer_surface.wl_surface().id())
+                            && layer_sandboxed(layer_surface) == sandboxed
                     })
                     .cloned()
             })
@@ -1081,7 +1127,9 @@ pub(crate) fn update_pointer_focus(state: &mut State, seat: &Seat<State>) {
     }
 }
 
-// Get the top-most layer, if any, with at least one surface with exclusive keyboard interactivity.
+// Get the top-most layer, if any, with at least one surface with exclusive keyboard interactivity,
+// and whether it is a sandboxed app's: the session's own win over any app's, on any layer, so an
+// app in a workspace never holds the keyboard over a prompt of the shell's.
 // Only considers surface in `Top` or `Overlay` layer.
 /// What claims the keyboard first. The overlay the user opened over a game outranks an exclusive
 /// layer surface: a launcher left open behind the game kept the keys, and Escape then reached the game.
@@ -1089,15 +1137,19 @@ pub(crate) fn update_pointer_focus(state: &mut State, seat: &Seat<State>) {
 enum KeyboardHeld {
     Locked,
     GameOverlay,
-    ExclusiveLayer(Layer),
+    ExclusiveLayer(Layer, bool),
     Free,
 }
 
-fn keyboard_held(locked: bool, game_overlay: bool, exclusive_layer: Option<Layer>) -> KeyboardHeld {
+fn keyboard_held(
+    locked: bool,
+    game_overlay: bool,
+    exclusive_layer: Option<(Layer, bool)>,
+) -> KeyboardHeld {
     match (locked, game_overlay, exclusive_layer) {
         (true, ..) => KeyboardHeld::Locked,
         (false, true, _) => KeyboardHeld::GameOverlay,
-        (false, false, Some(layer)) => KeyboardHeld::ExclusiveLayer(layer),
+        (false, false, Some((layer, sandboxed))) => KeyboardHeld::ExclusiveLayer(layer, sandboxed),
         (false, false, None) => KeyboardHeld::Free,
     }
 }
@@ -1109,8 +1161,9 @@ fn game_overlay_grab(shell: &Shell, output: &Output) -> Option<CosmicSurface> {
         .then(|| grab.clone())
 }
 
-fn exclusive_layer_surface_layer(shell: &Shell) -> Option<Layer> {
-    let mut layer = None;
+fn exclusive_layer_surface_layer(shell: &Shell) -> Option<(Layer, bool)> {
+    let mut session = None;
+    let mut sandboxed = None;
     for output in shell.outputs() {
         for layer_surface in layer_map_for_output(output).layers() {
             // Skip hidden, hiding and off-screen-workspace surfaces — no exclusive focus
@@ -1118,14 +1171,29 @@ fn exclusive_layer_surface_layer(shell: &Shell) -> Option<Layer> {
                 continue;
             }
             let data = layer_surface.cached_state();
+            let top = if layer_sandboxed(layer_surface) {
+                &mut sandboxed
+            } else {
+                &mut session
+            };
             if data.keyboard_interactivity == KeyboardInteractivity::Exclusive
-                && data.layer as u32 >= layer.unwrap_or(Layer::Top) as u32
+                && data.layer as u32 >= top.unwrap_or(Layer::Top) as u32
             {
-                layer = Some(data.layer);
+                *top = Some(data.layer);
             }
         }
     }
+    session
+        .map(|layer| (layer, false))
+        .or(sandboxed.map(|layer| (layer, true)))
+}
+
+/// Whether `layer` is a sandboxed app's.
+fn layer_sandboxed(layer: &LayerSurface) -> bool {
     layer
+        .wl_surface()
+        .client()
+        .is_some_and(|client| crate::display_grants::sandboxed(&client))
 }
 
 #[cfg(test)]
@@ -1136,11 +1204,11 @@ mod tests {
     #[test]
     fn quick_access_over_a_game_takes_the_keyboard_from_a_launcher_left_open() {
         assert_eq!(
-            keyboard_held(false, true, Some(Layer::Overlay)),
+            keyboard_held(false, true, Some((Layer::Overlay, false))),
             KeyboardHeld::GameOverlay
         );
         assert_eq!(
-            keyboard_held(false, true, Some(Layer::Top)),
+            keyboard_held(false, true, Some((Layer::Top, true))),
             KeyboardHeld::GameOverlay
         );
     }
@@ -1148,7 +1216,7 @@ mod tests {
     #[test]
     fn the_lock_screen_keeps_the_keyboard_over_quick_access() {
         assert_eq!(
-            keyboard_held(true, true, Some(Layer::Overlay)),
+            keyboard_held(true, true, Some((Layer::Overlay, false))),
             KeyboardHeld::Locked
         );
     }
@@ -1156,8 +1224,8 @@ mod tests {
     #[test]
     fn with_no_overlay_an_exclusive_layer_keeps_the_keyboard() {
         assert_eq!(
-            keyboard_held(false, false, Some(Layer::Top)),
-            KeyboardHeld::ExclusiveLayer(Layer::Top)
+            keyboard_held(false, false, Some((Layer::Top, false))),
+            KeyboardHeld::ExclusiveLayer(Layer::Top, false)
         );
         assert_eq!(keyboard_held(false, false, None), KeyboardHeld::Free);
     }

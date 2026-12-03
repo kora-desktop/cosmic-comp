@@ -958,8 +958,10 @@ impl State {
 
         let shell = Arc::new(parking_lot::RwLock::new(Shell::new(&config)));
 
-        let layer_shell_state =
-            WlrLayerShellState::new_with_filter::<State, _>(dh, client_not_sandboxed);
+        let layer_shell_state = WlrLayerShellState::new_with_filter::<State, _>(
+            dh,
+            display_grants.filter_layer_shell(),
+        );
         let xdg_shell_state = XdgShellState::new_with_capabilities::<State>(
             dh,
             [
