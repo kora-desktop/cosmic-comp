@@ -123,6 +123,35 @@ pub struct PointerFocusState {
 pub struct SupressedKeys(RefCell<Vec<(Keycode, Option<RegistrationToken>)>>);
 #[derive(Default)]
 pub struct SupressedButtons(RefCell<HashSet<u32>>);
+
+/// Keys pressed while game mode's overlay held the keyboard, each with that overlay.
+pub struct OverlayKeys<T>(RefCell<Vec<(u32, T)>>);
+
+impl<T> Default for OverlayKeys<T> {
+    fn default() -> Self {
+        Self(RefCell::new(Vec::new()))
+    }
+}
+
+impl<T> OverlayKeys<T> {
+    /// Records a press, `on` the overlay holding the keyboard, if one does.
+    pub fn pressed(&self, code: u32, on: Option<T>) {
+        let mut keys = self.0.borrow_mut();
+        keys.retain(|(key, _)| *key != code);
+        keys.extend(on.map(|overlay| (code, overlay)));
+    }
+
+    /// Whether to swallow a release: its press went to an overlay that no longer holds the
+    /// keyboard, as when Escape closed quick access and the game has the keyboard back.
+    pub fn swallow_release(&self, code: u32, holds: impl Fn(&T) -> bool) -> bool {
+        let mut keys = self.0.borrow_mut();
+        let Some(at) = keys.iter().position(|(key, _)| *key == code) else {
+            return false;
+        };
+        let (_, overlay) = keys.remove(at);
+        !holds(&overlay)
+    }
+}
 #[derive(Default, Debug)]
 pub struct ModifiersShortcutQueue(RefCell<Option<shortcuts::Binding>>);
 
@@ -2254,6 +2283,37 @@ impl State {
             || focused_surface
                 .as_ref()
                 .is_some_and(|surface| seat.has_active_xwayland_grab(surface));
+        // A key pressed on game mode's overlay is released to it alone. Escape closes quick
+        // access on its press and the game has the keyboard back before the release, which a
+        // game such as vkcube acts on.
+        {
+            seat.user_data()
+                .insert_if_missing(OverlayKeys::<WlSurface>::default);
+            let keys = seat.user_data().get::<OverlayKeys<WlSurface>>().unwrap();
+            let holds = |overlay: &WlSurface| {
+                current_focus
+                    .as_ref()
+                    .is_some_and(|focus| focus.has_surface(&shell, overlay))
+            };
+            let code = handle.raw_code().raw();
+            if event.state() == KeyState::Pressed {
+                let overlay = shell
+                    .game_mode
+                    .input_grab
+                    .as_ref()
+                    .and_then(|grab| grab.wl_surface())
+                    .map(Cow::into_owned)
+                    .filter(|overlay| holds(overlay));
+                keys.pressed(code, overlay);
+            } else if keys.swallow_release(code, holds) {
+                tracing::debug!(
+                    code,
+                    "a key pressed on the game-mode overlay was released after it let go"
+                );
+                return FilterResult::Intercept(None);
+            }
+        }
+
         let captures_pass = capture::passes_inhibitor(
             protocol_inhibited,
             shell.game_mode_on_screen(&focused_output) && shell.game_mode_shows_game(),
@@ -3700,5 +3760,32 @@ pub fn update_output_image_copy_cursor_position(
             session.set_cursor_hotspot(cursor_geometry.hotspot);
             session.set_cursor_pos(Some(cursor_geometry.geometry.loc));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OverlayKeys;
+
+    const ESCAPE: u32 = 9;
+
+    #[test]
+    fn escape_pressed_on_the_overlay_never_reaches_the_game_on_release() {
+        let keys = OverlayKeys::default();
+        // Escape goes to quick access, which closes and hands the keyboard back to the game.
+        keys.pressed(ESCAPE, Some("quick access"));
+        assert!(keys.swallow_release(ESCAPE, |overlay| *overlay == "game"));
+        // Only once: the next press on the game is the game's.
+        keys.pressed(ESCAPE, None);
+        assert!(!keys.swallow_release(ESCAPE, |_| false));
+    }
+
+    #[test]
+    fn a_key_released_while_the_overlay_still_holds_the_keyboard_goes_to_it() {
+        let keys = OverlayKeys::default();
+        keys.pressed(ESCAPE, Some("quick access"));
+        assert!(!keys.swallow_release(ESCAPE, |overlay| *overlay == "quick access"));
+        // A release with no press recorded, as for a key held since before the overlay.
+        assert!(!keys.swallow_release(ESCAPE, |_| false));
     }
 }
