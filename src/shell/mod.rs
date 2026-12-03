@@ -3838,8 +3838,35 @@ impl Shell {
             }
         }
         self.carry_machine_windows(&previous, workspace_state, evlh);
+        self.rearrange_sandboxed_zones(&previous);
         tracing::info!(from = previous, to = id, "realm switched");
         self.realm_activation.switched(id)
+    }
+
+    /// After a switch away from `previous`, give back the edges a sandboxed app reserves in the
+    /// workspace now shown and take back those of `previous` ([`Self::sandboxed_off_realm`]).
+    fn rearrange_sandboxed_zones(&mut self, previous: &str) {
+        let outputs = self.outputs().cloned().collect::<Vec<_>>();
+        let switched = |realm: Option<&String>| {
+            realm.is_some_and(|realm| realm == previous || *realm == self.active_realm)
+        };
+        let moved = outputs.iter().any(|output| {
+            layer_map_for_output(output).layers().any(|layer| {
+                switched(self.layer_realms.get(&layer.wl_surface().id()))
+                    && layer
+                        .wl_surface()
+                        .client()
+                        .is_some_and(|client| crate::display_grants::sandboxed(&client))
+            })
+        });
+        if !moved {
+            return;
+        }
+        for output in &outputs {
+            self.override_slide_exclusive_zones(output);
+            layer_map_for_output(output).arrange();
+        }
+        self.workspaces_mut().recalculate();
     }
 
     /// Move the machine-plane windows in realm `from` into the one on screen,
@@ -7166,7 +7193,7 @@ impl Shell {
                         .unwrap_or_else(|| s.effective_exclusive_zone())
                         .max(0) as u32
                 });
-            let hidden = self.hidden_surfaces.contains(&id);
+            let hidden = self.hidden_surfaces.contains(&id) || self.sandboxed_off_realm(layer);
             let client_ez = self.client_exclusive_zones.get(&id).copied();
 
             with_states(layer.wl_surface(), |states| {
@@ -8358,6 +8385,16 @@ impl Shell {
             self.layer_realms.get(surface_id).map(String::as_str),
             Some(self.active_realm.as_str()),
         )
+    }
+
+    /// Whether `layer` is a sandboxed app's whose workspace is off screen: the edge it
+    /// reserves is that workspace's alone, so it reserves nothing on the one shown.
+    pub fn sandboxed_off_realm(&self, layer: &LayerSurface) -> bool {
+        self.is_layer_off_realm(&layer.wl_surface().id())
+            && layer
+                .wl_surface()
+                .client()
+                .is_some_and(|client| crate::display_grants::sandboxed(&client))
     }
 
     /// The layer surfaces whose workspace is off screen right now.
