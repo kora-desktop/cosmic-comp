@@ -1413,7 +1413,7 @@ impl Workspace {
     }
 
     /// Where a controlled fullscreen surface is drawn, as `render` places it.
-    fn presented_rect(&self, fullscreen: &FullscreenSurface) -> Rectangle<f64, Local> {
+    pub(crate) fn presented_rect(&self, fullscreen: &FullscreenSurface) -> Rectangle<f64, Local> {
         let output_scale = self.output.current_scale().fractional_scale();
         if fullscreen.scale_mode == crate::dbus::game_mode::ScalingMode::Integer {
             crate::backend::render::game::integer_rect(
