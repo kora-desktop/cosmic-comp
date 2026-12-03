@@ -8,7 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use smithay::{desktop::LayerSurface, reexports::wayland_server::Resource};
+use smithay::{
+    desktop::LayerSurface, reexports::wayland_server::Resource, utils::user_data::UserDataMap,
+};
 
 use crate::state::ClientState;
 
@@ -48,7 +50,7 @@ pub fn mark(layer: &LayerSurface, namespace: &str) {
         sandboxed: !state.not_sandboxed(),
     });
     if is_banner(namespace, maker) {
-        layer.user_data().insert_if_missing(|| GameReplyBanner);
+        set_banner(layer.user_data());
     } else {
         tracing::warn!(
             ?maker,
@@ -59,7 +61,16 @@ pub fn mark(layer: &LayerSurface, namespace: &str) {
 
 /// Whether `layer` is the notification daemon's reply banner.
 pub fn is_game_reply(layer: &LayerSurface) -> bool {
-    layer.user_data().get::<GameReplyBanner>().is_some()
+    has_banner(layer.user_data())
+}
+
+/// Threadsafe: each output renders on its own thread, which would not see a thread-local mark.
+fn set_banner(data: &UserDataMap) {
+    data.insert_if_missing_threadsafe(|| GameReplyBanner);
+}
+
+fn has_banner(data: &UserDataMap) -> bool {
+    data.get::<GameReplyBanner>().is_some()
 }
 
 /// Whether `pid` runs the session's notification daemon (`SESSION_NOTIFICATIONS`), matched
@@ -137,6 +148,18 @@ mod tests {
         for namespace in ["kora-notifications", "kora-notifications-toast", "osd", ""] {
             assert!(!is_banner(namespace, DAEMON), "{namespace}");
         }
+    }
+
+    /// Marked on the event loop, read by an output's render thread.
+    #[test]
+    fn the_mark_is_seen_from_a_render_thread() {
+        let data = UserDataMap::new();
+        set_banner(&data);
+        assert!(has_banner(&data));
+        std::thread::scope(|scope| {
+            let seen = scope.spawn(|| has_banner(&data)).join().unwrap();
+            assert!(seen, "an output's render thread sees the banner");
+        });
     }
 
     #[test]
