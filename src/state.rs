@@ -1400,6 +1400,22 @@ mod lid_inhibit_tests {
     }
 }
 
+/// A window's own output takes its frame callbacks: the output it left may not draw again
+/// to give them up, and one with a higher refresh rate would otherwise keep them.
+fn owner_scanout_output_compare<'a>(
+    owner: Option<&Output>,
+    current_output: &'a Output,
+    current_state: &RenderElementState,
+    next_output: &'a Output,
+    next_state: &RenderElementState,
+) -> &'a Output {
+    match owner {
+        Some(owner) if owner == next_output => next_output,
+        Some(owner) if owner == current_output => current_output,
+        _ => primary_scanout_output_compare(current_output, current_state, next_output, next_state),
+    }
+}
+
 fn primary_scanout_output_compare<'a>(
     current_output: &'a Output,
     current_state: &RenderElementState,
@@ -1422,7 +1438,7 @@ impl Common {
     ) {
         let shell = self.shell.read();
         let render_element_states = &shell.game_render_states(render_element_states);
-        let processor = |namespace: Option<usize>| {
+        let owned_processor = |namespace: Option<usize>, owner: Option<&Output>| {
             move |surface: &WlSurface, states: &SurfaceData| {
                 let primary_scanout_output = update_surface_primary_scanout_output(
                     surface,
@@ -1430,7 +1446,15 @@ impl Common {
                     states,
                     namespace,
                     render_element_states,
-                    primary_scanout_output_compare,
+                    |current, current_state, next, next_state| {
+                        owner_scanout_output_compare(
+                            owner,
+                            current,
+                            current_state,
+                            next,
+                            next_state,
+                        )
+                    },
                 );
                 if let Some(output) = primary_scanout_output {
                     with_fractional_scale(states, |fraction_scale| {
@@ -1443,6 +1467,7 @@ impl Common {
                 }
             }
         };
+        let processor = |namespace: Option<usize>| owned_processor(namespace, None);
 
         // lock surface
         if let Some(session_lock) = shell.session_lock.as_ref()
@@ -1488,17 +1513,18 @@ impl Common {
 
         // normal windows
         for space in shell.workspaces().spaces() {
+            let owner = Some(space.output());
             if let Some(fs) = space.get_fullscreen(shell.seats.last_active()) {
-                fs.surface.with_surfaces(processor(None));
+                fs.surface.with_surfaces(owned_processor(None, owner));
             }
             space.mapped().for_each(|mapped| {
                 for (window, _) in mapped.windows() {
-                    window.with_surfaces(processor(None));
+                    window.with_surfaces(owned_processor(None, owner));
                 }
             });
             space.minimized_windows.iter().for_each(|m| {
                 for window in m.windows() {
-                    window.with_surfaces(processor(None));
+                    window.with_surfaces(owned_processor(None, owner));
                 }
             })
         }
@@ -2001,5 +2027,66 @@ impl Common {
                 layer_surface.send_frame(output, time, THROTTLE, should_send);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod primary_output_tests {
+    use super::owner_scanout_output_compare;
+    use smithay::{
+        backend::renderer::element::{RenderElementPresentationState, RenderElementState},
+        output::{Mode, Output, PhysicalProperties, Subpixel},
+    };
+
+    fn output(name: &str, refresh: i32) -> Output {
+        let output = Output::new(
+            name.into(),
+            PhysicalProperties {
+                size: (300, 200).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: String::new(),
+            },
+        );
+        output.change_current_state(
+            Some(Mode {
+                size: (2560, 1440).into(),
+                refresh,
+            }),
+            None,
+            None,
+            None,
+        );
+        output
+    }
+
+    fn shown() -> RenderElementState {
+        RenderElementState {
+            visible_area: 2560 * 1440,
+            presentation_state: RenderElementPresentationState::ZeroCopy,
+            needs_capture: false,
+        }
+    }
+
+    /// A game moved from a 165 Hz screen to a 60 Hz one kept the faster screen's frame
+    /// callbacks, which no longer drew it, and ran at about one frame a second.
+    #[test]
+    fn a_window_takes_frame_callbacks_to_the_output_it_moved_to() {
+        let (fast, slow) = (output("fast", 165_000), output("slow", 60_000));
+        let pick = |owner, current, next| {
+            owner_scanout_output_compare(owner, current, &shown(), next, &shown()).name()
+        };
+        assert_eq!(
+            pick(None, &fast, &slow),
+            "fast",
+            "unowned: the faster one stays"
+        );
+        assert_eq!(pick(Some(&slow), &fast, &slow), "slow");
+        assert_eq!(
+            pick(Some(&slow), &slow, &fast),
+            "slow",
+            "an output it is not on never takes it"
+        );
     }
 }

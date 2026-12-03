@@ -561,6 +561,17 @@ impl GameMode {
     pub fn tears(&self, tearing: bool) -> bool {
         tearing && !self.overlay_active
     }
+
+    /// Moves the session to `output`, the one now holding its desktop. Says whether it moved.
+    pub fn follow_desktop_to(&mut self, output: Option<&Output>) -> bool {
+        let Some(output) = output.filter(|output| self.output.as_ref() != Some(*output)) else {
+            return false;
+        };
+        self.output = Some(output.clone());
+        // The render size the game was sent fit the output it left.
+        self.spoof_requested = None;
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -2527,6 +2538,14 @@ impl Workspaces {
             .map(|set| set.group)
     }
 
+    /// The output whose set holds `handle`, on screen or not.
+    pub fn output_holding(&self, handle: &WorkspaceHandle) -> Option<&Output> {
+        self.sets
+            .iter()
+            .find(|(_, set)| set.workspaces.iter().any(|w| w.handle == *handle))
+            .map(|(output, _)| output)
+    }
+
     // Move a workspace before/after a different workspace
     pub fn move_workspace(
         &mut self,
@@ -3509,6 +3528,7 @@ impl Shell {
         let swapped = self.workspaces_mut().swap_desktops(a, b, workspace_state);
         if swapped {
             self.refresh_removable(workspace_state);
+            self.follow_game_desktops();
         }
         swapped
     }
@@ -3836,6 +3856,7 @@ impl Shell {
                 }
             }
         }
+        self.follow_game_desktops();
         if added {
             self.follow_focus_to_outputs();
         }
@@ -4117,7 +4138,8 @@ impl Shell {
                 xdg_activation_state,
             );
         }
-        // The game's workspace moved to the first remaining output with everything else.
+        self.follow_game_desktops();
+        // A session with no desktop yet goes to the first remaining output.
         if self.game_mode.output.as_ref() == Some(output) {
             let next = self.outputs().next().cloned();
             self.game_mode.output = next;
@@ -4484,6 +4506,24 @@ impl Shell {
                 .parked
                 .iter()
                 .any(|parked| self.game_session_shown(&parked.mode, output))
+    }
+
+    /// Points every game session at the output holding its desktop, which a swap, an unplug and
+    /// a replug move: drawing, frame pacing and `Games` all go by `GameMode::output`.
+    pub fn follow_game_desktops(&mut self) {
+        let holder = |realms: &IndexMap<String, Workspaces>, mode: &GameMode| {
+            let handle = mode.workspace?;
+            realms
+                .values()
+                .find_map(|realm| realm.output_holding(&handle))
+                .cloned()
+        };
+        let output = holder(&self.realms, &self.game_mode);
+        self.game_mode.follow_desktop_to(output.as_ref());
+        for parked in &mut self.game_sessions.parked {
+            let output = holder(&self.realms, &parked.mode);
+            parked.mode.follow_desktop_to(output.as_ref());
+        }
     }
 
     /// Whether `session`'s desktop is the one `output` shows.

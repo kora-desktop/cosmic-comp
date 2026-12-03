@@ -128,3 +128,34 @@ fn a_fullscreen_window_comes_on_screen_where_its_output_went() {
     assert!(!moved_desktop_comes_on_screen(true, false, false));
     assert!(!moved_desktop_comes_on_screen(false, true, true));
 }
+
+/// `Games`, frame pacing and the game's overlays go by the session's output, which kept the
+/// output the game started on through a swap, an unplug and a replug.
+#[test]
+fn a_game_session_follows_its_desktop_across_a_swap_an_unplug_and_a_replug() {
+    plugged_in(1, 0, |realm, built_in, external, state, activation| {
+        let game = realm.sets[built_in].workspaces[0].handle;
+        let other = realm.sets[external].workspaces[0].handle;
+        let mut session = GameMode {
+            workspace: Some(game),
+            output: Some(built_in.clone()),
+            ..Default::default()
+        };
+        let follow = |realm: &Workspaces, session: &mut GameMode| {
+            session.follow_desktop_to(realm.output_holding(&game))
+        };
+        assert!(!follow(realm, &mut session), "nothing moved yet");
+
+        assert!(realm.swap_desktops(&game, &other, &mut state.update()));
+        assert!(follow(realm, &mut session));
+        assert_eq!(session.output.as_ref(), Some(external), "after the swap");
+
+        unplug(realm, external, state, activation);
+        assert!(follow(realm, &mut session));
+        assert_eq!(session.output.as_ref(), Some(built_in), "after the unplug");
+
+        realm.add_output(external, &mut state.update());
+        assert!(follow(realm, &mut session));
+        assert_eq!(session.output.as_ref(), Some(external), "after the replug");
+    });
+}
