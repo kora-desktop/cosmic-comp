@@ -165,3 +165,95 @@ fn its_own_group_or_one_from_elsewhere_is_refused() {
         assert_eq!((handles(&sets[0]), handles(&sets[1])), before);
     });
 }
+
+/// The bar's swap: each output's desktop on screen takes the other's place,
+/// still on screen, with no spare made on either side.
+#[test]
+fn a_swap_exchanges_the_desktops_on_screen_in_place() {
+    two_outputs(3, |sets, state| {
+        sets[0].active = 1;
+        sets[1].active = 2;
+        let on_built_in = sets[0].workspaces[1].handle;
+        let on_external = sets[1].workspaces[2].handle;
+        let (before_0, before_1) = (handles(&sets[0]), handles(&sets[1]));
+        assert!(swap_desktops(
+            sets,
+            WorkspaceMode::OutputBound,
+            &on_built_in,
+            &on_external,
+            &mut state.update(),
+        ));
+        assert_eq!(handles(&sets[0]).len(), before_0.len());
+        assert_eq!(handles(&sets[1]).len(), before_1.len());
+        assert_eq!(sets[0].workspaces[1].handle, on_external);
+        assert_eq!(sets[1].workspaces[2].handle, on_built_in);
+        assert_eq!((sets[0].active, sets[1].active), (1, 2));
+        assert_eq!(sets[0].workspaces[1].output(), sets.get_index(0).unwrap().0);
+        assert_eq!(sets[1].workspaces[2].output(), sets.get_index(1).unwrap().0);
+    });
+}
+
+#[test]
+fn a_desktop_off_screen_swaps_into_the_place_of_the_one_on_screen() {
+    two_outputs(2, |sets, state| {
+        sets[0].active = 0;
+        sets[1].active = 0;
+        let hidden = sets[0].workspaces[1].handle;
+        let on_external = sets[1].workspaces[0].handle;
+        assert!(swap_desktops(
+            sets,
+            WorkspaceMode::OutputBound,
+            &hidden,
+            &on_external,
+            &mut state.update(),
+        ));
+        assert_eq!(sets[1].workspaces[sets[1].active].handle, hidden);
+        assert_eq!(sets[0].workspaces[1].handle, on_external);
+        assert_eq!(sets[0].active, 0, "the built-in keeps what it showed");
+    });
+}
+
+#[test]
+fn a_swap_on_one_output_or_across_spanning_desktops_is_refused() {
+    two_outputs(2, |sets, state| {
+        let (a, b) = (sets[0].workspaces[0].handle, sets[0].workspaces[1].handle);
+        let other = sets[1].workspaces[0].handle;
+        let before = (handles(&sets[0]), handles(&sets[1]));
+        let mut update = state.update();
+        assert!(!swap_desktops(
+            sets,
+            WorkspaceMode::OutputBound,
+            &a,
+            &b,
+            &mut update
+        ));
+        assert!(!swap_desktops(
+            sets,
+            WorkspaceMode::Global,
+            &a,
+            &other,
+            &mut update
+        ));
+        assert_eq!((handles(&sets[0]), handles(&sets[1])), before);
+    });
+}
+
+#[test]
+fn only_assigns_that_cross_make_a_swap() {
+    two_outputs(2, |sets, _| {
+        let (g0, g1) = (sets[0].group, sets[1].group);
+        let (a, b) = (sets[0].workspaces[0].handle, sets[1].workspaces[0].handle);
+        let c = sets[0].workspaces[1].handle;
+        let group_of = |h: &WorkspaceHandle| {
+            sets.values()
+                .find(|set| set.workspaces.iter().any(|w| w.handle == *h))
+                .map(|set| set.group)
+        };
+        assert_eq!(
+            crossing_assigns(&[(a, g1), (b, g0)], group_of),
+            vec![(a, b)]
+        );
+        assert!(crossing_assigns(&[(a, g1), (c, g1)], group_of).is_empty());
+        assert!(crossing_assigns(&[(a, g1)], group_of).is_empty());
+    });
+}
