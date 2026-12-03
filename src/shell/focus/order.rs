@@ -377,6 +377,7 @@ fn render_input_order_internal<R: 'static>(
                 osd_indicator: indicator_namespace(layer.namespace())
                     && layer.cached_state().keyboard_interactivity == KeyboardInteractivity::None,
                 keyboard_client: client.is_some_and(|client| summoned.contains(&client)),
+                game_reply: crate::shell::game_reply::is_game_reply(layer),
             })
     };
     for (layer, popup, location, _alpha) in
@@ -985,13 +986,15 @@ struct OverGame {
     osd_indicator: bool,
     /// Its app holds the keyboard with an overlay of its own.
     keyboard_client: bool,
+    /// Kora's answer to a question asked from this game, whose action pauses it.
+    game_reply: bool,
 }
 
 /// Only what the person calls up shows over a game. An app that took the keyboard with an
 /// overlay, as the window switcher or Kora Capture does, gets every key either way, so all
 /// of its overlay shows, its toolbar included.
 fn shows_over_game(layer: OverGame) -> bool {
-    layer.from_launcher || layer.osd_indicator || layer.keyboard_client
+    layer.from_launcher || layer.osd_indicator || layer.keyboard_client || layer.game_reply
 }
 
 /// The apps with an overlay-layer surface up that takes the keyboard.
@@ -1169,6 +1172,15 @@ mod tests {
         for other in ["", "notifications", "kora-notifications-capture", "osdx"] {
             assert!(!indicator_namespace(other), "{other}");
         }
+    }
+
+    /// Kora's answer to a question asked from the game offers to pause it and open the chat.
+    #[test]
+    fn the_reply_banner_shows_over_a_game() {
+        assert!(shows_over_game(OverGame {
+            game_reply: true,
+            ..OverGame::default()
+        }));
     }
 
     #[test]

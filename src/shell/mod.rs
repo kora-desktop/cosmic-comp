@@ -105,6 +105,7 @@ pub mod edge_reveal;
 pub mod element;
 pub mod focus;
 pub mod game_group;
+pub mod game_reply;
 pub mod game_sessions;
 pub mod grabs;
 pub mod layer_cover;
