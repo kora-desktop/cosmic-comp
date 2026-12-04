@@ -229,3 +229,31 @@ fn the_launcher_on_the_game_s_screen_takes_its_place() {
         );
     });
 }
+
+/// Super on Play's screen with the pointer on the other opened quick access by the pointer,
+/// on an empty desktop beside Play.
+#[test]
+fn quick_access_opens_on_the_screen_super_goes_to_play_on() {
+    let laptop = output("eDP-1", (2560, 1440));
+    let external = output("HDMI-A-1", (2560, 1440));
+    let outputs = [laptop.clone(), external.clone()];
+    let play_on = |screen: &Output| {
+        let screen = screen.clone();
+        move |output: &Output| *output == screen
+    };
+    assert_eq!(
+        launcher_screen(&external, outputs.iter(), play_on(&external)),
+        Some(external.clone())
+    );
+    assert_eq!(
+        launcher_screen(&laptop, outputs.iter(), play_on(&external)),
+        Some(external.clone()),
+        "focus on the laptop's desktop: quick access still opens on Play's screen"
+    );
+    assert_eq!(
+        launcher_screen(&laptop, outputs.iter(), |_| true),
+        Some(laptop.clone()),
+        "both screens show game mode: the focused one"
+    );
+    assert_eq!(launcher_screen(&laptop, outputs.iter(), |_| false), None);
+}
