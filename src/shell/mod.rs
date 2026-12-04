@@ -4825,6 +4825,7 @@ impl Shell {
         workspace: Option<String>,
         focused: &Output,
         starts_game: bool,
+        shows: Option<u32>,
     ) -> bool {
         let focused = focused.name();
         let route = {
@@ -4837,6 +4838,7 @@ impl Shell {
                 workspace.as_deref(),
                 &focused,
                 starts_game,
+                shows,
             )
         };
         match route {
