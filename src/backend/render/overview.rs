@@ -217,7 +217,28 @@ where
     let push = &mut |e| out.push(e);
 
     // The current desktop's windows, each from where it is to its place in the grid.
-    for ((window, geo), place) in windows.iter().zip(&places.windows) {
+    let dragged = interaction.drag.filter(|d| d.moved);
+    let mut ghost = Vec::new();
+    if let Some(drag) = dragged
+        && let Some((window, geo)) = windows.get(drag.window)
+    {
+        // Under the pointer, the size of a desktop's picture.
+        let scale = (metrics.preview.w / f64::from(geo.size.w.max(1)))
+            .min(metrics.preview.h / f64::from(geo.size.h.max(1)));
+        let at = Point::from((
+            drag.at.x - f64::from(geo.size.w) * scale / 2.0,
+            drag.at.y - f64::from(geo.size.h) * scale / 2.0,
+        ));
+        picture(renderer, window, at, scale, 0.9, output_scale, &mut |e| {
+            ghost.push(e)
+        });
+    }
+    for (index, ((window, geo), place)) in windows.iter().zip(&places.windows).enumerate() {
+        let alpha = if dragged.is_some_and(|d| d.window == index) {
+            0.4
+        } else {
+            1.0
+        };
         let from = geo.loc.as_logical().to_f64();
         let scale = place.frame.size.w / f64::from(geo.size.w.max(1));
         let at = Point::from((
@@ -229,11 +250,12 @@ where
             window,
             at,
             lerp(1.0, scale, t),
-            1.0,
+            alpha,
             output_scale,
             push,
         );
     }
+    out.splice(0..0, ghost);
     out.append(&mut strip_chrome);
     let push = &mut |e| out.push(e);
 
