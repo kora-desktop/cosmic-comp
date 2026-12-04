@@ -193,6 +193,16 @@ impl SupressedButtons {
 #[derive(Default)]
 struct HaloOverviewHold(RefCell<Option<RegistrationToken>>);
 
+/// Whether a press on the bare desktop of screen `pressed` takes the keyboard off a window on
+/// `focused`: that desktop is where the person works now, so Super opens its launcher there.
+fn desktop_click_takes_focus<O: PartialEq>(
+    bare_desktop: bool,
+    pressed: &O,
+    focused: Option<&O>,
+) -> bool {
+    bare_desktop && focused.is_some_and(|focused| focused != pressed)
+}
+
 fn is_super_only(modifiers: &shortcuts::Modifiers) -> bool {
     modifiers.logo && !(modifiers.ctrl || modifiers.alt || modifiers.shift)
 }
@@ -1061,14 +1071,14 @@ impl State {
                     // Check for layer surface dismiss notifications
                     // Get the surface that was clicked and check if any armed dismiss controllers
                     // should be notified
-                    {
+                    let on_bare_desktop = {
                         let ptr = seat.get_pointer().unwrap();
                         let pointer_location = ptr.current_location().as_global();
                         let output = seat.active_output();
 
                         // Get the surface under the pointer, plus whether it is
                         // layer-shell chrome (panel / dock / popover, not the wallpaper).
-                        let (clicked_surface_id, clicked_is_layer) = {
+                        let (clicked_surface_id, clicked_is_layer, on_bare_desktop) = {
                             let shell = self.common.shell.read();
                             match State::surface_under(pointer_location, &output, &shell) {
                                 Some((target, _)) => {
@@ -1077,9 +1087,12 @@ impl State {
                                     let is_layer = surface.as_ref().is_some_and(|s| {
                                         crate::wayland::protocols::layer_surface_dismiss::is_layer_chrome(&output, s)
                                     });
-                                    (id, is_layer)
+                                    let wallpaper = surface.as_ref().is_some_and(|s| {
+                                        crate::wayland::protocols::layer_surface_dismiss::is_wallpaper(&output, s)
+                                    });
+                                    (id, is_layer, wallpaper)
                                 }
-                                None => (None, false),
+                                None => (None, false, true),
                             }
                         };
 
@@ -1106,7 +1119,8 @@ impl State {
                                 );
                             }
                         }
-                    }
+                        on_bare_desktop
+                    };
 
                     // change the keyboard focus unless the pointer is grabbed
                     // We test for any matching surface type here but always use the root
@@ -1121,6 +1135,7 @@ impl State {
                             let shell = self.common.shell.read();
                             State::element_under(global_position, &output, &shell, &seat)
                         };
+                        let nothing_under = under.is_none();
 
                         // Compositor-driven edge resize for the agentos-chat-panel
                         // side panel: a left press within a few px of its inner
@@ -1382,6 +1397,14 @@ impl State {
                                 seat.supressed_buttons().add(button);
                             }
                             Shell::set_focus(self, Some(&target), &seat, Some(serial), false);
+                        } else if nothing_under
+                            && desktop_click_takes_focus(
+                                on_bare_desktop,
+                                &output,
+                                seat.focused_output().as_ref(),
+                            )
+                        {
+                            Shell::set_focus(self, None, &seat, Some(serial), false);
                         }
                     }
                 } else {
@@ -3805,6 +3828,26 @@ mod tests {
     use super::OverlayKeys;
 
     const ESCAPE: u32 = 9;
+
+    /// Play on the external screen kept the keyboard after a click on the laptop's empty
+    /// desktop, so Super opened Play's quick access there instead of the desktop launcher.
+    #[test]
+    fn a_click_on_another_screen_s_empty_desktop_takes_the_keyboard() {
+        use super::desktop_click_takes_focus;
+        assert!(desktop_click_takes_focus(true, &"eDP-1", Some(&"HDMI-A-1")));
+        assert!(
+            !desktop_click_takes_focus(true, &"eDP-1", Some(&"eDP-1")),
+            "the window's own screen"
+        );
+        assert!(
+            !desktop_click_takes_focus(false, &"eDP-1", Some(&"HDMI-A-1")),
+            "a panel or dock"
+        );
+        assert!(
+            !desktop_click_takes_focus(true, &"eDP-1", None),
+            "nothing focused"
+        );
+    }
 
     #[test]
     fn escape_pressed_on_the_overlay_never_reaches_the_game_on_release() {
