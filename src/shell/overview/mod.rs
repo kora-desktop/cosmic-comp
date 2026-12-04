@@ -10,6 +10,7 @@
 //! (`quirks::workspace_overview_is_open`), which hides the windows themselves.
 
 pub mod chrome;
+pub mod input;
 pub mod layout;
 
 use std::{
@@ -86,6 +87,8 @@ pub struct Interaction {
     pub renaming: Option<Rename>,
     /// The title of the window picked to move, for the strip's hint.
     pub selected_title: Option<String>,
+    /// A window pressed in the grid, maybe being dragged.
+    pub drag: Option<input::Drag>,
 }
 
 /// The strip's and the grid's chrome on one output.
