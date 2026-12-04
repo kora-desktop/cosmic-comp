@@ -352,3 +352,20 @@ fn the_hand_shows_over_what_a_press_acts_on() {
         CursorImageStatus::default_named()
     );
 }
+
+#[test]
+fn an_open_menu_takes_the_arrows_enter_and_escape() {
+    let of = |sym| MenuMove::of(&Key::from_sym(sym, false).unwrap());
+    assert_eq!(of(Keysym::Down), MenuMove::Key(MenuKey::Step(true)));
+    assert_eq!(of(Keysym::Up), MenuMove::Key(MenuKey::Step(false)));
+    assert_eq!(of(Keysym::Tab), MenuMove::Key(MenuKey::Step(true)));
+    assert_eq!(of(Keysym::Right), MenuMove::Key(MenuKey::Open));
+    assert_eq!(of(Keysym::Left), MenuMove::Key(MenuKey::Back));
+    assert_eq!(of(Keysym::Return), MenuMove::Key(MenuKey::Press));
+    assert_eq!(of(Keysym::space), MenuMove::Key(MenuKey::Press));
+    assert_eq!(of(Keysym::Escape), MenuMove::Back);
+    assert_eq!(of(Keysym::Menu), MenuMove::Close);
+    // Typing goes nowhere while the menu is up, not into a name or the desktop behind.
+    assert_eq!(of(Keysym::a), MenuMove::Nothing);
+    assert_eq!(of(Keysym::F2), MenuMove::Nothing);
+}

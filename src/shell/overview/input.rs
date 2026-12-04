@@ -25,7 +25,11 @@ use super::{
 };
 use crate::{
     backend::render::cursor::CursorState,
-    shell::{SeatExt, Shell, WorkspaceDelta, Workspaces, focus::target::PointerFocusTarget},
+    shell::{
+        SeatExt, Shell, WorkspaceDelta, Workspaces,
+        focus::target::PointerFocusTarget,
+        grabs::{self, MenuKey},
+    },
     state::State,
     utils::prelude::*,
 };
@@ -125,6 +129,31 @@ impl Key {
                 None => return None,
             },
         })
+    }
+}
+
+/// What a key does while one of the overview's menus is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuMove {
+    Key(MenuKey),
+    /// Escape: back out of a fly-out, else close the menu, keeping the card's focus.
+    Back,
+    Close,
+    Nothing,
+}
+
+impl MenuMove {
+    pub fn of(key: &Key) -> Self {
+        match key {
+            Key::Up | Key::Previous => MenuMove::Key(MenuKey::Step(false)),
+            Key::Down | Key::Next => MenuMove::Key(MenuKey::Step(true)),
+            Key::Right => MenuMove::Key(MenuKey::Open),
+            Key::Left => MenuMove::Key(MenuKey::Back),
+            Key::Activate | Key::Space => MenuMove::Key(MenuKey::Press),
+            Key::Close => MenuMove::Back,
+            Key::Menu => MenuMove::Close,
+            Key::Rename | Key::Backspace | Key::Type(_) => MenuMove::Nothing,
+        }
     }
 }
 
@@ -370,6 +399,18 @@ impl State {
         let output = seat.active_output();
         if !super::is_shown(&output) {
             return false;
+        }
+        if grabs::halo_menu_open(seat) {
+            match MenuMove::of(key) {
+                MenuMove::Key(key) => {
+                    grabs::halo_menu_key(seat, key, self);
+                }
+                MenuMove::Back if grabs::close_halo_flyout(seat) => {}
+                MenuMove::Back | MenuMove::Close => grabs::close_halo_menu(seat, self),
+                MenuMove::Nothing => {}
+            }
+            self.backend.schedule_render(&output);
+            return true;
         }
         let Some(scene) = Scene::of(&self.common.shell.read(), &output) else {
             return false;

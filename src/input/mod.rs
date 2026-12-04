@@ -2702,7 +2702,8 @@ impl State {
         std::mem::drop(shell);
 
         // The overview takes plain keys while it shows; shortcuts with Super, Ctrl or Alt go on.
-        if !is_grabbed
+        // Its own menus are pointer grabs, and their keys go through it too.
+        if (!is_grabbed || crate::shell::grabs::halo_menu_open(seat))
             && event.state() == KeyState::Pressed
             && !modifiers.logo
             && !modifiers.ctrl
