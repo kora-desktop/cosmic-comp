@@ -1283,7 +1283,7 @@ fn bring_desktop_to(
         .workspaces
         .get(sets[from].active)
         .is_some_and(|w| w.handle == *desktop);
-    if !migrate_desktop(sets, from, to, desktop, workspace_state) {
+    if !migrate_desktop(sets, from, to, desktop, None, workspace_state) {
         return None;
     }
     let set = sets.get_mut(from)?;
