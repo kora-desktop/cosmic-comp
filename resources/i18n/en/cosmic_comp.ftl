@@ -101,10 +101,8 @@ overview-current = Current · { $windows }
 overview-empty = No windows on { $name }
 overview-empty-hint = Choose another desktop above.
 overview-menu-rename = Rename
-overview-menu-new-desktop = New desktop
 overview-menu-desktop-to = Move to { $monitor }
 overview-menu-close-all = Close all windows
-overview-menu-delete = Delete desktop
 overview-menu-fullscreen = Fullscreen
 overview-menu-leave-fullscreen = Leave fullscreen
 overview-menu-minimize = Minimize
@@ -115,10 +113,6 @@ overview-menu-settings = Workspace settings
 overview-confirm-close = { $count ->
     [one] Close 1 window
    *[other] Close { $count } windows
-}
-overview-confirm-delete = { $count ->
-    [one] Delete and close 1 window
-   *[other] Delete and close { $count } windows
 }
 overview-confirm-cancel = Cancel
 overview-monitor-built-in = Built-in

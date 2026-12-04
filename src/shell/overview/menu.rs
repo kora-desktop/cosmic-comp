@@ -19,7 +19,7 @@ use super::{
 use crate::{
     fl,
     shell::{
-        Shell, WorkspaceDelta,
+        Shell,
         grabs::{GrabStartData, Item, MenuGrab, MenuKey},
     },
     state::State,
@@ -39,12 +39,9 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
     Rename,
-    NewDesktop,
     DesktopToMonitor(usize),
-    /// Asks first when there are windows to close.
+    /// Asks first; the emptied desktop then goes the way any empty one does.
     CloseAll,
-    /// Asks first when there are windows to close; off for the last desktop.
-    Delete,
     Fullscreen,
     Minimize,
     WindowToDesktop(usize),
@@ -53,19 +50,24 @@ pub enum Entry {
     Settings,
 }
 
-/// The entries of `target`'s menu: `monitors` are the other screens' labels.
+/// The entries of `target`'s menu: `monitors` are the other screens' labels, and
+/// `empty` says the desktop has no windows. Desktops come and go by themselves, so
+/// none adds or deletes one, and an empty one has nothing to move.
 pub fn entries(
     target: Target,
     desktops: usize,
     current: usize,
     monitors: usize,
+    empty: bool,
 ) -> Vec<Vec<Entry>> {
     match target {
-        Target::Header => vec![vec![Entry::NewDesktop, Entry::Settings]],
+        Target::Header => vec![vec![Entry::Settings]],
         Target::Desktop(_) => vec![
-            vec![Entry::Rename, Entry::NewDesktop],
-            (0..monitors).map(Entry::DesktopToMonitor).collect(),
-            vec![Entry::CloseAll, Entry::Delete],
+            vec![Entry::Rename],
+            (0..if empty { 0 } else { monitors })
+                .map(Entry::DesktopToMonitor)
+                .collect(),
+            vec![Entry::CloseAll],
         ],
         Target::Window(_) => vec![
             vec![Entry::Fullscreen, Entry::Minimize],
@@ -124,10 +126,8 @@ pub fn monitor_labels(names: &[String]) -> Vec<String> {
 fn icon(entry: &Entry, fullscreen: bool) -> Option<Icon> {
     Some(match entry {
         Entry::Rename => icons::PENCIL,
-        Entry::NewDesktop => icons::PLUS,
         Entry::DesktopToMonitor(_) => icons::MONITOR,
         Entry::CloseAll | Entry::Close => icons::X,
-        Entry::Delete => icons::TRASH,
         Entry::Fullscreen if fullscreen => icons::SHRINK,
         Entry::Fullscreen => icons::EXPAND,
         Entry::Minimize => icons::MINIMIZE,
@@ -166,7 +166,23 @@ impl State {
         let theme = shell.theme().clone();
         drop(shell);
 
-        let groups = entries(target, scene.desktops.len(), scene.current, others.len());
+        let empty = match target {
+            Target::Desktop(i) => scene.desktops.get(i).is_none_or(|handle| {
+                let shell = self.common.shell.read();
+                shell
+                    .workspaces()
+                    .space_for_handle(handle)
+                    .is_none_or(|w| shown::windows(w).is_empty())
+            }),
+            _ => false,
+        };
+        let groups = entries(
+            target,
+            scene.desktops.len(),
+            scene.current,
+            others.len(),
+            empty,
+        );
         let fullscreen = match target {
             Target::Window(i) => scene.windows.get(i).is_some_and(|w| w.is_fullscreen()),
             _ => false,
@@ -268,24 +284,6 @@ impl State {
                     }),
                 )
             }
-            (_, Entry::NewDesktop) => Item::new(
-                fl!("overview-menu-new-desktop"),
-                on_idle(move |state| {
-                    let mut shell = state.common.shell.write();
-                    let mut guard = state.common.workspace_state.update();
-                    let Some(group) = shell.workspaces().sets.get(&output).map(|s| s.group) else {
-                        return;
-                    };
-                    if let Some((output, idx)) = shell.fresh_desktop_in_group(&group, &mut guard) {
-                        let _ = shell.activate(
-                            &output,
-                            idx,
-                            WorkspaceDelta::new_shortcut(),
-                            &mut guard,
-                        );
-                    }
-                }),
-            ),
             (Target::Desktop(i), Entry::DesktopToMonitor(m)) => {
                 let handle = desktop(i)?;
                 let to = others.get(*m)?.clone();
@@ -319,34 +317,6 @@ impl State {
                     Item::new_submenu(
                         fl!("overview-menu-close-all"),
                         vec![item(), Item::new(fl!("overview-confirm-cancel"), |_| {})],
-                    )
-                }
-            }
-            (Target::Desktop(i), Entry::Delete) => {
-                let handle = desktop(i)?;
-                let count = windows_on(handle).len();
-                let delete = move |state: &mut State| {
-                    close_all(state, handle);
-                    let mut shell = state.common.shell.write();
-                    let mut guard = state.common.workspace_state.update();
-                    // Windows still open, such as one asking to save, go to the next desktop.
-                    shell.remove_desktop(&handle, &mut guard);
-                };
-                let last = scene.desktops.len() <= 1;
-                if last {
-                    Item::new(fl!("overview-menu-delete"), |_| {}).disabled(true)
-                } else if count == 0 {
-                    Item::new(fl!("overview-menu-delete"), on_idle(delete))
-                } else {
-                    Item::new_submenu(
-                        fl!("overview-menu-delete"),
-                        vec![
-                            Item::new(
-                                plain(fl!("overview-confirm-delete", count = (count as u64))),
-                                on_idle(delete),
-                            ),
-                            Item::new(fl!("overview-confirm-cancel"), |_| {}),
-                        ],
                     )
                 }
             }
@@ -526,20 +496,28 @@ mod tests {
 
     #[test]
     fn a_desktop_menu_offers_every_other_monitor_and_asks_before_closing() {
-        let groups = entries(Target::Desktop(0), 3, 0, 2);
+        let groups = entries(Target::Desktop(0), 3, 0, 2, false);
         assert_eq!(
             groups,
             vec![
-                vec![Entry::Rename, Entry::NewDesktop],
+                vec![Entry::Rename],
                 vec![Entry::DesktopToMonitor(0), Entry::DesktopToMonitor(1)],
-                vec![Entry::CloseAll, Entry::Delete],
+                vec![Entry::CloseAll],
             ]
         );
     }
 
     #[test]
+    fn an_empty_desktop_has_nothing_to_move_to_another_monitor() {
+        assert_eq!(
+            entries(Target::Desktop(2), 3, 0, 2, true),
+            vec![vec![Entry::Rename], vec![Entry::CloseAll]]
+        );
+    }
+
+    #[test]
     fn a_window_menu_moves_only_to_other_desktops() {
-        let groups = entries(Target::Window(0), 3, 1, 0);
+        let groups = entries(Target::Window(0), 3, 1, 0, false);
         assert_eq!(
             groups,
             vec![
@@ -553,12 +531,12 @@ mod tests {
     #[test]
     fn one_screen_and_one_desktop_leave_no_empty_group() {
         assert_eq!(
-            entries(Target::Window(0), 1, 0, 0),
+            entries(Target::Window(0), 1, 0, 0, false),
             vec![vec![Entry::Fullscreen, Entry::Minimize], vec![Entry::Close]]
         );
         assert_eq!(
-            entries(Target::Header, 1, 0, 0),
-            vec![vec![Entry::NewDesktop, Entry::Settings]]
+            entries(Target::Header, 1, 0, 0, false),
+            vec![vec![Entry::Settings]]
         );
     }
 
