@@ -20,7 +20,7 @@ use crate::{
     fl,
     shell::{
         Shell, WorkspaceDelta,
-        grabs::{GrabStartData, Item, MenuGrab},
+        grabs::{GrabStartData, Item, MenuGrab, MenuKey},
     },
     state::State,
     utils::prelude::*,
@@ -224,6 +224,10 @@ impl State {
             theme,
         );
         pointer.set_grab(self, grab, serial, GrabFocus::Keep);
+        // Opened from the keyboard, the menu starts on its first row so Enter picks it.
+        if press.is_none() {
+            crate::shell::grabs::halo_menu_key(seat, MenuKey::First, self);
+        }
     }
 
     fn overview_item(

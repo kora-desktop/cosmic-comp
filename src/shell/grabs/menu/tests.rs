@@ -1070,3 +1070,154 @@ fn stepping_scrolls_the_highlighted_row_into_view() {
         "and back to the top"
     );
 }
+
+/// The overview's desktop menu from the keyboard: rows, a disabled row, and a confirming fly-out.
+#[test]
+fn the_keyboard_walks_a_menu_and_its_confirm_fly_out() {
+    // The fly-out is built with the loop handle, as on the compositor's own thread.
+    crate::utils::iced::mark_main_thread();
+    let event_loop = calloop::EventLoop::<State>::try_new().unwrap();
+    let mut seats = smithay::input::SeatState::<State>::new();
+    let seat = seats.new_seat("halo-menu-keys");
+    let output = Output::new(
+        "menu-keys".into(),
+        smithay::output::PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: smithay::output::Subpixel::Unknown,
+            make: "Test".into(),
+            model: "Test".into(),
+            serial_number: String::new(),
+        },
+    );
+    seat.user_data()
+        .insert_if_missing_threadsafe(|| crate::shell::ActiveOutput(Mutex::new(output)));
+
+    let picked = Arc::new(Mutex::new(Vec::new()));
+    let row = |label: &'static str| {
+        let picked = picked.clone();
+        Item::new(label, move |_| picked.lock().unwrap().push(label))
+    };
+    let mut menu = ContextMenu::new(vec![
+        row("Rename"),
+        row("New desktop"),
+        Item::Separator,
+        row("Close all").disabled(true),
+        Item::new_submenu("Delete", vec![row("Delete 2 windows"), row("Cancel")]),
+    ]);
+    menu.halo = true;
+    let iced = IcedElement::new(menu, (400, 200), event_loop.handle(), CompTheme::default());
+    let elements = Arc::new(Mutex::new(vec![Element {
+        iced,
+        position: (100, 200).into(),
+        pointer_entered: false,
+        touch_entered: None,
+    }]));
+    seat.user_data()
+        .insert_if_missing_threadsafe(SeatMenuGrabState::default);
+    seat.user_data()
+        .get::<SeatMenuGrabState>()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .replace(MenuGrabState {
+            elements: elements.clone(),
+            screen_space_relative: None,
+            scale: Arc::new(Mutex::new(1.0)),
+        });
+    assert!(halo_menu_open(&seat));
+
+    let key = |key| route_menu_key(&seat, key);
+    let rings = || {
+        elements
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|element| element.iced.with_program(ContextMenu::focus_ring))
+            .collect::<Vec<_>>()
+    };
+
+    key(MenuKey::First);
+    assert_eq!(
+        rings(),
+        [Some(0)],
+        "a menu the keyboard opened starts on Rename"
+    );
+    key(MenuKey::Step(true));
+    key(MenuKey::Step(true));
+    assert_eq!(
+        rings(),
+        [Some(4)],
+        "↓ skips the divider and the disabled Close all"
+    );
+    key(MenuKey::Step(true));
+    assert_eq!(rings(), [Some(0)], "↓ wraps to the top");
+    key(MenuKey::Step(false));
+    assert_eq!(rings(), [Some(4)], "↑ wraps to the bottom");
+    assert_eq!(key(MenuKey::Open), Some(false));
+    assert_eq!(
+        rings(),
+        [None, Some(0)],
+        "→ opens the confirm, on its first row"
+    );
+    key(MenuKey::Step(true));
+    assert_eq!(rings(), [None, Some(1)]);
+    assert_eq!(key(MenuKey::Back), Some(false));
+    assert_eq!(rings(), [Some(4)], "← goes back to Delete");
+    key(MenuKey::Press);
+    assert_eq!(rings(), [None, Some(0)], "Enter opens it too");
+    assert!(close_halo_flyout(&seat), "Escape closes the fly-out first");
+    assert_eq!(rings(), [Some(4)]);
+    assert!(!close_halo_flyout(&seat), "then Escape closes the menu");
+    assert!(picked.lock().unwrap().is_empty(), "walking picks nothing");
+
+    key(MenuKey::Open);
+    assert_eq!(
+        key(MenuKey::Press),
+        Some(true),
+        "Enter on the confirm chooses it, which closes the menu"
+    );
+    assert_eq!(*picked.lock().unwrap(), ["Delete 2 windows"]);
+}
+
+#[test]
+fn enter_picks_the_highlighted_row() {
+    crate::utils::iced::mark_main_thread();
+    let event_loop = calloop::EventLoop::<State>::try_new().unwrap();
+    let mut seats = smithay::input::SeatState::<State>::new();
+    let seat = seats.new_seat("halo-menu-enter");
+    let picked = Arc::new(Mutex::new(Vec::new()));
+    let row = |label: &'static str| {
+        let picked = picked.clone();
+        Item::new(label, move |_| picked.lock().unwrap().push(label))
+    };
+    let mut menu = ContextMenu::new(vec![row("Fullscreen"), row("Minimize")]);
+    menu.halo = true;
+    let iced = IcedElement::new(menu, (400, 200), event_loop.handle(), CompTheme::default());
+    seat.user_data()
+        .insert_if_missing_threadsafe(SeatMenuGrabState::default);
+    seat.user_data()
+        .get::<SeatMenuGrabState>()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .replace(MenuGrabState {
+            elements: Arc::new(Mutex::new(vec![Element {
+                iced,
+                position: (0, 0).into(),
+                pointer_entered: false,
+                touch_entered: None,
+            }])),
+            screen_space_relative: None,
+            scale: Arc::new(Mutex::new(1.0)),
+        });
+
+    route_menu_key(&seat, MenuKey::First);
+    assert_eq!(
+        route_menu_key(&seat, MenuKey::Open),
+        Some(false),
+        "→ on a plain row does nothing"
+    );
+    route_menu_key(&seat, MenuKey::Step(true));
+    assert_eq!(route_menu_key(&seat, MenuKey::Press), Some(true));
+    assert_eq!(*picked.lock().unwrap(), ["Minimize"]);
+}
