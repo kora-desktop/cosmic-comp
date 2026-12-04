@@ -26,6 +26,13 @@ struct Interface {
 #[zbus::interface(name = "inc.kora.Overview1")]
 impl Interface {
     /// Opens the overview on the active screen, or closes it where it shows.
+    /// Sent when the overview's "Workspace settings" is chosen, naming the workspace.
+    #[zbus(signal)]
+    async fn settings_requested(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        workspace: &str,
+    ) -> zbus::Result<()>;
+
     fn toggle(&self) -> zbus::fdo::Result<()> {
         self.cmd
             .lock()
@@ -33,6 +40,26 @@ impl Interface {
             .send(Command::Toggle)
             .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))
     }
+}
+
+/// Asks whoever shows workspace settings to open them for `workspace`.
+pub fn request_settings(workspace: String) {
+    let Some(conn) = CONNECTION.get().cloned() else {
+        warn!("No session bus; workspace settings not asked for");
+        return;
+    };
+    std::thread::spawn(move || {
+        let sent = futures_executor::block_on(conn.emit_signal(
+            None::<()>,
+            PATH,
+            NAME,
+            "SettingsRequested",
+            &(workspace,),
+        ));
+        if let Err(err) = sent {
+            warn!(?err, "Failed to ask for workspace settings");
+        }
+    });
 }
 
 /// Kept for the session: dropping it would give the name up.

@@ -61,6 +61,7 @@ fn arrows_start_on_the_first_window_then_walk_the_grid() {
         desktops: 3,
         current: 1,
         frames: &f,
+        names: &[],
     };
     let mut s = Interaction::default();
     assert_eq!(s.key(&Key::Right, nav), Outcome::Nothing);
@@ -88,6 +89,7 @@ fn tab_cycles_desktops_then_windows_and_wraps() {
         desktops: 2,
         current: 0,
         frames: &f,
+        names: &[],
     };
     let mut s = Interaction {
         focus: Some(Focus::Desktop(0)),
@@ -119,6 +121,7 @@ fn enter_acts_on_what_has_focus_and_escape_closes() {
         desktops: 3,
         current: 0,
         frames: &f,
+        names: &[],
     };
     let mut s = Interaction::default();
     assert_eq!(s.key(&Key::Activate, nav), Outcome::Nothing);
@@ -135,6 +138,7 @@ fn an_empty_desktop_starts_on_its_card() {
         desktops: 2,
         current: 1,
         frames: &[],
+        names: &[],
     };
     let mut s = Interaction::default();
     s.key(&Key::Down, nav);
@@ -152,7 +156,9 @@ fn keys_map_as_the_keyboard_and_pad_send_them() {
         Some(Key::Previous)
     );
     assert_eq!(Key::from_sym(Keysym::KP_Enter, false), Some(Key::Activate));
-    assert_eq!(Key::from_sym(Keysym::a, false), None);
+    assert_eq!(Key::from_sym(Keysym::a, false), Some(Key::Type('a')));
+    assert_eq!(Key::from_sym(Keysym::F10, true), Some(Key::Menu));
+    assert_eq!(Key::from_sym(Keysym::Shift_L, false), None);
 }
 
 #[test]
@@ -171,6 +177,70 @@ fn a_press_becomes_a_drag_only_past_the_slop() {
     // Coming back does not make it a click again.
     d.moved_to(from);
     assert!(d.moved);
+}
+
+#[test]
+fn f2_renames_the_focused_desktop_and_enter_keeps_the_name() {
+    let names = ["".to_owned(), "Work".to_owned()];
+    let nav = Nav {
+        desktops: 2,
+        current: 0,
+        frames: &[],
+        names: &names,
+    };
+    let mut s = Interaction {
+        focus: Some(Focus::Desktop(1)),
+        ..Interaction::default()
+    };
+    s.key(&Key::Rename, nav);
+    assert_eq!(s.renaming.as_ref().unwrap().text, "Work");
+    for key in [Key::Backspace, Key::Backspace, Key::Space, Key::Type('!')] {
+        s.key(&key, nav);
+    }
+    // Arrows and Escape belong to the name while it is typed.
+    assert_eq!(s.key(&Key::Left, nav), Outcome::Nothing);
+    assert_eq!(s.focus, Some(Focus::Desktop(1)));
+    assert_eq!(
+        s.key(&Key::Activate, nav),
+        Outcome::Rename(1, "Wo !".to_owned())
+    );
+    assert!(s.renaming.is_none());
+}
+
+#[test]
+fn escape_while_renaming_drops_the_name_but_keeps_the_overview() {
+    let nav = Nav {
+        desktops: 1,
+        current: 0,
+        frames: &[],
+        names: &[],
+    };
+    let mut s = Interaction {
+        focus: Some(Focus::Desktop(0)),
+        ..Interaction::default()
+    };
+    s.key(&Key::Rename, nav);
+    s.key(&Key::Type('x'), nav);
+    assert_eq!(s.key(&Key::Close, nav), Outcome::Nothing);
+    assert!(s.renaming.is_none());
+    assert_eq!(s.key(&Key::Close, nav), Outcome::Close);
+}
+
+#[test]
+fn the_menu_key_opens_the_menu_of_what_has_focus() {
+    let nav = Nav {
+        desktops: 1,
+        current: 0,
+        frames: &[],
+        names: &[],
+    };
+    let mut s = Interaction::default();
+    assert_eq!(s.key(&Key::Menu, nav), Outcome::Menu(None));
+    s.focus = Some(Focus::Desktop(0));
+    assert_eq!(
+        s.key(&Key::Menu, nav),
+        Outcome::Menu(Some(Focus::Desktop(0)))
+    );
 }
 
 fn display(name: &str, x: i32) -> Output {
