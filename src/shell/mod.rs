@@ -4085,6 +4085,20 @@ impl Shell {
             .and_then(|accent| self.theme.workspace_color(*accent))
     }
 
+    /// The Kora workspace on screen, named and marked as the bar shows it; None outside workspaces.
+    pub fn overview_workspace(&self) -> Option<overview::chrome::WorkspaceMark> {
+        let id = self.active_workspace.clone()?;
+        Some(overview::chrome::WorkspaceMark {
+            name: self
+                .active_workspace_name
+                .clone()
+                .unwrap_or_else(|| crate::fl!("overview-title")),
+            icon: self.active_workspace_icon.clone(),
+            color: self.desktop_wash(&id),
+            id,
+        })
+    }
+
     /// Start the banner and wash for the realm switch that just began, once the
     /// registry has said where it leads. Reduced motion shows neither.
     pub fn announce_realm_switch(&mut self, evlh: &LoopHandle<'static, State>) {

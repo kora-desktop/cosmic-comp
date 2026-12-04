@@ -127,7 +127,7 @@ fn the_strip_tells_each_desktop_and_who_has_focus() {
         target: Some(1),
         ..Interaction::default()
     };
-    let strip = strip(&places, Size::from(OUTPUT), &desktops, &state, &theme);
+    let strip = strip(&places, Size::from(OUTPUT), &desktops, None, &state, &theme);
     assert_eq!(strip.cards.len(), 2);
     let (main, second) = (&strip.cards[0], &strip.cards[1]);
     assert!(main.current && !main.focused && !main.target);
@@ -148,6 +148,7 @@ fn the_strip_draws_each_name_under_its_card() {
         &places,
         Size::from(OUTPUT),
         &desktops,
+        None,
         &Interaction::default(),
         &theme,
     );
@@ -177,7 +178,7 @@ fn renaming_draws_the_typed_name_in_place_of_the_old_one() {
         }),
         ..Interaction::default()
     };
-    let strip = strip(&places, Size::from(OUTPUT), &desktops, &state, &theme);
+    let strip = strip(&places, Size::from(OUTPUT), &desktops, None, &state, &theme);
     assert_eq!(strip.cards[1].renaming.as_deref(), Some("Research"));
     let drawn = texts(&Chrome::Strip(strip.clone()), &theme, strip.size);
     assert!(drawn.iter().any(|(text, _)| text == "Research"));
@@ -224,4 +225,33 @@ fn an_empty_desktop_says_so() {
     );
     assert!(grid.captions.is_empty());
     assert_eq!(grid.empty.as_deref(), Some("Desktop 2"));
+}
+
+#[test]
+fn the_strip_is_titled_with_its_workspace_as_the_bar_names_it() {
+    let theme = theme();
+    let desktops = desktops();
+    let places = laid_out(&theme, &desktops);
+    let workspace = WorkspaceMark {
+        id: "meridian".into(),
+        name: "Meridian".into(),
+        icon: None,
+        color: None,
+    };
+    let state = Interaction::default();
+    let strip = strip(
+        &places,
+        Size::from(OUTPUT),
+        &desktops,
+        Some(&workspace),
+        &state,
+        &theme,
+    );
+    assert_eq!(strip.title, "Meridian");
+    let size = strip.size;
+    let drawn = texts(&Chrome::Strip(strip), &theme, size);
+    assert!(
+        drawn.iter().any(|(text, _)| text.as_str() == "Meridian"),
+        "{drawn:?}"
+    );
 }

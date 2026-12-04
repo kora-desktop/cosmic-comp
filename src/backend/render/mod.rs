@@ -2324,7 +2324,14 @@ where
     })?;
 
     // Over everything else on the output, the bar included.
-    let shown = overview::elements(renderer, output, &theme, &set.workspaces, workspace);
+    let shown = overview::elements(
+        renderer,
+        output,
+        &theme,
+        &set.workspaces,
+        workspace,
+        shell.overview_workspace().as_ref(),
+    );
     elements.splice(0..0, shown);
 
     let ws_elapsed = ws_start.elapsed();
