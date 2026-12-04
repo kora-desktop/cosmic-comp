@@ -205,13 +205,25 @@ impl State {
         }
         let mut guard = self.common.workspace_state.update();
         let mut swapped = Vec::new();
+        let mut stayed = Vec::new();
         for (a, b) in pairs {
-            if shell.swap_desktops(&a, &b, &mut guard) {
+            if let Some((moving, stays)) = shell.own_desktop_moves_alone(&a, &b) {
+                let Some(group) = shell.workspaces().group_of(&stays) else {
+                    continue;
+                };
+                if shell.assign_desktop(&moving, &group, &mut guard) {
+                    swapped.extend([a, b]);
+                    stayed.push(stays);
+                }
+            } else if shell.swap_desktops(&a, &b, &mut guard) {
                 swapped.extend([a, b]);
             }
         }
-        requests.retain(|request| {
-            !matches!(request, Request::Assign { workspace, .. } if swapped.contains(workspace))
+        // Showing the desktop that stayed would cover the fullscreen window that just arrived.
+        requests.retain(|request| match request {
+            Request::Assign { workspace, .. } => !swapped.contains(workspace),
+            Request::Activate(handle) => !stayed.contains(handle),
+            _ => true,
         });
     }
 }
