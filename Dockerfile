@@ -33,6 +33,9 @@ RUN apt-get install -y \
   g++-aarch64-linux-gnu \
   libc6-dev-arm64-cross
 
+# Protocol tests connect a wayland-client, which loads libwayland-client at run time.
+RUN apt-get install -y libwayland-client0
+
 # Build libdisplay-info 0.3.0 from source as a STATIC archive for both arches, and
 # install ONLY the archive (no shared object). With no libdisplay-info.so present, the
 # linker embeds the archive into the cosmic-comp binary, which therefore carries NO

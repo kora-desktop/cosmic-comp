@@ -3164,6 +3164,8 @@ where
     /// whose client has already exited.
     Texture(TextureRenderElement<GlesTexture>),
     Game(crate::backend::render::game::GameFrameElement),
+    /// A desktop drawn into a client's surface (`kora_workspace_preview_v1`).
+    Preview(crate::backend::render::workspace_preview::PreviewElement<R>),
 }
 
 impl<R> Element for WorkspaceRenderElement<R>
@@ -3178,6 +3180,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.id(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.id(),
             WorkspaceRenderElement::Window(elem) => elem.id(),
+            WorkspaceRenderElement::Preview(elem) => elem.id(),
             WorkspaceRenderElement::Texture(elem) => elem.id(),
             WorkspaceRenderElement::Game(elem) => elem.id(),
         }
@@ -3190,6 +3193,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.current_commit(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.current_commit(),
             WorkspaceRenderElement::Window(elem) => elem.current_commit(),
+            WorkspaceRenderElement::Preview(elem) => elem.current_commit(),
             WorkspaceRenderElement::Texture(elem) => elem.current_commit(),
             WorkspaceRenderElement::Game(elem) => elem.current_commit(),
         }
@@ -3202,6 +3206,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.src(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.src(),
             WorkspaceRenderElement::Window(elem) => elem.src(),
+            WorkspaceRenderElement::Preview(elem) => elem.src(),
             WorkspaceRenderElement::Texture(elem) => elem.src(),
             WorkspaceRenderElement::Game(elem) => elem.src(),
         }
@@ -3214,6 +3219,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.geometry(scale),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.geometry(scale),
             WorkspaceRenderElement::Window(elem) => elem.geometry(scale),
+            WorkspaceRenderElement::Preview(elem) => elem.geometry(scale),
             WorkspaceRenderElement::Texture(elem) => elem.geometry(scale),
             WorkspaceRenderElement::Game(elem) => elem.geometry(scale),
         }
@@ -3226,6 +3232,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.location(scale),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.location(scale),
             WorkspaceRenderElement::Window(elem) => elem.location(scale),
+            WorkspaceRenderElement::Preview(elem) => elem.location(scale),
             WorkspaceRenderElement::Texture(elem) => elem.location(scale),
             WorkspaceRenderElement::Game(elem) => elem.location(scale),
         }
@@ -3238,6 +3245,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.transform(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.transform(),
             WorkspaceRenderElement::Window(elem) => elem.transform(),
+            WorkspaceRenderElement::Preview(elem) => elem.transform(),
             WorkspaceRenderElement::Texture(elem) => elem.transform(),
             WorkspaceRenderElement::Game(elem) => elem.transform(),
         }
@@ -3254,6 +3262,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.damage_since(scale, commit),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.damage_since(scale, commit),
             WorkspaceRenderElement::Window(elem) => elem.damage_since(scale, commit),
+            WorkspaceRenderElement::Preview(elem) => elem.damage_since(scale, commit),
             WorkspaceRenderElement::Texture(elem) => elem.damage_since(scale, commit),
             WorkspaceRenderElement::Game(elem) => elem.damage_since(scale, commit),
         }
@@ -3266,6 +3275,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.opaque_regions(scale),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.opaque_regions(scale),
             WorkspaceRenderElement::Window(elem) => elem.opaque_regions(scale),
+            WorkspaceRenderElement::Preview(elem) => elem.opaque_regions(scale),
             WorkspaceRenderElement::Texture(elem) => elem.opaque_regions(scale),
             WorkspaceRenderElement::Game(elem) => elem.opaque_regions(scale),
         }
@@ -3278,6 +3288,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.alpha(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.alpha(),
             WorkspaceRenderElement::Window(elem) => elem.alpha(),
+            WorkspaceRenderElement::Preview(elem) => elem.alpha(),
             WorkspaceRenderElement::Texture(elem) => elem.alpha(),
             WorkspaceRenderElement::Game(elem) => elem.alpha(),
         }
@@ -3290,6 +3301,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.kind(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.kind(),
             WorkspaceRenderElement::Window(elem) => elem.kind(),
+            WorkspaceRenderElement::Preview(elem) => elem.kind(),
             WorkspaceRenderElement::Texture(elem) => elem.kind(),
             WorkspaceRenderElement::Game(elem) => elem.kind(),
         }
@@ -3302,6 +3314,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.is_framebuffer_effect(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.is_framebuffer_effect(),
             WorkspaceRenderElement::Window(elem) => elem.is_framebuffer_effect(),
+            WorkspaceRenderElement::Preview(elem) => elem.is_framebuffer_effect(),
             WorkspaceRenderElement::Texture(elem) => elem.is_framebuffer_effect(),
             WorkspaceRenderElement::Game(elem) => elem.is_framebuffer_effect(),
         }
@@ -3338,6 +3351,9 @@ where
             WorkspaceRenderElement::Window(elem) => {
                 elem.draw(frame, src, dst, damage, opaque_regions, cache)
             }
+            WorkspaceRenderElement::Preview(elem) => {
+                elem.draw(frame, src, dst, damage, opaque_regions, cache)
+            }
             WorkspaceRenderElement::Game(elem) => RenderElement::<GlowRenderer>::draw(
                 elem,
                 R::glow_frame_mut(frame),
@@ -3371,6 +3387,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.underlying_storage(renderer),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.underlying_storage(renderer),
             WorkspaceRenderElement::Window(elem) => elem.underlying_storage(renderer),
+            WorkspaceRenderElement::Preview(elem) => elem.underlying_storage(renderer),
             WorkspaceRenderElement::Game(_) => None,
             WorkspaceRenderElement::Texture(elem) => {
                 elem.underlying_storage(renderer.glow_renderer_mut())
@@ -3399,6 +3416,9 @@ where
                 elem.capture_framebuffer(frame, src, dst, cache)
             }
             WorkspaceRenderElement::Window(elem) => {
+                elem.capture_framebuffer(frame, src, dst, cache)
+            }
+            WorkspaceRenderElement::Preview(elem) => {
                 elem.capture_framebuffer(frame, src, dst, cache)
             }
             WorkspaceRenderElement::Game(_) => Ok(()),
