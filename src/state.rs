@@ -15,7 +15,7 @@ use crate::{
     wayland::{
         handlers::{
             data_device::get_dnd_icon,
-            image_copy_capture::{ParkedWorkspaceCaptures, SessionHolder},
+            image_copy_capture::{ParkedCaptures, SessionHolder},
             layer_surface_dismiss::DismissControllerRegistry,
         },
         protocols::{
@@ -441,7 +441,7 @@ pub struct Common {
     pub output_capture_source_state: OutputCaptureSourceState,
     pub toplevel_capture_source_state: ToplevelCaptureSourceState,
     pub image_copy_capture_state: ImageCopyCaptureState,
-    pub parked_workspace_captures: ParkedWorkspaceCaptures,
+    pub parked_captures: ParkedCaptures,
     pub virtual_outputs: crate::backend::virtual_output::VirtualOutputs,
     pub surface_embed_state: SurfaceEmbedManagerState,
     /// Pending PID-based embed requests waiting for matching toplevels
@@ -1079,7 +1079,7 @@ impl State {
                 output_capture_source_state,
                 toplevel_capture_source_state,
                 image_copy_capture_state,
-                parked_workspace_captures: ParkedWorkspaceCaptures::default(),
+                parked_captures: ParkedCaptures::default(),
                 virtual_outputs: Default::default(),
                 surface_embed_state,
                 pending_pid_embeds: std::collections::HashMap::new(),
@@ -1531,7 +1531,8 @@ impl Common {
         for space in shell.workspaces().spaces() {
             let owner = Some(space.output().clone());
             if let Some(fs) = space.get_fullscreen(shell.seats.last_active()) {
-                fs.surface.with_surfaces(owned_processor(None, owner.clone()));
+                fs.surface
+                    .with_surfaces(owned_processor(None, owner.clone()));
             }
             space.mapped().for_each(|mapped| {
                 for (window, _) in mapped.windows() {

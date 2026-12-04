@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{borrow::Borrow, collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    borrow::Borrow,
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use calloop::{
     LoopHandle, RegistrationToken,
@@ -37,7 +42,7 @@ use smithay::{
 
 use crate::{
     shell::{CosmicSurface, CursorGeometry, Shell},
-    state::{BackendData, State},
+    state::{BackendData, Common, State},
     utils::prelude::{
         OutputExt, PointExt, PointGlobalExt, PointLocalExt, RectExt, RectLocalExt, SeatExt,
     },
@@ -104,7 +109,7 @@ impl ImageCopyCaptureHandler for State {
             }
             ImageCaptureSourceKind::Toplevel(window) => {
                 if let Some(window) = window.upgrade() {
-                    constraints_for_toplevel(&window, &mut self.backend)
+                    constraints_for_toplevel(&window, capture_size_hint(source), &mut self.backend)
                 } else {
                     None
                 }
@@ -186,7 +191,9 @@ impl ImageCopyCaptureHandler for State {
                     return;
                 }
 
-                let size = toplevel.geometry().size.to_physical(1);
+                let size = toplevel_capture_size(&toplevel, capture_size_hint(&session.source()))
+                    .to_logical(1, Transform::Normal)
+                    .to_physical(1);
                 session.user_data().insert_if_missing_threadsafe(|| {
                     Mutex::new(SessionUserData::new(OutputDamageTracker::new(
                         size,
@@ -353,7 +360,7 @@ impl ImageCopyCaptureHandler for State {
 
     fn frame_aborted(&mut self, frame: FrameRef) {
         crate::display_grants::frame_aborted(self, &frame);
-        self.common.parked_workspace_captures.remove_frame(&frame);
+        self.common.parked_captures.remove_frame(&frame);
         let shell = self.common.shell.read();
         for mut output in shell.outputs().cloned() {
             output.remove_frame(&frame);
@@ -368,9 +375,7 @@ impl ImageCopyCaptureHandler for State {
                 }
             }
             ImageCaptureSourceKind::Workspace(handle) => {
-                self.common
-                    .parked_workspace_captures
-                    .remove_session(&session);
+                self.common.parked_captures.remove_session(&session);
                 if let Some(workspace) = self
                     .common
                     .shell
@@ -515,43 +520,49 @@ pub fn workspace_damage_tracker(
 
 /// At most this often is a held capture looked at again: previews are live
 /// at up to thirty frames a second.
-const LIVE_CAPTURE_TICK: Duration = Duration::from_millis(33);
+pub const LIVE_CAPTURE_TICK: Duration = Duration::from_millis(33);
 
-/// Workspace captures waiting for their desktop to change. A capture of an
-/// unchanged desktop is held rather than answered with the same picture, and
+/// Captures waiting for their desktop or window to change. A capture of an
+/// unchanged preview is held rather than answered with the same picture, and
 /// a tick looks in on the held ones while there are any; nothing is drawn or
-/// copied for a desktop that stays as it was.
+/// copied for a preview that stays as it was.
 #[derive(Debug, Default)]
-pub struct ParkedWorkspaceCaptures {
+pub struct ParkedCaptures {
     frames: Vec<ParkedCapture>,
     tick: Option<RegistrationToken>,
+}
+
+#[derive(Debug)]
+pub enum ParkedTarget {
+    Workspace(WorkspaceHandle),
+    Toplevel(CosmicSurface),
 }
 
 #[derive(Debug)]
 struct ParkedCapture {
     session: SessionRef,
     frame: Frame,
-    handle: WorkspaceHandle,
+    target: ParkedTarget,
 }
 
-impl ParkedWorkspaceCaptures {
+impl ParkedCaptures {
     pub fn park(
         &mut self,
         session: SessionRef,
         frame: Frame,
-        handle: WorkspaceHandle,
+        target: ParkedTarget,
         loop_handle: &LoopHandle<'static, State>,
     ) {
         self.frames.push(ParkedCapture {
             session,
             frame,
-            handle,
+            target,
         });
         if self.tick.is_none() {
             self.tick = loop_handle
                 .insert_source(Timer::from_duration(LIVE_CAPTURE_TICK), |_, _, state| {
-                    retry_parked_workspace_captures(state);
-                    let parked = &mut state.common.parked_workspace_captures;
+                    retry_parked_captures(state);
+                    let parked = &mut state.common.parked_captures;
                     if parked.frames.is_empty() {
                         parked.tick = None;
                         TimeoutAction::Drop
@@ -572,17 +583,57 @@ impl ParkedWorkspaceCaptures {
     }
 }
 
-/// Draw every held capture whose desktop changed; the rest are held again.
-fn retry_parked_workspace_captures(state: &mut State) {
-    let parked = std::mem::take(&mut state.common.parked_workspace_captures.frames);
+/// Draw every held capture whose source changed; the rest are held again.
+fn retry_parked_captures(state: &mut State) {
+    let parked = std::mem::take(&mut state.common.parked_captures.frames);
     for ParkedCapture {
         session,
         frame,
-        handle,
+        target,
     } in parked
     {
-        render_workspace_to_buffer(state, &session, frame, handle);
+        match target {
+            ParkedTarget::Workspace(handle) => {
+                render_workspace_to_buffer(state, &session, frame, handle)
+            }
+            ParkedTarget::Toplevel(toplevel) => {
+                render_window_to_buffer(state, &session, frame, &toplevel)
+            }
+        }
     }
+}
+
+/// How soon a watched window may be asked to draw again: once per live tick,
+/// with room for the tick's timer firing a little early.
+const ASK_SPACING: Duration = Duration::from_millis(LIVE_CAPTURE_TICK.as_millis() as u64 / 2);
+
+fn asks_to_draw(last_asked: Option<Instant>, now: Instant) -> bool {
+    last_asked.is_none_or(|at| now.saturating_duration_since(at) >= ASK_SPACING)
+}
+
+/// Asks a window whose preview waits for a newer picture to draw one. A window
+/// behind the overview gets no frame callbacks from any output, and a client
+/// that draws only when asked would leave its preview frozen.
+pub fn ask_to_draw(common: &Common, session: &SessionRef, toplevel: &CosmicSurface) {
+    let Some(data) = session.user_data().get::<SessionData>() else {
+        return;
+    };
+    let now = Instant::now();
+    {
+        let mut data = data.lock().unwrap();
+        if !asks_to_draw(data.last_asked, now) {
+            return;
+        }
+        data.last_asked = Some(now);
+    }
+    let shell = common.shell.read();
+    // Any output does: the callback goes out as an overdue one, not a scanout one.
+    let Some(output) = shell.outputs().next() else {
+        return;
+    };
+    toplevel.send_frame(output, common.clock.now(), Some(Duration::ZERO), |_, _| {
+        None
+    });
 }
 
 /// Stop every capture session bound to a toplevel that is going away, so that
@@ -596,11 +647,22 @@ pub fn stop_sessions_for_toplevel(surface: &mut CosmicSurface) {
     }
 }
 
+/// The buffer size of a window's captures: its own, or fitted within `hint` so a
+/// preview kept live costs a preview's worth per frame.
+pub fn toplevel_capture_size(
+    surface: &CosmicSurface,
+    hint: Option<Size<i32, BufferCoords>>,
+) -> Size<i32, BufferCoords> {
+    let size = surface.geometry().size.to_buffer(1, Transform::Normal);
+    hint.map_or(size, |bounds| fit_within(size, bounds))
+}
+
 fn constraints_for_toplevel(
     surface: &CosmicSurface,
+    hint: Option<Size<i32, BufferCoords>>,
     backend: &mut BackendData,
 ) -> Option<BufferConstraints> {
-    let size = surface.geometry().size.to_buffer(1, Transform::Normal);
+    let size = toplevel_capture_size(surface, hint);
     let wl_surface = surface.wl_surface()?;
 
     let mut renderer = backend
@@ -662,4 +724,26 @@ fn constraints_for_renderer(
     }
 
     constraints
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LIVE_CAPTURE_TICK, asks_to_draw};
+    use std::time::{Duration, Instant};
+
+    /// A clock window behind the overview froze its preview: nothing asked it to draw.
+    #[test]
+    fn a_waiting_preview_asks_its_window_once_per_tick() {
+        let start = Instant::now();
+        assert!(asks_to_draw(None, start), "the first wait asks");
+        assert!(
+            !asks_to_draw(Some(start), start + Duration::from_millis(1)),
+            "a frame held again in the same tick does not ask twice"
+        );
+        let early_tick = start + LIVE_CAPTURE_TICK - Duration::from_millis(5);
+        assert!(
+            asks_to_draw(Some(start), early_tick),
+            "a tick firing early still asks"
+        );
+    }
 }
