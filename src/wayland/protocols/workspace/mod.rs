@@ -119,6 +119,13 @@ pub struct WorkspaceHandle {
     id: usize,
 }
 
+#[cfg(test)]
+impl WorkspaceHandle {
+    pub(crate) fn for_tests(id: usize) -> Self {
+        WorkspaceHandle { id }
+    }
+}
+
 pub trait WorkspaceHandler
 where
     Self: GlobalDispatch<ExtWorkspaceManagerV1, WorkspaceGlobalData>
