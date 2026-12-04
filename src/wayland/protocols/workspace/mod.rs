@@ -674,3 +674,6 @@ macro_rules! delegate_workspace {
     };
 }
 pub(crate) use delegate_workspace;
+
+#[cfg(test)]
+mod group_move_tests;
