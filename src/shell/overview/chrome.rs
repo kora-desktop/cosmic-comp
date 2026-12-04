@@ -8,7 +8,7 @@
 use iced_core::{Alignment, Background, Border, Color, Length, Padding};
 use iced_widget::{Space, Stack, column, container, row, text::Wrapping};
 use icetron_p::icetron_themes::{AppIdentityId, TextRole, icons};
-use icetron_p::prelude::{icon_svg, styled_text};
+use icetron_p::prelude::{EntityMark, icon_svg, styled_text, workspace_icon};
 use smithay::utils::{Logical, Point};
 
 use super::layout::{Layout, Metrics, Rect};
@@ -79,11 +79,22 @@ pub struct Card {
     pub marks: Vec<(Rect, Badge)>,
 }
 
+/// The Kora workspace the desktops belong to, as the workspace registry lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceMark {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+    pub color: Option<Color>,
+}
+
 /// The strip's glass and what is on it, in strip coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Strip {
     pub size: (f64, f64),
     pub title: String,
+    /// Leads the title, as on the bar's workspace pill.
+    pub mark: Option<WorkspaceMark>,
     pub hint: String,
     pub cards: Vec<Card>,
 }
@@ -146,6 +157,15 @@ fn border_emphasis(theme: &CompTheme) -> f32 {
     theme.border_width_hairline() * 4.0
 }
 
+/// The width of a card's border: thicker on the desktop a dragged window would land on.
+pub fn card_border(theme: &CompTheme, target: bool) -> f32 {
+    if target {
+        border_default(theme) + border_emphasis(theme)
+    } else {
+        border_default(theme)
+    }
+}
+
 /// `content` at `rect` inside a stack that fills its parent. Rects left of or
 /// above the parent's origin are not drawn.
 fn at<'a>(rect: Rect, content: impl Into<CompElement<'a, Message>>) -> CompElement<'a, Message> {
@@ -198,32 +218,40 @@ fn strip_view<'a>(strip: &'a Strip, theme: &'a CompTheme) -> CompElement<'a, Mes
         .width(Length::Fixed(w as f32))
         .height(Length::Fixed(h as f32));
 
-    let header = row![
-        column![
-            line(
-                strip.title.clone(),
-                TextRole::Label,
-                theme.text_primary(),
-                theme
-            ),
-            line(
-                strip.hint.clone(),
-                TextRole::Caption,
-                theme.text_secondary(),
-                theme
-            ),
-        ]
-        .width(Length::Fill),
-        icon_svg(icons::X, theme.ui_size_icon_3xs(), theme.text_secondary()),
-    ]
-    .spacing(theme.spacing_2())
-    .align_y(Alignment::Center)
-    .padding(Padding {
-        top: theme.spacing_2(),
-        right: theme.spacing_3(),
-        bottom: theme.spacing_2(),
-        left: theme.spacing_3(),
-    });
+    let mut header = row![].spacing(theme.spacing_2()).align_y(Alignment::Center);
+    if let Some(w) = &strip.mark {
+        let icon = workspace_icon(&w.id, w.icon.as_deref()).icon;
+        header = header.push(EntityMark::workspace(w.color, Some(icon)).view(&**theme));
+    }
+    let header = header
+        .push(
+            column![
+                line(
+                    strip.title.clone(),
+                    TextRole::Label,
+                    theme.text_primary(),
+                    theme
+                ),
+                line(
+                    strip.hint.clone(),
+                    TextRole::Caption,
+                    theme.text_secondary(),
+                    theme
+                ),
+            ]
+            .width(Length::Fill),
+        )
+        .push(icon_svg(
+            icons::X,
+            theme.ui_size_icon_3xs(),
+            theme.text_secondary(),
+        ))
+        .padding(Padding {
+            top: theme.spacing_2(),
+            right: theme.spacing_3(),
+            bottom: theme.spacing_2(),
+            left: theme.spacing_3(),
+        });
     let band = m.header - f64::from(theme.border_width_hairline());
     layers = layers.push(at(Rect::new((0.0, 0.0).into(), (w, band).into()), header));
     let divider = theme.modal_divider();
@@ -256,16 +284,14 @@ fn strip_view<'a>(strip: &'a Strip, theme: &'a CompTheme) -> CompElement<'a, Mes
                 ),
             ));
         }
-        let (color, width) = if card.target {
-            (
-                theme.os_accent(),
-                border_default(theme) + border_emphasis(theme),
-            )
+        let color = if card.target {
+            theme.os_accent()
         } else if card.current {
-            (theme.text_secondary(), border_default(theme))
+            theme.text_secondary()
         } else {
-            (theme.border(), border_default(theme))
+            theme.border()
         };
+        let width = card_border(theme, card.target);
         layers = layers.push(at(card.rect, outline(color, width, radius)));
         if card.focused {
             // The kit's keyboard focus ring: the accent just outside the picture.
@@ -488,6 +514,7 @@ pub fn strip(
     layout: &Layout,
     output: smithay::utils::Size<f64, Logical>,
     desktops: &[DesktopInfo],
+    workspace: Option<&WorkspaceMark>,
     state: &super::Interaction,
     theme: &CompTheme,
 ) -> Strip {
@@ -519,7 +546,9 @@ pub fn strip(
         .collect();
     Strip {
         size: (layout.strip.size.w, layout.strip.size.h),
-        title: crate::fl!("overview-title"),
+        // Outside Kora workspaces there is no name to give.
+        title: workspace.map_or_else(|| crate::fl!("overview-title"), |w| w.name.clone()),
+        mark: workspace.cloned(),
         hint: match state.selected_title.as_deref() {
             Some(title) => crate::fl!("overview-move-hint", title = title),
             None => crate::fl!("overview-hint"),

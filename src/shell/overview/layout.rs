@@ -90,18 +90,11 @@ pub fn layout(
     sizes: &[Size<f64, Logical>],
     m: &Metrics,
 ) -> Layout {
-    let n = desktops as f64;
-    let content = n * m.preview.w + (n - 1.0).max(0.0) * m.card_gap;
-    let width = (content + m.padding * 2.0)
-        .min(output.w - m.padding * 2.0)
-        .max(0.0);
+    // Across the screen with the cards from its left, as the panel's overview draws it.
+    let width = (output.w - m.padding * 2.0).max(0.0);
     let height = m.header + m.padding * 2.0 + m.preview.h + m.footer;
-    let strip = Rect::new(
-        ((output.w - width) / 2.0, m.padding).into(),
-        (width, height).into(),
-    );
-    // A strip too narrow for its cards starts at its left edge; the rest scroll.
-    let first = strip.loc.x + m.padding + ((width - m.padding * 2.0 - content) / 2.0).max(0.0);
+    let strip = Rect::new((m.padding, m.padding).into(), (width, height).into());
+    let first = strip.loc.x + m.padding;
     let cards = (0..desktops)
         .map(|i| {
             Rect::new(
@@ -339,12 +332,13 @@ mod tests {
     }
 
     #[test]
-    fn the_strip_is_centred_over_the_grid() {
+    fn the_strip_spans_the_screen_with_its_cards_from_the_left() {
         let m = metrics();
         let out = layout(size(1920.0, 1080.0), 3, &[size(1280.0, 800.0)], &m);
         assert_eq!(out.cards.len(), 3);
-        let centre = out.strip.loc.x + out.strip.size.w / 2.0;
-        assert!((centre - 960.0).abs() < 1e-6);
+        assert_eq!(out.strip.loc.x, m.padding);
+        assert_eq!(out.strip.size.w, 1920.0 - m.padding * 2.0);
+        assert_eq!(out.cards[0].loc.x, out.strip.loc.x + m.padding);
         for card in &out.cards {
             assert!(inside(*card, out.strip));
         }
