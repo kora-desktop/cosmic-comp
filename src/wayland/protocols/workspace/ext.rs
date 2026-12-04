@@ -424,6 +424,8 @@ where
         }
         group.workspace_enter(&instance);
         handle_state.group = Some(group.clone());
+        // A swap leaves both groups' counts as they were; without `done` clients keep the old map.
+        changed = true;
     }
 
     if handle_state.name != workspace.name {
