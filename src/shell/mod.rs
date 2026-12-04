@@ -3584,13 +3584,15 @@ impl Shell {
     pub fn update_suspended(&self) {
         for (realm, workspaces) in &self.realms {
             let realm_shown = *realm == self.active_realm;
-            for set in workspaces.sets.values() {
+            for (output, set) in &workspaces.sets {
                 for mapped in set.sticky_layer.mapped() {
                     suspend_mapped(mapped, !realm_shown);
                 }
                 set.minimized_windows.iter().for_each(suspend_minimized);
+                // The overview pictures every desktop of its output.
+                let pictured = overview::keeps_awake(output);
                 for (i, workspace) in set.workspaces.iter().enumerate() {
-                    let hidden = !realm_shown || i != set.active;
+                    let hidden = !realm_shown || (i != set.active && !pictured);
                     for mapped in workspace.mapped() {
                         suspend_mapped(mapped, hidden);
                     }

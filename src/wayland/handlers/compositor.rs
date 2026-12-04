@@ -326,6 +326,10 @@ impl CompositorHandler for State {
         if let Some(output) = shell.visible_output_for_surface(surface) {
             self.backend.schedule_render(output);
         }
+        // and on outputs whose overview pictures it on a desktop off screen
+        for output in crate::shell::overview::shown::outputs_showing(&shell, surface) {
+            self.backend.schedule_render(&output);
+        }
         // A drag icon redrawn under a resting pointer shows without waiting for motion.
         for seat in shell.seats.iter() {
             if get_dnd_icon(seat).is_some_and(|icon| &icon.surface == surface) {
