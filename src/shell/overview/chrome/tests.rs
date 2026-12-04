@@ -125,8 +125,7 @@ fn the_strip_tells_each_desktop_and_who_has_focus() {
     let state = Interaction {
         focus: Some(Focus::Desktop(1)),
         target: Some(1),
-        renaming: None,
-        selected_title: None,
+        ..Interaction::default()
     };
     let strip = strip(&places, Size::from(OUTPUT), &desktops, &state, &theme);
     assert_eq!(strip.cards.len(), 2);

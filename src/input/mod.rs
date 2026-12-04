@@ -1044,6 +1044,14 @@ impl State {
                 let serial = SERIAL_COUNTER.next_serial();
                 let button = event.button_code();
 
+                // The overview takes every press on its output.
+                if event.state() == ButtonState::Pressed
+                    && self.overview_press(&seat, button, serial)
+                {
+                    seat.supressed_buttons().add(button);
+                    return;
+                }
+
                 let mut pass_event = !seat.supressed_buttons().remove(button);
                 if event.state() == ButtonState::Pressed {
                     crate::wayland::handlers::kora_capture_clicks::report_press(
@@ -2687,6 +2695,33 @@ impl State {
         }
 
         std::mem::drop(shell);
+
+        // The overview takes plain keys while it shows; shortcuts with Super, Ctrl or Alt go on.
+        if !is_grabbed
+            && event.state() == KeyState::Pressed
+            && !modifiers.logo
+            && !modifiers.ctrl
+            && !modifiers.alt
+            && crate::shell::overview::is_shown(&seat.active_output())
+            && !handle.modified_sym().is_modifier_key()
+        {
+            seat.supressed_keys().add(&handle, None);
+            let sym = handle.modified_sym();
+            // Acted on after the keyboard is released: activating a window refocuses it.
+            return FilterResult::Intercept(
+                crate::shell::overview::input::Key::from_sym(sym, modifiers.shift).map(|key| {
+                    (
+                        Action::Private(PrivateAction::Overview(key)),
+                        shortcuts::Binding {
+                            modifiers: shortcuts::Modifiers::default(),
+                            keycode: None,
+                            key: Some(sym),
+                            description: None,
+                        },
+                    )
+                }),
+            );
+        }
 
         // cancel grabs
         if is_grabbed

@@ -112,6 +112,10 @@ impl State {
                 }
             }
 
+            Action::Private(PrivateAction::Overview(key)) => {
+                self.overview_key(seat, &key);
+            }
+
             Action::Private(PrivateAction::PerfReport) => {
                 self.capture_perf_report();
             }
