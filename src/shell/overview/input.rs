@@ -24,8 +24,8 @@ use super::{
 };
 use crate::{
     shell::{
-        CosmicMapped, SeatExt, Shell, WorkspaceDelta, focus::target::KeyboardFocusTarget,
-        focus::target::PointerFocusTarget,
+        CosmicMapped, SeatExt, Shell, WorkspaceDelta, Workspaces,
+        focus::target::KeyboardFocusTarget, focus::target::PointerFocusTarget,
     },
     state::State,
     utils::prelude::*,
@@ -300,8 +300,14 @@ pub struct Scene {
 
 impl Scene {
     pub fn of(shell: &Shell, output: &Output) -> Option<Self> {
-        let spaces: Vec<_> = shell.workspaces().spaces_for_output(output).collect();
-        let active = shell.active_space(output)?;
+        let metrics = Metrics::from_theme(&**shell.theme());
+        Self::in_realm(shell.workspaces(), output, metrics)
+    }
+
+    /// Each output keeps its own desktops and its own one on screen.
+    fn in_realm(workspaces: &Workspaces, output: &Output, metrics: Metrics) -> Option<Self> {
+        let spaces: Vec<_> = workspaces.spaces_for_output(output).collect();
+        let (_, active) = workspaces.active(output)?;
         let current = spaces.iter().position(|s| s.handle == active.handle)?;
         let placed: Vec<_> = active
             .mapped()
@@ -311,7 +317,6 @@ impl Scene {
             .iter()
             .map(|(_, g)| g.size.as_logical().to_f64())
             .collect();
-        let metrics = Metrics::from_theme(&**shell.theme());
         let size = output.geometry().size.as_logical().to_f64();
         Some(Self {
             layout: layout::layout(size, spaces.len(), &sizes, &metrics),
