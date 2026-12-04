@@ -5419,9 +5419,9 @@ impl Shell {
         Some(desktop)
     }
 
-    /// Keeps the session's quick access `window` sized to the whole height of `output`,
-    /// the game's, without a header: when it maps, and again after the output's mode or
-    /// scale changes or a layout pass clamps it to the desktop's zone.
+    /// Keeps the session's quick access `window` at the right edge of `output`, the game's,
+    /// its whole height and without a header: when it maps, and again after the output's
+    /// mode or scale changes or a layout pass clamps it to the desktop's zone.
     pub fn fit_quick_access(&mut self, window: &CosmicSurface, output: &Output) {
         let size = crate::dbus::game_mode::quick_access_size(window.geometry().size.w, output);
         for workspace in self.workspaces_mut().spaces_mut() {
@@ -5436,13 +5436,14 @@ impl Shell {
             let Some(geometry) = workspace.floating_layer.element_geometry(&mapped) else {
                 return;
             };
-            if geometry.size == size.as_local() && !mapped.has_ssd() {
+            let position = crate::dbus::game_mode::quick_access_position(size.w, output);
+            if geometry.size == size.as_local() && geometry.loc == position && !mapped.has_ssd() {
                 return;
             }
             window.force_client_side_decorations();
             workspace
                 .floating_layer
-                .map_internal(mapped, Some(geometry.loc), Some(size), None);
+                .map_internal(mapped, Some(position), Some(size), None);
             return;
         }
     }
@@ -10643,9 +10644,10 @@ impl Shell {
                 window.force_client_side_decorations();
                 let size =
                     crate::dbus::game_mode::quick_access_size(window.geometry().size.w, &output);
+                let position = crate::dbus::game_mode::quick_access_position(size.w, &output);
                 workspace.floating_layer.map_internal(
                     mapped.clone(),
-                    initial_position,
+                    Some(position),
                     Some(size),
                     None,
                 );
