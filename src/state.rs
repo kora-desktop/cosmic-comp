@@ -52,6 +52,7 @@ use crate::{
             toplevel_info::ToplevelInfoState,
             toplevel_management::{ManagementCapabilities, ToplevelManagementState},
             workspace::{WorkspaceState, WorkspaceUpdateGuard},
+            workspace_preview::WorkspacePreviewState,
             workspace_transition::WorkspaceTransitionState,
         },
     },
@@ -409,6 +410,7 @@ pub struct Common {
     pub realm_state: RealmState,
     pub toplevel_identity_state: IdentityState,
     pub capture_size_state: CaptureSizeState,
+    pub workspace_preview_state: WorkspacePreviewState,
     pub capture_clicks_state: CaptureClicksState,
     /// Lets a client leave its own surfaces out of screen captures.
     pub capture_exclusion_state: CaptureExclusionState,
@@ -865,6 +867,8 @@ impl State {
         let realm_state = RealmState::new::<Self>(dh);
         let toplevel_identity_state = IdentityState::new::<Self>(dh);
         let capture_size_state = CaptureSizeState::new::<Self>(dh);
+        let workspace_preview_state =
+            WorkspacePreviewState::new::<Self, _>(dh, client_not_sandboxed);
         let capture_clicks_state = CaptureClicksState::new::<Self, _>(dh, client_not_sandboxed);
         let capture_exclusion_state =
             CaptureExclusionState::new::<Self, _>(dh, client_not_sandboxed);
@@ -1055,6 +1059,7 @@ impl State {
                 realm_state,
                 toplevel_identity_state,
                 capture_size_state,
+                workspace_preview_state,
                 capture_clicks_state,
                 capture_exclusion_state,
                 workspace_transition_state,
@@ -2014,6 +2019,29 @@ impl Common {
                 send_frames_surface_tree(&wl_surface, output, time, THROTTLE, should_send);
             }
         });
+
+        // Windows of desktops previewed here keep drawing, at most 60 times a second.
+        for space in crate::backend::render::workspace_preview::previewed_on(&shell, output) {
+            if shell
+                .active_space(output)
+                .is_some_and(|a| a.handle == space.handle)
+            {
+                continue;
+            }
+            for fs in space.get_fullscreen_surfaces() {
+                fs.surface
+                    .send_frame(output, time, SCREENCOPY_THROTTLE, |_, _| {
+                        Some(output.clone())
+                    });
+            }
+            space.mapped().for_each(|mapped| {
+                for (window, _) in mapped.windows() {
+                    window.send_frame(output, time, SCREENCOPY_THROTTLE, |_, _| {
+                        Some(output.clone())
+                    });
+                }
+            });
+        }
 
         let map = smithay::desktop::layer_map_for_output(output);
         for layer_surface in map.layers() {
