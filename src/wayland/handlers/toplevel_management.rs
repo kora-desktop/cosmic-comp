@@ -42,6 +42,11 @@ impl ToplevelManagementHandler for State {
             window,
             &self.common.event_loop_handle,
         );
+        // A click in a panel on another screen brings an app on its own fullscreen desktop there.
+        let asking_seat = seat.clone().unwrap_or(shell.seats.last_active().clone());
+        if let Some(to) = clicked_shell_output(&shell, &asking_seat) {
+            shell.bring_own_desktop_to(window, &to, &mut self.common.workspace_state.update());
+        }
         for output in shell.outputs().cloned().collect::<Vec<_>>().iter() {
             let maybe = shell
                 .workspaces()
@@ -413,6 +418,21 @@ pub fn minimize_rectangle(output: &Output, window: &CosmicSurface) -> Rectangle<
             )
         })
         .as_local()
+}
+
+/// The screen whose panel or dock the pointer is on. The request names no screen, and the
+/// pointer is still on the chrome that was clicked.
+fn clicked_shell_output(shell: &Shell, seat: &Seat<State>) -> Option<Output> {
+    let focus = seat.get_pointer()?.current_focus()?;
+    let surface = focus.wl_surface()?;
+    shell
+        .outputs()
+        .find(|output| {
+            layer_map_for_output(output)
+                .layer_for_surface(&surface, WindowSurfaceType::ALL)
+                .is_some()
+        })
+        .cloned()
 }
 
 delegate_toplevel_management!(State);
