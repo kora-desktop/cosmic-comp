@@ -87,3 +87,15 @@ fn a_dragged_window_lands_whole_inside_the_card() {
         assert!((middle - (card.loc.y + card.size.h / 2.0)).abs() < 1e-6);
     }
 }
+
+/// Closing is the opening run backwards: the strip, captions and dim fade, while
+/// every window but a dragged one stays whole from its grid place to its own.
+#[test]
+fn windows_stay_whole_while_it_closes() {
+    for step in 0..=20 {
+        let t = 1.0 - f64::from(step) / 20.0;
+        assert_eq!(grid_alpha(false), 1.0, "a window faded at t = {t}");
+        assert!(caption_alpha(t) <= t as f32 + f32::EPSILON);
+    }
+    assert!(grid_alpha(true) < 1.0, "the dragged one shows where it was");
+}

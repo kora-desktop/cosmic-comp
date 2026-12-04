@@ -220,6 +220,11 @@ fn card_picture<R>(
     }
 }
 
+/// A window in the grid is whole on the way out and back; only one being dragged dims.
+fn grid_alpha(dragged: bool) -> f32 {
+    if dragged { 0.4 } else { 1.0 }
+}
+
 /// The captions show once the windows have nearly arrived.
 fn caption_alpha(t: f64) -> f32 {
     ((t - 0.8) / 0.2).clamp(0.0, 1.0) as f32
@@ -277,12 +282,7 @@ where
     R::TextureId: Send + Clone + 'static,
     CosmicMappedRenderElement<R>: RenderElement<R>,
 {
-    let duration = if theme.reduced_motion {
-        std::time::Duration::ZERO
-    } else {
-        theme.motion.overview
-    };
-    let Some(t) = overview::with(output, |o| o.progress(Instant::now(), duration)) else {
+    let Some(t) = overview::with(output, |o| o.progress(Instant::now())) else {
         return Vec::new();
     };
     let t = f64::from(theme.motion.overview_ease(t as f32));
@@ -290,7 +290,7 @@ where
     let size: Size<f64, Logical> = output.geometry().size.as_logical().to_f64();
     let metrics = Metrics::from_theme(&**theme);
 
-    let windows = shown::windows(current);
+    let windows = shown::in_grid(output, current);
     let sizes: Vec<_> = windows
         .iter()
         .map(|(_, geo)| geo.size.as_logical().to_f64())
@@ -316,10 +316,16 @@ where
     let mut out = Vec::new();
     let mut strip_chrome = Vec::new();
     if let Some(elements) = &elements {
-        let current_info = infos.iter().find(|d| d.current);
-        if let Some(current_info) = current_info {
-            let grid =
-                chrome::Chrome::Grid(chrome::grid(&places, size, current_info, &interaction));
+        if let Some(current_info) = infos.iter().find(|d| d.current) {
+            // Captions follow the windows' grid places, not their stacking.
+            let in_grid = DesktopInfo {
+                windows: windows
+                    .iter()
+                    .map(|(window, geo)| (geo.as_logical().to_f64(), window.badge()))
+                    .collect(),
+                ..current_info.clone()
+            };
+            let grid = chrome::Chrome::Grid(chrome::grid(&places, size, &in_grid, &interaction));
             show(
                 renderer,
                 &elements.grid,
@@ -408,12 +414,18 @@ where
             &mut |e| ghost.push(e),
         );
     }
-    for (index, ((window, geo), place)) in windows.iter().zip(&places.windows).enumerate() {
-        let alpha = if dragged.is_some_and(|d| d.window == index) {
-            0.4
-        } else {
-            1.0
-        };
+    // Drawn as they stack, topmost first, each from its own place in the grid.
+    let stacking = shown::windows(current);
+    let mut drawn: Vec<usize> = (0..windows.len().min(places.windows.len())).collect();
+    drawn.sort_by_key(|&i| {
+        stacking
+            .iter()
+            .position(|(w, _)| *w == windows[i].0)
+            .unwrap_or(usize::MAX)
+    });
+    for index in drawn {
+        let ((window, geo), place) = (&windows[index], &places.windows[index]);
+        let alpha = grid_alpha(dragged.is_some_and(|d| d.window == index));
         let from = geo.loc.as_logical().to_f64();
         let scale = place.frame.size.w / f64::from(geo.size.w.max(1));
         let at = Point::from((

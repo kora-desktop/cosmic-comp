@@ -7,10 +7,11 @@ use smithay::{
     input::{
         Seat,
         pointer::{
-            AxisFrame, ButtonEvent, Focus as GrabFocus, GestureHoldBeginEvent, GestureHoldEndEvent,
-            GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
-            GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData,
-            MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
+            AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, Focus as GrabFocus,
+            GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
+            GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+            GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData, MotionEvent, PointerGrab,
+            PointerInnerHandle, RelativeMotionEvent,
         },
     },
     output::Output,
@@ -23,6 +24,7 @@ use super::{
     layout::{self, Layout, Metrics, Rect},
 };
 use crate::{
+    backend::render::cursor::CursorState,
     shell::{SeatExt, Shell, WorkspaceDelta, Workspaces, focus::target::PointerFocusTarget},
     state::State,
     utils::prelude::*,
@@ -306,7 +308,7 @@ impl Scene {
         let spaces: Vec<_> = workspaces.spaces_for_output(output).collect();
         let (_, active) = workspaces.active(output)?;
         let current = spaces.iter().position(|s| s.handle == active.handle)?;
-        let placed = super::shown::windows(active);
+        let placed = super::shown::in_grid(output, active);
         let sizes: Vec<Size<f64, Logical>> = placed
             .iter()
             .map(|(_, g)| g.size.as_logical().to_f64())
@@ -336,6 +338,30 @@ impl Scene {
 
 fn local(output: &Output, location: Point<f64, Logical>) -> Point<f64, Logical> {
     location.as_global().to_local(output).as_logical()
+}
+
+/// What the pointer lights over the overview: a window, a desktop or the close mark,
+/// which it acts on when pressed, and nothing over the glass or the dim.
+pub fn hovered(hit: Hit) -> Option<Hit> {
+    match hit {
+        Hit::Close | Hit::Desktop(_) | Hit::Window(_) => Some(hit),
+        Hit::Strip | Hit::Empty => None,
+    }
+}
+
+/// The hand over what `hover` lights, else the default arrow.
+pub fn show_cursor(seat: &Seat<State>, hover: Option<Hit>) {
+    let icon = hover.map(|_| CursorIcon::Pointer);
+    if let Some(cursor) = seat.user_data().get::<CursorState>() {
+        let mut cursor = cursor.lock().unwrap();
+        match icon {
+            Some(icon) => cursor.set_shape(icon),
+            None => cursor.unset_shape(),
+        }
+    }
+    seat.set_cursor_image_status(
+        icon.map_or_else(CursorImageStatus::default_named, CursorImageStatus::Named),
+    );
 }
 
 impl State {
@@ -409,6 +435,26 @@ impl State {
                 let at = super::menu::anchor(scene, target);
                 self.overview_menu(seat, output, scene, target, at, None);
             }
+        }
+    }
+
+    /// Follows the pointer over the overview on the seat's output: lights what it is
+    /// over and shows the hand there. Grabs (a drag, a menu) keep their own cursor.
+    pub fn overview_hover(&mut self, seat: &Seat<State>) {
+        let output = seat.active_output();
+        let pointer = seat.get_pointer().unwrap();
+        if pointer.is_grabbed() || !super::is_shown(&output) {
+            return;
+        }
+        let at = local(&output, pointer.current_location());
+        let hover = Scene::of(&self.common.shell.read(), &output)
+            .and_then(|scene| hovered(hit(&scene.layout, &scene.metrics, at)));
+        let changed = super::with(&output, |o| {
+            std::mem::replace(&mut o.interaction.hover, hover) != hover
+        });
+        if changed {
+            show_cursor(seat, hover);
+            self.backend.schedule_render(&output);
         }
     }
 

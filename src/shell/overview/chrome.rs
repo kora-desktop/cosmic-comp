@@ -73,6 +73,8 @@ pub struct Card {
     pub focused: bool,
     /// A dragged window would land here.
     pub target: bool,
+    /// The pointer is over it.
+    pub hovered: bool,
     /// The name being typed, while it is renamed.
     pub renaming: Option<String>,
     /// App marks, centred on their windows' places in the picture.
@@ -97,6 +99,8 @@ pub struct Strip {
     pub mark: Option<WorkspaceMark>,
     pub hint: String,
     pub cards: Vec<Card>,
+    /// The pointer is over the close mark.
+    pub close_hovered: bool,
 }
 
 /// A window's caption under its picture, in output coordinates.
@@ -106,6 +110,8 @@ pub struct Caption {
     pub band: Rect,
     pub badge: Badge,
     pub selected: bool,
+    /// The pointer is over it.
+    pub hovered: bool,
 }
 
 /// The captions over the grid, or the empty desktop's note, over the whole output.
@@ -182,6 +188,22 @@ fn at<'a>(rect: Rect, content: impl Into<CompElement<'a, Message>>) -> CompEleme
     .into()
 }
 
+/// A filled rounded shape, as a ghost control's hover.
+fn wash<'a>(color: Color, radius: f32) -> CompElement<'a, Message> {
+    container(Space::new())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border {
+                radius: radius.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
 fn outline<'a>(color: Color, width: f32, radius: f32) -> CompElement<'a, Message> {
     container(Space::new())
         .width(Length::Fill)
@@ -244,7 +266,11 @@ fn strip_view<'a>(strip: &'a Strip, theme: &'a CompTheme) -> CompElement<'a, Mes
         .push(icon_svg(
             icons::X,
             theme.ui_size_icon_3xs(),
-            theme.text_secondary(),
+            if strip.close_hovered {
+                theme.text_primary()
+            } else {
+                theme.text_secondary()
+            },
         ))
         .padding(Padding {
             top: theme.spacing_2(),
@@ -253,6 +279,16 @@ fn strip_view<'a>(strip: &'a Strip, theme: &'a CompTheme) -> CompElement<'a, Mes
             left: theme.spacing_3(),
         });
     let band = m.header - f64::from(theme.border_width_hairline());
+    if strip.close_hovered {
+        // The ghost icon button's hover, centred on the mark.
+        let side = f64::from(theme.btn_height_sm());
+        let x = w - f64::from(theme.spacing_3()) - f64::from(theme.ui_size_icon_3xs()) / 2.0;
+        let square = Rect::new(
+            (x - side / 2.0, (band - side) / 2.0).into(),
+            (side, side).into(),
+        );
+        layers = layers.push(at(square, wash(theme.overlay_4(), theme.radius_sm())));
+    }
     layers = layers.push(at(Rect::new((0.0, 0.0).into(), (w, band).into()), header));
     let divider = theme.modal_divider();
     layers = layers.push(at(
@@ -284,10 +320,15 @@ fn strip_view<'a>(strip: &'a Strip, theme: &'a CompTheme) -> CompElement<'a, Mes
                 ),
             ));
         }
+        if card.hovered && !card.target {
+            layers = layers.push(at(card.rect, wash(theme.overlay_4(), radius)));
+        }
         let color = if card.target {
             theme.os_accent()
         } else if card.current {
             theme.text_secondary()
+        } else if card.hovered {
+            theme.border_hover()
         } else {
             theme.border()
         };
@@ -400,6 +441,15 @@ fn grid_view<'a>(grid: &'a Grid, theme: &'a CompTheme) -> CompElement<'a, Messag
         .width(Length::Fixed(w as f32))
         .height(Length::Fixed(h as f32));
     for caption in &grid.captions {
+        // The kit's ghost hover: a light wash and the hover border.
+        if caption.hovered {
+            let radius = theme.radii_md();
+            layers = layers.push(at(caption.frame, wash(theme.overlay_4(), radius)));
+            layers = layers.push(at(
+                caption.frame,
+                outline(theme.border_hover(), border_default(theme), radius),
+            ));
+        }
         if caption.selected {
             let radius = theme.radii_md();
             layers = layers.push(at(
@@ -535,6 +585,7 @@ pub fn strip(
                 current: desktop.current,
                 focused: state.focus == Some(super::Focus::Desktop(index)),
                 target: state.target == Some(index),
+                hovered: state.hover == Some(super::input::Hit::Desktop(index)),
                 renaming: state
                     .renaming
                     .as_ref()
@@ -554,6 +605,7 @@ pub fn strip(
             None => crate::fl!("overview-hint"),
         },
         cards,
+        close_hovered: state.hover == Some(super::input::Hit::Close),
     }
 }
 
@@ -625,6 +677,7 @@ pub fn grid(
                 band: place.caption,
                 badge: badge.clone(),
                 selected: state.focus == Some(super::Focus::Window(index)),
+                hovered: state.hover == Some(super::input::Hit::Window(index)),
             })
             .collect(),
         empty: current.windows.is_empty().then(|| current.name.clone()),

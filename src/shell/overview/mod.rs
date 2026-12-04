@@ -20,7 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smithay::{backend::renderer::element::Id, output::Output};
+use smithay::{
+    backend::renderer::element::Id, output::Output, reexports::wayland_server::backend::ObjectId,
+};
 
 use crate::{state::State, utils::iced::IcedElement};
 
@@ -91,6 +93,8 @@ pub struct Interaction {
     pub selected_title: Option<String>,
     /// A window pressed in the grid, maybe being dragged.
     pub drag: Option<input::Drag>,
+    /// What the pointer is over, drawn lit, with the hand.
+    pub hover: Option<input::Hit>,
 }
 
 /// The strip's and the grid's chrome on one output.
@@ -103,30 +107,36 @@ pub struct ChromeElements {
 #[derive(Debug)]
 pub struct Overview {
     phase: Phase,
+    /// The length of the run under way.
+    duration: Duration,
     pub shapes: Shapes,
     pub interaction: Interaction,
     pub chrome: Option<ChromeElements>,
+    /// Windows in the order the overview first saw them, which keeps their grid places.
+    pub seen: Vec<ObjectId>,
 }
 
 impl Default for Overview {
     fn default() -> Self {
         Self {
             phase: Phase::Closed,
+            duration: Duration::ZERO,
             shapes: Shapes::default(),
             interaction: Interaction::default(),
             chrome: None,
+            seen: Vec::new(),
         }
     }
 }
 
 impl Overview {
     /// How far open it is, 0 to 1, without the easing.
-    fn value(&self, now: Instant, duration: Duration) -> f64 {
+    fn value(&self, now: Instant) -> f64 {
         let run = |at: Instant| {
-            if duration.is_zero() {
+            if self.duration.is_zero() {
                 1.0
             } else {
-                now.saturating_duration_since(at).as_secs_f64() / duration.as_secs_f64()
+                now.saturating_duration_since(at).as_secs_f64() / self.duration.as_secs_f64()
             }
         };
         match self.phase {
@@ -140,18 +150,20 @@ impl Overview {
     /// Opens, or turns a closing round from where it is.
     pub fn open(&mut self, now: Instant, duration: Duration) {
         if matches!(self.phase, Phase::Closed | Phase::Closing { .. }) {
-            let from = self.value(now, duration);
+            let from = self.value(now);
             self.phase = Phase::Opening { from, at: now };
-            self.settle(now, duration);
+            self.duration = duration;
+            self.settle(now);
         }
     }
 
     /// Closes, or turns an opening round from where it is.
     pub fn close(&mut self, now: Instant, duration: Duration) {
         if matches!(self.phase, Phase::Open | Phase::Opening { .. }) {
-            let from = self.value(now, duration);
+            let from = self.value(now);
             self.phase = Phase::Closing { from, at: now };
-            self.settle(now, duration);
+            self.duration = duration;
+            self.settle(now);
         }
     }
 
@@ -168,8 +180,9 @@ impl Overview {
         matches!(self.phase, Phase::Opening { .. } | Phase::Closing { .. })
     }
 
-    fn settle(&mut self, now: Instant, duration: Duration) {
-        let value = self.value(now, duration);
+    /// Ends a run that has reached its end by `now`.
+    pub fn settle(&mut self, now: Instant) {
+        let value = self.value(now);
         match self.phase {
             Phase::Opening { .. } if value >= 1.0 => self.phase = Phase::Open,
             Phase::Closing { .. } if value <= 0.0 => self.phase = Phase::Closed,
@@ -178,9 +191,11 @@ impl Overview {
     }
 
     /// How far open it is at `now`, 0 to 1 and not eased; `None` once closed.
-    pub fn progress(&mut self, now: Instant, duration: Duration) -> Option<f64> {
-        self.settle(now, duration);
-        self.is_shown().then(|| self.value(now, duration))
+    ///
+    /// Drawing never ends a run: a frame that hid the windows because it showed
+    /// must draw it, at rest where they are if the run is over.
+    pub fn progress(&self, now: Instant) -> Option<f64> {
+        self.is_shown().then(|| self.value(now))
     }
 }
 
@@ -219,11 +234,16 @@ pub fn with<T>(output: &Output, f: impl FnOnce(&mut Overview) -> T) -> T {
     f(&mut overview)
 }
 
+/// Whether it shows at this instant: a run that has reached its end is over.
 pub fn is_shown(output: &Output) -> bool {
     output
         .user_data()
         .get::<Mutex<Overview>>()
-        .is_some_and(|o| o.lock().unwrap().is_shown())
+        .is_some_and(|o| {
+            let mut o = o.lock().unwrap();
+            o.settle(Instant::now());
+            o.is_shown()
+        })
 }
 
 /// Open or opening on `output`: its desktops off screen stay awake, since it
@@ -239,7 +259,11 @@ pub fn is_animating(output: &Output) -> bool {
     output
         .user_data()
         .get::<Mutex<Overview>>()
-        .is_some_and(|o| o.lock().unwrap().is_animating())
+        .is_some_and(|o| {
+            let mut o = o.lock().unwrap();
+            o.settle(Instant::now());
+            o.is_animating()
+        })
 }
 
 impl State {
@@ -253,15 +277,20 @@ impl State {
             theme.motion.overview
         };
         let outputs: Vec<Output> = shell.outputs().cloned().collect();
-        let active = shell.seats.last_active_checked().map(|seat| {
+        let seat = shell.seats.last_active_checked().cloned();
+        let active = seat.as_ref().map(|seat| {
             use crate::shell::SeatExt;
             seat.active_output()
         });
         drop(shell);
         let now = Instant::now();
-        if outputs.iter().any(|o| with(o, |s| s.is_opening())) {
+        let opened = !outputs.iter().any(|o| with(o, |s| s.is_opening()));
+        if !opened {
             for output in &outputs {
-                with(output, |s| s.close(now, duration));
+                with(output, |s| {
+                    s.interaction.hover = None;
+                    s.close(now, duration);
+                });
             }
         } else if let Some(active) = &active {
             let theme = self.common.shell.read().theme().clone();
@@ -271,8 +300,17 @@ impl State {
                     s.chrome = Some(ChromeElements::new(active, handle, theme));
                 }
                 s.interaction = Interaction::default();
+                s.seen.clear();
                 s.open(now, duration);
             });
+        }
+        // The arrow either way: the overview lights what the pointer moves onto, and
+        // once it is gone what is under the pointer sets its own on the next move.
+        if let Some(seat) = &seat {
+            input::show_cursor(seat, None);
+            if opened {
+                self.overview_hover(seat);
+            }
         }
         // Desktops off screen wake while it pictures them, and rest once it closes.
         self.common.shell.read().update_suspended();
@@ -292,12 +330,13 @@ mod tests {
     fn opens_over_its_duration_then_stays_open() {
         let t0 = Instant::now();
         let mut o = Overview::default();
-        assert_eq!(o.progress(t0, RUN), None);
+        assert_eq!(o.progress(t0), None);
         o.open(t0, RUN);
-        assert_eq!(o.progress(t0, RUN), Some(0.0));
-        let half = o.progress(t0 + RUN / 2, RUN).unwrap();
+        assert_eq!(o.progress(t0), Some(0.0));
+        let half = o.progress(t0 + RUN / 2).unwrap();
         assert!((half - 0.5).abs() < 1e-6);
-        assert_eq!(o.progress(t0 + RUN, RUN), Some(1.0));
+        assert_eq!(o.progress(t0 + RUN), Some(1.0));
+        o.settle(t0 + RUN);
         assert!(!o.is_animating());
     }
 
@@ -308,10 +347,31 @@ mod tests {
         o.open(t0, RUN);
         let turn = t0 + RUN * 2 / 3;
         o.close(turn, RUN);
-        let at = o.progress(turn, RUN).unwrap();
+        let at = o.progress(turn).unwrap();
         assert!((at - 2.0 / 3.0).abs() < 1e-6, "{at}");
-        assert_eq!(o.progress(turn + RUN, RUN), None);
+        o.settle(turn + RUN);
+        assert_eq!(o.progress(turn + RUN), None);
         assert!(!o.is_shown());
+    }
+
+    /// The frame that hides the windows because the overview shows draws them
+    /// itself, even when the run ends between the two: a blank frame was left on
+    /// screen until something else drew.
+    #[test]
+    fn every_frame_that_hides_the_windows_draws_them() {
+        let t0 = Instant::now();
+        let mut o = Overview::default();
+        o.open(t0, Duration::ZERO);
+        o.close(t0, RUN);
+        for ms in (0..=320).step_by(20) {
+            let checked = t0 + Duration::from_millis(ms);
+            o.settle(checked);
+            if o.is_shown() {
+                let drawn = checked + Duration::from_millis(5);
+                assert!(o.progress(drawn).is_some(), "nothing drawn at {ms} ms");
+            }
+        }
+        assert!(!o.is_shown(), "closed once its run is over");
     }
 
     #[test]
@@ -319,8 +379,8 @@ mod tests {
         let t0 = Instant::now();
         let mut o = Overview::default();
         o.open(t0, Duration::ZERO);
-        assert_eq!(o.progress(t0, Duration::ZERO), Some(1.0));
+        assert_eq!(o.progress(t0), Some(1.0));
         o.close(t0, Duration::ZERO);
-        assert_eq!(o.progress(t0, Duration::ZERO), None);
+        assert_eq!(o.progress(t0), None);
     }
 }

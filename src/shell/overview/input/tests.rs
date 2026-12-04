@@ -318,3 +318,37 @@ fn each_output_shows_its_own_current_desktop() {
     assert_eq!(on_built_in.desktops[on_built_in.current], main);
     assert!(!on_built_in.desktops.iter().any(|d| ext.contains(d)));
 }
+
+/// Over a window, a desktop or the close mark the pointer is the hand and that
+/// thing lights; over the glass or the dim it is the arrow and nothing lights.
+#[test]
+fn the_hand_shows_over_what_a_press_acts_on() {
+    use std::sync::Mutex;
+
+    use smithay::input::SeatState;
+
+    let mut seats = SeatState::<State>::new();
+    let seat = seats.new_seat("overview-hover-test");
+    seat.user_data()
+        .insert_if_missing_threadsafe(|| Mutex::new(CursorImageStatus::default_named()));
+    seat.user_data()
+        .insert_if_missing_threadsafe(CursorState::default);
+    let pointer = CursorImageStatus::Named(CursorIcon::Pointer);
+    for (hit, lit) in [
+        (Hit::Window(2), true),
+        (Hit::Desktop(0), true),
+        (Hit::Close, true),
+        (Hit::Strip, false),
+        (Hit::Empty, false),
+    ] {
+        let hover = hovered(hit);
+        assert_eq!(hover.is_some(), lit, "{hit:?}");
+        show_cursor(&seat, hover);
+        assert_eq!(seat.cursor_image_status() == pointer, lit, "{hit:?}");
+    }
+    show_cursor(&seat, None);
+    assert_eq!(
+        seat.cursor_image_status(),
+        CursorImageStatus::default_named()
+    );
+}
