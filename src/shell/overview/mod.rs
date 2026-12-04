@@ -9,6 +9,7 @@
 //! shell's lock. While it shows, the output counts as having the overview open
 //! (`quirks::workspace_overview_is_open`), which hides the windows themselves.
 
+pub mod chrome;
 pub mod layout;
 
 use std::{
@@ -18,7 +19,7 @@ use std::{
 
 use smithay::{backend::renderer::element::Id, output::Output};
 
-use crate::state::State;
+use crate::{state::State, utils::iced::IcedElement};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Phase {
@@ -62,10 +63,44 @@ impl Shapes {
     }
 }
 
+/// What the keyboard stands on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Desktop(usize),
+    Window(usize),
+}
+
+/// A desktop's name being typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rename {
+    pub desktop: usize,
+    pub text: String,
+}
+
+/// Where input has the overview: focus, a drop target, a rename.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Interaction {
+    pub focus: Option<Focus>,
+    /// The desktop a dragged window would land on.
+    pub target: Option<usize>,
+    pub renaming: Option<Rename>,
+    /// The title of the window picked to move, for the strip's hint.
+    pub selected_title: Option<String>,
+}
+
+/// The strip's and the grid's chrome on one output.
+#[derive(Debug, Clone)]
+pub struct ChromeElements {
+    pub strip: IcedElement<chrome::Chrome>,
+    pub grid: IcedElement<chrome::Chrome>,
+}
+
 #[derive(Debug)]
 pub struct Overview {
     phase: Phase,
     pub shapes: Shapes,
+    pub interaction: Interaction,
+    pub chrome: Option<ChromeElements>,
 }
 
 impl Default for Overview {
@@ -73,6 +108,8 @@ impl Default for Overview {
         Self {
             phase: Phase::Closed,
             shapes: Shapes::default(),
+            interaction: Interaction::default(),
+            chrome: None,
         }
     }
 }
@@ -142,6 +179,33 @@ impl Overview {
     }
 }
 
+impl ChromeElements {
+    fn new(
+        output: &Output,
+        handle: smithay::reexports::calloop::LoopHandle<'static, State>,
+        theme: crate::comp_theme::CompTheme,
+    ) -> Self {
+        use smithay::desktop::space::SpaceElement;
+        let empty = || {
+            chrome::Chrome::Grid(chrome::Grid {
+                size: (1.0, 1.0),
+                area: layout::Rect::default(),
+                captions: Vec::new(),
+                empty: None,
+            })
+        };
+        let make = || {
+            let element = IcedElement::new(empty(), (1, 1), handle.clone(), theme.clone());
+            element.output_enter(output, element.bbox());
+            element
+        };
+        Self {
+            strip: make(),
+            grid: make(),
+        }
+    }
+}
+
 /// Runs `f` on `output`'s overview.
 pub fn with<T>(output: &Output, f: impl FnOnce(&mut Overview) -> T) -> T {
     let data = output.user_data();
@@ -186,7 +250,15 @@ impl State {
                 with(output, |s| s.close(now, duration));
             }
         } else if let Some(active) = &active {
-            with(active, |s| s.open(now, duration));
+            let theme = self.common.shell.read().theme().clone();
+            let handle = self.common.event_loop_handle.clone();
+            with(active, |s| {
+                if s.chrome.is_none() {
+                    s.chrome = Some(ChromeElements::new(active, handle, theme));
+                }
+                s.interaction = Interaction::default();
+                s.open(now, duration);
+            });
         }
         for output in &outputs {
             self.backend.schedule_render(output);

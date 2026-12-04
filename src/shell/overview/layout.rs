@@ -35,7 +35,7 @@ pub struct Metrics {
     pub card_gap: f64,
     /// Around the strip's glass, and inside it around the cards.
     pub padding: f64,
-    /// The strip's header band: the workspace's name over its desktops.
+    /// The strip's header band: its title and hint, then a hairline.
     pub header: f64,
     /// Under each preview: its name and window count.
     pub footer: f64,
@@ -53,6 +53,7 @@ impl Metrics {
             card_gap: f64::from(theme.spacing_3()),
             padding: f64::from(theme.spacing_3()),
             header: line(TextRole::Label)
+                + line(TextRole::Caption)
                 + f64::from(theme.spacing_2()) * 2.0
                 + f64::from(theme.border_width_hairline()),
             footer: f64::from(theme.spacing_1()) + f64::from(theme.spacing_10()),

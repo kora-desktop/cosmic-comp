@@ -876,6 +876,11 @@ impl CosmicWindowInternal {
 }
 
 impl CosmicWindow {
+    /// What the overview names and marks this window with.
+    pub fn badge(&self) -> crate::shell::overview::chrome::Badge {
+        self.0.with_program(|p| p.badge())
+    }
+
     /// SSD header height for this window, derived from its theme.
     pub fn ssd_height(&self) -> i32 {
         self.0.with_program(|p| p.ssd_height())
@@ -2297,6 +2302,56 @@ impl Decorations<CosmicWindowInternal, Message> for DefaultDecorations {
 }
 
 impl CosmicWindowInternal {
+    /// The icon the header shows for this window.
+    fn app_icon(&self) -> Option<super::header_bar::AppIcon> {
+        // Pass the application icon if resolved. A client-set toplevel icon
+        // (xdg-toplevel-icon) takes priority over the app_id-based icon —
+        // except when the matched .desktop forces one. Chromium app windows
+        // set the page favicon on every toplevel, which would otherwise always
+        // beat the packaged icon a `ForcedIcon` entry explicitly asked for.
+        let win = self;
+        let forced_icon = win
+            .desktop_override
+            .lock()
+            .unwrap()
+            .1
+            .as_ref()
+            .is_some_and(|o| o.forced_icon.is_some());
+        if forced_icon {
+            win.cached_icon.lock().unwrap().1.clone()
+        } else {
+            win.client_icon
+                .lock()
+                .unwrap()
+                .1
+                .clone()
+                .or_else(|| win.cached_icon.lock().unwrap().1.clone())
+        }
+    }
+
+    /// What the overview names and marks this window with.
+    fn badge(&self) -> crate::shell::overview::chrome::Badge {
+        let title = {
+            let ovr = self.desktop_override.lock().unwrap();
+            ovr.1
+                .as_ref()
+                .and_then(|o| o.forced_title.clone())
+                .unwrap_or_else(|| self.last_title.lock().unwrap().clone())
+        };
+        let app = self
+            .desktop_app
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|app| app.name.clone());
+        crate::shell::overview::chrome::Badge {
+            title,
+            app,
+            icon: self.app_icon(),
+            identity: icetron_p::icetron_themes::AppIdentityId::from_app_id(&self.window.app_id()),
+        }
+    }
+
     /// The window's header as the decorations draw it, before a theme is chosen.
     fn halo_header<'b>(&self) -> super::header_bar::HeaderBar<'b, Message> {
         let win = self;
@@ -2415,29 +2470,7 @@ impl CosmicWindowInternal {
             );
         }
 
-        // Pass the application icon if resolved. A client-set toplevel icon
-        // (xdg-toplevel-icon) takes priority over the app_id-based icon —
-        // except when the matched .desktop forces one. Chromium app windows
-        // set the page favicon on every toplevel, which would otherwise always
-        // beat the packaged icon a `ForcedIcon` entry explicitly asked for.
-        let forced_icon = win
-            .desktop_override
-            .lock()
-            .unwrap()
-            .1
-            .as_ref()
-            .is_some_and(|o| o.forced_icon.is_some());
-        let icon = if forced_icon {
-            win.cached_icon.lock().unwrap().1.clone()
-        } else {
-            win.client_icon
-                .lock()
-                .unwrap()
-                .1
-                .clone()
-                .or_else(|| win.cached_icon.lock().unwrap().1.clone())
-        };
-        if let Some(icon) = icon {
+        if let Some(icon) = win.app_icon() {
             header = header.app_icon(icon);
         }
 
