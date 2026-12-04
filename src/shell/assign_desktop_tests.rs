@@ -296,3 +296,171 @@ fn a_game_s_session_follows_its_desktop_to_the_other_output() {
         );
     });
 }
+
+/// Play fullscreen on its own desktop on the built-in screen, moved to the external one: its
+/// home goes with it, or leaving fullscreen took Play back to the screen it left.
+#[test]
+fn a_moved_fullscreen_desktop_takes_a_home_where_it_lands() {
+    two_outputs(2, |sets, state| {
+        sets[0].active = 1;
+        let (home, play) = (sets[0].workspaces[0].handle, sets[0].workspaces[1].handle);
+        let shown_there = sets[1].workspaces[0].handle;
+        let group = sets[1].group;
+        assert!(assign_desktop(
+            sets,
+            WorkspaceMode::OutputBound,
+            &play,
+            &group,
+            &mut state.update(),
+        ));
+        let mut homes = [(play, home)];
+        assert!(rehome_moved_desktops(sets, &[play], &mut homes).is_empty());
+        assert_eq!(homes, [(play, shown_there)]);
+        assert_eq!(sets[1].workspaces[1].handle, play);
+        assert_eq!(sets[1].workspaces[1].output(), sets.get_index(1).unwrap().0);
+        assert!(sets[0].active < sets[0].workspaces.len());
+    });
+}
+
+/// A game's own desktop swapped onto the screen showing the external's first desktop: its
+/// home is the desktop after it there, and the session names the screen it went to.
+#[test]
+fn a_swapped_game_desktop_takes_a_home_and_its_session_follows() {
+    two_outputs(2, |sets, state| {
+        sets[0].active = 1;
+        sets[1].active = 0;
+        let edp = sets.get_index(0).unwrap().0.clone();
+        let hdmi = sets.get_index(1).unwrap().0.clone();
+        let (home, game) = (sets[0].workspaces[0].handle, sets[0].workspaces[1].handle);
+        let (shown, after) = (sets[1].workspaces[0].handle, sets[1].workspaces[1].handle);
+        let mut session = GameMode {
+            active: true,
+            app_id: Some(4242),
+            workspace: Some(game),
+            output: Some(edp.clone()),
+            session_output: Some(edp.name()),
+            ..Default::default()
+        };
+        assert!(swap_desktops(
+            sets,
+            WorkspaceMode::OutputBound,
+            &game,
+            &shown,
+            &mut state.update(),
+        ));
+        let mut homes = [(game, home)];
+        assert!(rehome_moved_desktops(sets, &[game, shown], &mut homes).is_empty());
+        assert_eq!(homes, [(game, after)]);
+        assert_eq!(
+            sets[1].workspaces[sets[1].active].handle, game,
+            "still on screen"
+        );
+
+        let holder = sets
+            .iter()
+            .find(|(_, set)| set.workspaces.iter().any(|w| w.handle == game))
+            .map(|(output, _)| output);
+        assert!(session.follow_desktop_to(holder));
+        assert_eq!(session.output.as_ref(), Some(&hdmi));
+        assert_eq!(session.session_output, Some(hdmi.name()));
+    });
+}
+
+/// Landing beside another window's own desktop, it shares that one's home: folding into a
+/// fullscreen desktop would put the window under that one's game.
+#[test]
+fn beside_another_own_desktop_it_shares_that_one_s_home() {
+    two_outputs(2, |sets, state| {
+        sets[0].active = 1;
+        sets[1].active = 1;
+        let (home, play) = (sets[0].workspaces[0].handle, sets[0].workspaces[1].handle);
+        let (other_home, other) = (sets[1].workspaces[0].handle, sets[1].workspaces[1].handle);
+        let group = sets[1].group;
+        assert!(assign_desktop(
+            sets,
+            WorkspaceMode::OutputBound,
+            &play,
+            &group,
+            &mut state.update(),
+        ));
+        let mut homes = [(other, other_home), (play, home)];
+        assert!(rehome_moved_desktops(sets, &[play], &mut homes).is_empty());
+        assert_eq!(homes, [(other, other_home), (play, other_home)]);
+    });
+}
+
+#[test]
+fn a_home_on_the_same_output_and_desktops_not_moved_are_kept() {
+    two_outputs(3, |sets, _| {
+        let (home, fullscreen, other) = (
+            sets[0].workspaces[0].handle,
+            sets[0].workspaces[2].handle,
+            sets[1].workspaces[1].handle,
+        );
+        let stale = sets[0].workspaces[1].handle;
+        let mut homes = [(fullscreen, home), (other, stale)];
+        assert!(rehome_moved_desktops(sets, &[fullscreen], &mut homes).is_empty());
+        assert_eq!(homes, [(fullscreen, home), (other, stale)]);
+    });
+}
+
+/// Swapped onto a screen with no other desktop, it has nowhere to fold back into.
+#[test]
+fn alone_on_its_new_output_it_has_no_home() {
+    two_outputs(1, |sets, state| {
+        let (play, other) = (sets[0].workspaces[0].handle, sets[1].workspaces[0].handle);
+        assert!(swap_desktops(
+            sets,
+            WorkspaceMode::OutputBound,
+            &play,
+            &other,
+            &mut state.update(),
+        ));
+        let mut homes = [(play, other)];
+        assert_eq!(
+            rehome_moved_desktops(sets, &[play, other], &mut homes),
+            vec![play]
+        );
+    });
+}
+
+/// A seat goes with the desktop it was on, swapped or moved, and not with another.
+#[test]
+fn a_seat_follows_only_the_desktop_it_was_on() {
+    two_outputs(2, |sets, state| {
+        sets[0].active = 0;
+        sets[1].active = 0;
+        let built_in = sets.get_index(0).unwrap().0.clone();
+        let external = sets.get_index(1).unwrap().0.clone();
+        let mine = sets[0].workspaces[0].handle;
+        let other = sets[1].workspaces[0].handle;
+        let spare = sets[0].workspaces[1].handle;
+        assert!(swap_desktops(
+            sets,
+            WorkspaceMode::OutputBound,
+            &mine,
+            &other,
+            &mut state.update(),
+        ));
+        assert_eq!(
+            moved_desktop_place(sets, &mine, &built_in),
+            Some((external.clone(), 0))
+        );
+        assert_eq!(moved_desktop_place(sets, &spare, &built_in), None);
+
+        let external_group = sets[1].group;
+        assert!(assign_desktop(
+            sets,
+            WorkspaceMode::OutputBound,
+            &spare,
+            &external_group,
+            &mut state.update(),
+        ));
+        assert_eq!(moved_desktop_place(sets, &mine, &external), None);
+        let at = handles(&sets[1]).iter().position(|h| *h == spare).unwrap();
+        assert_eq!(
+            moved_desktop_place(sets, &spare, &built_in),
+            Some((external, at))
+        );
+    });
+}

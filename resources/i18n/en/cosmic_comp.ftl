@@ -94,3 +94,4 @@ move-desktop-windows = { $count ->
 move-desktop-new = New desktop
 move-desktop-cancel = Cancel
 move-desktop-close = Close dialog
+desktop-move-failed = Couldn’t move this desktop to that screen.
