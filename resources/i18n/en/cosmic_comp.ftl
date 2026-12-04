@@ -94,3 +94,33 @@ move-desktop-windows = { $count ->
 move-desktop-new = New desktop
 move-desktop-cancel = Cancel
 move-desktop-close = Close dialog
+overview-title = Desktops
+overview-hint = Drag a window below onto a desktop.
+overview-move-hint = Move { $title } to another desktop.
+overview-current = Current · { $windows }
+overview-empty = No windows on { $name }
+overview-empty-hint = Choose another desktop above.
+overview-menu-rename = Rename
+overview-menu-new-desktop = New desktop
+overview-menu-desktop-to = Move to { $monitor }
+overview-menu-close-all = Close all windows
+overview-menu-delete = Delete desktop
+overview-menu-fullscreen = Fullscreen
+overview-menu-minimize = Minimize
+overview-menu-to-desktop = Move to desktop
+overview-menu-to-monitor = Move to monitor
+overview-menu-close = Close window
+overview-menu-settings = Workspace settings
+overview-confirm-close = { $count ->
+    [one] Close 1 window
+   *[other] Close { $count } windows
+}
+overview-confirm-delete = { $count ->
+    [one] Delete and close 1 window
+   *[other] Delete and close { $count } windows
+}
+overview-confirm-cancel = Cancel
+overview-monitor-built-in = Built-in
+overview-monitor-external = External
+overview-monitor-external-numbered = External { $n }
+desktop-move-failed = Couldn’t move this desktop to that screen.

@@ -113,6 +113,7 @@ pub mod layer_resize_anim;
 pub mod layer_slide;
 pub mod layout;
 pub mod notification_banners;
+pub mod overview;
 mod seats;
 mod workspace;
 pub mod zoom;
@@ -524,7 +525,7 @@ pub struct GameMode {
     /// QAM, which can't set the X11 overlay marker). OR'd with real overlay
     /// presence into `overlay_active`.
     pub overlay_asserted: bool,
-    /// Whether the session's game was on screen at the last refresh; see [`GameMode::left_screen`].
+    /// Whether the session's game was on screen at the last refresh; see [`GameMode::screen_changed`].
     pub game_shown: bool,
     /// Whether that assertion takes input (`SetOverlay(_, blocking)`): the
     /// overlay gets the pointer and the keyboard, not the game behind it.
@@ -568,10 +569,10 @@ impl GameMode {
         self.active && (window_present || self.overlay_asserted)
     }
 
-    /// Records whether the game is on screen now, and says whether it just left it, as when
-    /// the launcher comes forward over it: quick access over the game closes then.
-    pub fn left_screen(&mut self, shown: bool) -> bool {
-        std::mem::replace(&mut self.game_shown, shown) && !shown
+    /// Records whether the game is on screen now, and says so if that changed: quick access
+    /// closes as the game leaves, and the desktop's popovers there as it comes back.
+    pub fn screen_changed(&mut self, shown: bool) -> Option<bool> {
+        (std::mem::replace(&mut self.game_shown, shown) != shown).then_some(shown)
     }
 
     /// Whether the game may tear: never under an overlay, which must composite above it.
@@ -587,6 +588,11 @@ impl GameMode {
         self.output = Some(output.clone());
         // The render size the game was sent fit the output it left.
         self.spoof_requested = None;
+        // Requests are routed by output: keyed by the old one, resuming the game made it a
+        // second session.
+        if self.session_output.is_some() {
+            self.session_output = Some(output.name());
+        }
         true
     }
 
@@ -1154,7 +1160,8 @@ fn desktop_capabilities(removable: bool, assignable: bool) -> WorkspaceCapabilit
     let mut capabilities = WorkspaceCapabilities::Activate
         | WorkspaceCapabilities::SetTilingState
         | WorkspaceCapabilities::Pin
-        | WorkspaceCapabilities::Move;
+        | WorkspaceCapabilities::Move
+        | WorkspaceCapabilities::Rename;
     if removable {
         capabilities |= WorkspaceCapabilities::Remove;
     }
@@ -1167,11 +1174,24 @@ fn desktop_capabilities(removable: bool, assignable: bool) -> WorkspaceCapabilit
 /// Move `handle` into the set that is `group`, on another output: the user
 /// choosing a monitor for a desktop. Refused where desktops span outputs, for
 /// a group that is not one of these sets, and for the set it is already in.
+#[cfg(test)]
 fn assign_desktop(
     sets: &mut IndexMap<Output, WorkspaceSet>,
     mode: WorkspaceMode,
     handle: &WorkspaceHandle,
     group: &WorkspaceGroupHandle,
+    workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+) -> bool {
+    assign_desktop_back(sets, mode, handle, group, None, workspace_state)
+}
+
+/// [`assign_desktop`], its old output showing `back` where it was on screen there.
+fn assign_desktop_back(
+    sets: &mut IndexMap<Output, WorkspaceSet>,
+    mode: WorkspaceMode,
+    handle: &WorkspaceHandle,
+    group: &WorkspaceGroupHandle,
+    back: Option<&WorkspaceHandle>,
     workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
 ) -> bool {
     if mode == WorkspaceMode::Global {
@@ -1188,26 +1208,43 @@ fn assign_desktop(
     let Some(to) = output_of(&|set| set.group == *group) else {
         return false;
     };
-    migrate_desktop(sets, &from, &to, handle, workspace_state)
+    migrate_desktop(sets, &from, &to, handle, back, workspace_state)
 }
 
-/// Move `handle` from `from`'s set to `to`'s, after the desktop on screen there.
+/// Move `handle` from `from`'s set to `to`'s, after the desktop on screen there. Where it
+/// was on screen, `from` shows `back` if that is one of its desktops, else lands as
+/// [`desktop_landing`] says rather than on the empty spare.
 fn migrate_desktop(
     sets: &mut IndexMap<Output, WorkspaceSet>,
     from: &Output,
     to: &Output,
     handle: &WorkspaceHandle,
+    back: Option<&WorkspaceHandle>,
     workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
 ) -> bool {
     if !sets.contains_key(to) || from == to {
         return false;
     }
-    let Some(mut workspace) = sets
-        .get_mut(from)
-        .and_then(|set| set.remove_workspace(workspace_state, handle))
-    else {
+    let Some(old_set) = sets.get_mut(from) else {
         return false;
     };
+    let Some(at) = old_set.workspaces.iter().position(|w| w.handle == *handle) else {
+        return false;
+    };
+    let shown = old_set.active == at;
+    let Some(mut workspace) = old_set.remove_workspace(workspace_state, handle) else {
+        return false;
+    };
+    if shown {
+        let last_is_spare = old_set
+            .workspaces
+            .last()
+            .is_some_and(|w| w.is_empty() && !w.pinned);
+        let landing = back
+            .and_then(|back| old_set.workspaces.iter().position(|w| w.handle == *back))
+            .unwrap_or_else(|| desktop_landing(old_set.workspaces.len(), at, last_is_spare));
+        old_set.land_on(landing, workspace_state);
+    }
     let new_set = sets.get_mut(to).unwrap();
     workspace_state.remove_workspace_state(&workspace.handle, WState::Active);
     workspace_state.move_workspace_to_group(new_set.group, workspace.handle);
@@ -1233,7 +1270,7 @@ fn bring_desktop_to(
         .workspaces
         .get(sets[from].active)
         .is_some_and(|w| w.handle == *desktop);
-    if !migrate_desktop(sets, from, to, desktop, workspace_state) {
+    if !migrate_desktop(sets, from, to, desktop, None, workspace_state) {
         return None;
     }
     let set = sets.get_mut(from)?;
@@ -1310,6 +1347,111 @@ fn swap_desktops(
     sets[set_a].update_workspace_idxs(workspace_state);
     sets[set_b].update_workspace_idxs(workspace_state);
     true
+}
+
+/// Where desktop `on`, shown on `was` before desktops moved, is now: its output and index
+/// there, when it went to another output.
+fn moved_desktop_place(
+    sets: &IndexMap<Output, WorkspaceSet>,
+    on: &WorkspaceHandle,
+    was: &Output,
+) -> Option<(Output, usize)> {
+    sets.iter().find_map(|(output, set)| {
+        let idx = set.workspaces.iter().position(|w| w.handle == *on)?;
+        (output != was).then(|| (output.clone(), idx))
+    })
+}
+
+/// Re-home the fullscreen desktops in `homes` (desktop, home) that are among `moved` and
+/// whose home stayed on another output: the desktop before it there (after it, for the
+/// first), or that one's own home when it is a fullscreen desktop too. Returns those left
+/// alone on their output, which have no home.
+fn rehome_moved_desktops(
+    sets: &IndexMap<Output, WorkspaceSet>,
+    moved: &[WorkspaceHandle],
+    homes: &mut [(WorkspaceHandle, WorkspaceHandle)],
+) -> Vec<WorkspaceHandle> {
+    let mut orphans = Vec::new();
+    for i in 0..homes.len() {
+        let (desktop, home) = homes[i];
+        if !moved.contains(&desktop) {
+            continue;
+        }
+        let Some(set) = sets
+            .values()
+            .find(|set| set.workspaces.iter().any(|w| w.handle == desktop))
+        else {
+            continue;
+        };
+        let in_set = |handle: &WorkspaceHandle| set.workspaces.iter().any(|w| w.handle == *handle);
+        if in_set(&home) {
+            continue;
+        }
+        let at = set
+            .workspaces
+            .iter()
+            .position(|w| w.handle == desktop)
+            .unwrap();
+        let neighbour = at
+            .checked_sub(1)
+            .or_else(|| (at + 1 < set.workspaces.len()).then_some(at + 1))
+            .map(|idx| set.workspaces[idx].handle);
+        match neighbour {
+            Some(neighbour) => {
+                let shared = homes
+                    .iter()
+                    .find(|(d, _)| *d == neighbour)
+                    .map(|(_, h)| *h)
+                    .filter(|h| *h != desktop && in_set(h));
+                homes[i].1 = shared.unwrap_or(neighbour);
+            }
+            None => orphans.push(desktop),
+        }
+    }
+    orphans
+}
+
+/// Where a window leaving fullscreen on its own `desktop` goes: `home` while it shares the
+/// desktop's output, else the desktop beside it there, so a moved window stays where it went.
+fn own_desktop_return(
+    sets: &IndexMap<Output, WorkspaceSet>,
+    desktop: &WorkspaceHandle,
+    home: &WorkspaceHandle,
+) -> Option<WorkspaceHandle> {
+    let holds = |set: &WorkspaceSet, handle: &WorkspaceHandle| {
+        set.workspaces.iter().position(|w| w.handle == *handle)
+    };
+    let Some((set, at)) = sets
+        .values()
+        .find_map(|set| holds(set, desktop).map(|at| (set, at)))
+    else {
+        return sets
+            .values()
+            .any(|set| holds(set, home).is_some())
+            .then_some(*home);
+    };
+    if holds(set, home).is_some() {
+        return Some(*home);
+    }
+    let beside = at
+        .checked_sub(1)
+        .or_else(|| (at + 1 < set.workspaces.len()).then_some(at + 1))
+        .unwrap_or(at);
+    Some(set.workspaces[beside].handle)
+}
+
+/// Of a crossing pair, the fullscreen window's own desktop to move alone, and the other one
+/// that stays: an empty desktop traded for it would be left on screen where it was.
+fn own_desktop_moves_alone(
+    a: &WorkspaceHandle,
+    b: &WorkspaceHandle,
+    own: impl Fn(&WorkspaceHandle) -> bool,
+    empty: impl Fn(&WorkspaceHandle) -> bool,
+) -> Option<(WorkspaceHandle, WorkspaceHandle)> {
+    [(a, b), (b, a)]
+        .into_iter()
+        .find(|(moving, stays)| own(*moving) && !own(*stays) && empty(*stays))
+        .map(|(moving, stays)| (*moving, *stays))
 }
 
 /// Pairs of `assigns` (desktop, group it is given) where each desktop goes to
@@ -1653,12 +1795,16 @@ enum FullscreenDesktopStep {
     Wait,
     /// Remove it, its windows going to the desktop at this index when the home is gone.
     Fold(usize),
+    /// Keep it as an ordinary desktop: it is its own home, alone on the output it was moved to.
+    Release,
 }
 
 fn fullscreen_desktop_step(facts: FullscreenDesktopFacts) -> FullscreenDesktopStep {
     let neighbour = facts.desktop.saturating_sub(1);
     if facts.owner_here {
         FullscreenDesktopStep::Keep
+    } else if facts.home == Some(facts.desktop) {
+        FullscreenDesktopStep::Release
     } else if facts.on_screen && facts.active == facts.desktop && facts.len > 1 {
         let home = facts
             .home
@@ -2289,6 +2435,13 @@ fn static_workspaces_requested(value: Option<&str>) -> bool {
 }
 
 impl Workspaces {
+    /// Name every desktop again: its own name, or its number.
+    pub fn renumber(&self, workspace_state: &mut WorkspaceUpdateGuard<'_, State>) {
+        for set in self.sets.values() {
+            set.update_workspace_idxs(workspace_state);
+        }
+    }
+
     pub fn new(config: &Config, theme: crate::comp_theme::CompTheme) -> Workspaces {
         Workspaces {
             sets: IndexMap::new(),
@@ -2607,43 +2760,83 @@ impl Workspaces {
         if self.mode == WorkspaceMode::Global {
             return;
         }
-        migrate_desktop(&mut self.sets, from, to, handle, workspace_state);
+        let back = self.fullscreen_home_of(handle);
+        if migrate_desktop(
+            &mut self.sets,
+            from,
+            to,
+            handle,
+            back.as_ref(),
+            workspace_state,
+        ) {
+            self.rehome_fullscreen_desktops(&[*handle]);
+        }
     }
 
     /// Move `handle` to the output whose set is `group`. A fullscreen window's
-    /// own desktop stays where its window is.
+    /// own desktop goes too, its window with it.
     pub fn assign_desktop(
         &mut self,
         handle: &WorkspaceHandle,
         group: &WorkspaceGroupHandle,
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
     ) -> bool {
-        if self
-            .fullscreen_desktops
-            .iter()
-            .any(|f| f.desktop == *handle)
-        {
-            return false;
+        let back = self.fullscreen_home_of(handle);
+        let moved = assign_desktop_back(
+            &mut self.sets,
+            self.mode,
+            handle,
+            group,
+            back.as_ref(),
+            workspace_state,
+        );
+        if moved {
+            self.rehome_fullscreen_desktops(&[*handle]);
         }
-        assign_desktop(&mut self.sets, self.mode, handle, group, workspace_state)
+        moved
     }
 
-    /// Exchange two desktops on different outputs. A fullscreen window's own
-    /// desktop stays where its window is.
+    /// The desktop a fullscreen window's own desktop `handle` folds back into.
+    fn fullscreen_home_of(&self, handle: &WorkspaceHandle) -> Option<WorkspaceHandle> {
+        self.fullscreen_desktops
+            .iter()
+            .find(|f| f.desktop == *handle)
+            .map(|f| f.home)
+    }
+
+    /// Exchange two desktops on different outputs, fullscreen windows' own ones too.
     pub fn swap_desktops(
         &mut self,
         a: &WorkspaceHandle,
         b: &WorkspaceHandle,
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
     ) -> bool {
-        if self
-            .fullscreen_desktops
-            .iter()
-            .any(|f| f.desktop == *a || f.desktop == *b)
-        {
-            return false;
+        let swapped = swap_desktops(&mut self.sets, self.mode, a, b, workspace_state);
+        if swapped {
+            self.rehome_fullscreen_desktops(&[*a, *b]);
         }
-        swap_desktops(&mut self.sets, self.mode, a, b, workspace_state)
+        swapped
+    }
+
+    /// Give each fullscreen desktop among `moved` a home on the output it now sits on, so
+    /// leaving fullscreen keeps the window there. One with no other desktop there is its
+    /// own home: it stays, an ordinary desktop, once the window leaves fullscreen.
+    fn rehome_fullscreen_desktops(&mut self, moved: &[WorkspaceHandle]) {
+        let mut homes: Vec<(WorkspaceHandle, WorkspaceHandle)> = (self.fullscreen_desktops)
+            .iter()
+            .map(|f| (f.desktop, f.home))
+            .collect();
+        let orphans = rehome_moved_desktops(&self.sets, moved, &mut homes);
+        for entry in &mut self.fullscreen_desktops {
+            if orphans.contains(&entry.desktop) {
+                // Alone there, the window stays on it as an ordinary desktop.
+                entry.home = entry.desktop;
+            } else if let Some((_, home)) =
+                homes.iter().find(|(desktop, _)| *desktop == entry.desktop)
+            {
+                entry.home = *home;
+            }
+        }
     }
 
     /// Move the desktop `window` holds alone in fullscreen to `to`, after the desktop on
@@ -2793,6 +2986,9 @@ impl Workspaces {
                     .unwrap();
 
                 new_set.update_workspace_idxs(workspace_state);
+                if new_output != old_output {
+                    self.rehome_fullscreen_desktops(&[*handle]);
+                }
             }
             WorkspaceMode::Global => {
                 let old_set = &mut self.sets[&old_output];
@@ -3692,9 +3888,49 @@ impl Shell {
             .workspaces_mut()
             .assign_desktop(handle, group, workspace_state);
         if moved {
+            self.refit_moved_desktops(&[*handle]);
             self.refresh_removable(workspace_state);
+            self.follow_game_desktops();
         }
         moved
+    }
+
+    /// Configure the fullscreen windows on desktops that changed output for the new one;
+    /// they stay sized for the output they left until configured again.
+    pub fn refit_moved_desktops(&self, moved: &[WorkspaceHandle]) {
+        let keep = self.game_mode.spoof_requested.as_ref().map(|r| &r.surface);
+        for space in moved
+            .iter()
+            .filter_map(|handle| self.workspaces().space_for_handle(handle))
+        {
+            space.refit_fullscreen(keep, RefitPass::Output);
+            space.refit_fullscreen(keep, RefitPass::Xwayland { rescaled: &[] });
+        }
+    }
+
+    /// Of `a` and `b`, desktops on two outputs to trade places, a fullscreen window's own
+    /// desktop that goes over alone, and the empty one that stays where it is as its home.
+    pub fn own_desktop_moves_alone(
+        &self,
+        a: &WorkspaceHandle,
+        b: &WorkspaceHandle,
+    ) -> Option<(WorkspaceHandle, WorkspaceHandle)> {
+        let realm = self.workspaces();
+        own_desktop_moves_alone(
+            a,
+            b,
+            |handle| {
+                realm
+                    .fullscreen_desktops
+                    .iter()
+                    .any(|f| f.desktop == *handle)
+            },
+            |handle| {
+                realm
+                    .space_for_handle(handle)
+                    .is_some_and(|w| w.is_empty() && !w.pinned)
+            },
+        )
     }
 
     /// Exchange two desktops on different outputs, inside the realm on screen.
@@ -3706,10 +3942,58 @@ impl Shell {
     ) -> bool {
         let swapped = self.workspaces_mut().swap_desktops(a, b, workspace_state);
         if swapped {
+            self.refit_moved_desktops(&[*a, *b]);
             self.refresh_removable(workspace_state);
             self.follow_game_desktops();
         }
         swapped
+    }
+
+    /// The desktop each seat is on: the one on screen where its active window is.
+    pub fn desktops_seats_are_on(&self) -> Vec<(Seat<State>, Output, WorkspaceHandle)> {
+        self.seats
+            .iter()
+            .filter_map(|seat| {
+                let output = seat.active_window_output();
+                let handle = self.active_space(&output)?.handle;
+                Some((seat.clone(), output, handle))
+            })
+            .collect()
+    }
+
+    /// Keep each seat in `on` with its desktop where that desktop moved to another output:
+    /// show it there and make that output the seat's. Returns the window each such seat's
+    /// keyboard goes to.
+    pub fn follow_moved_desktops(
+        &mut self,
+        on: Vec<(Seat<State>, Output, WorkspaceHandle)>,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> Vec<(Seat<State>, Option<KeyboardFocusTarget>)> {
+        let mut follows = Vec::new();
+        for (seat, was, handle) in on {
+            let Some((output, idx)) = moved_desktop_place(&self.workspaces().sets, &handle, &was)
+            else {
+                continue;
+            };
+            if self.workspaces().active_num(&output).1 != idx {
+                let _ = self.activate(
+                    &output,
+                    idx,
+                    WorkspaceDelta::new_shortcut(),
+                    workspace_state,
+                );
+            }
+            seat.set_active_output(&output);
+            seat.set_focused_output(Some(&output));
+            seat.set_window_output(Some(&output));
+            let target = self
+                .workspaces()
+                .space_for_handle(&handle)
+                .and_then(|workspace| workspace.focus_stack.get(&seat).last().cloned())
+                .map(Into::<KeyboardFocusTarget>::into);
+            follows.push((seat, target));
+        }
+        follows
     }
 
     /// Remove `handle`. A desktop with windows hands them to the one before it
@@ -4925,6 +5209,7 @@ impl Shell {
         workspace: Option<String>,
         focused: &Output,
         starts_game: bool,
+        shows: Option<u32>,
     ) -> bool {
         let focused = focused.name();
         let route = {
@@ -4937,6 +5222,7 @@ impl Shell {
                 workspace.as_deref(),
                 &focused,
                 starts_game,
+                shows,
             )
         };
         match route {
@@ -6192,6 +6478,7 @@ impl Shell {
 
     pub fn animations_going(&self) -> bool {
         self.non_slide_animations_going()
+            || self.outputs().any(overview::is_animating)
             || self
                 .layer_slides
                 .iter()
@@ -9475,9 +9762,8 @@ impl Shell {
                         .any(|f| f.desktop == workspace.handle)
                         || (realm.mode == WorkspaceMode::Global
                             && realm.fullscreen_desktop_slots().any(|(at, _)| at == i));
-                    let assignable = realm.mode == WorkspaceMode::OutputBound
-                        && realm.sets.len() > 1
-                        && !fullscreen;
+                    let assignable =
+                        realm.mode == WorkspaceMode::OutputBound && realm.sets.len() > 1;
                     workspace_state.set_workspace_capabilities(
                         &workspace.handle,
                         desktop_capabilities(len > 1 && !spare && !fullscreen, assignable),
@@ -9593,15 +9879,16 @@ impl Shell {
         mut state: Option<FullscreenRestoreState>,
         loop_handle: &LoopHandle<'static, State>,
     ) -> CosmicMapped {
-        let home = self
-            .workspaces()
+        let realm = self.workspaces();
+        let home = realm
             .fullscreen_desktops
             .iter()
             .find(|f| f.window == surface)
-            .map(|f| f.home);
+            .and_then(|f| own_desktop_return(&realm.sets, &f.desktop, &f.home));
         if let Some(FullscreenRestoreState::Stack { state: stack_state }) = &state {
             if let Some(mapped) = self.mapped().find(|m| **m == stack_state.stack)
                 && let Some(stack) = mapped.stack_ref()
+                && home.is_none_or(|home| self.space_for(mapped).map(|w| w.handle) == Some(home))
             {
                 let idx = stack_state.idx.min(stack.len());
                 stack.add_window(surface, Some(idx), None);
@@ -9628,8 +9915,13 @@ impl Shell {
         };
 
         if let Some(FullscreenRestoreState::Sticky { output, state, .. }) = &state {
-            let output = output
-                .upgrade()
+            let moved_to = home
+                .and_then(|home| self.workspaces().space_for_handle(&home))
+                .map(|w| w.output.clone())
+                .filter(|to| output.upgrade().as_ref() != Some(to));
+            let at = moved_to.is_none().then_some(state.geometry.loc);
+            let output = moved_to
+                .or_else(|| output.upgrade())
                 .unwrap_or_else(|| self.seats.last_active().active_output());
             toplevel_enter_output(&window.active_window(), &output);
             let realm = Shell::realm_mut(&mut self.realms, &self.active_realm);
@@ -9640,7 +9932,7 @@ impl Shell {
                 .unwrap();
             set.sticky_layer.map_internal(
                 window.clone(),
-                Some(state.geometry.loc),
+                at,
                 Some(state.geometry.size.as_logical()),
                 Some(set.output.geometry().to_local(&set.output)),
             );
@@ -9652,7 +9944,7 @@ impl Shell {
             Some(FullscreenRestoreState::Floating { workspace, .. })
             | Some(FullscreenRestoreState::Tiling { workspace, .. }) => {
                 let workspace = Shell::realm_mut(&mut self.realms, &self.active_realm)
-                    .space_for_handle_mut(workspace);
+                    .space_for_handle_mut(home.as_ref().unwrap_or(workspace));
                 let workspace = match workspace {
                     Some(workspace) => workspace,
                     None => Shell::realm_mut(&mut self.realms, &self.active_realm)
@@ -13400,6 +13692,12 @@ impl Shell {
                     FullscreenDesktopStep::Show(home) => {
                         show.push((output, home));
                         realm.fullscreen_desktops.push(entry);
+                    }
+                    FullscreenDesktopStep::Release => {
+                        // It goes by its number again, not the window's title.
+                        let set = realm.sets.get_mut(&output).unwrap();
+                        set.workspaces[idx].name = None;
+                        set.update_workspace_idxs(workspace_state);
                     }
                     FullscreenDesktopStep::Fold(into) => {
                         let Some(into) = fold_desktop(
