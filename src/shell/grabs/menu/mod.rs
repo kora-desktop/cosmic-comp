@@ -765,8 +765,9 @@ impl Program for ContextMenu {
                 if (had || submenu.is_some())
                     && let Some((seat, _)) = last_seat.cloned()
                 {
-                    loop_handle.insert_idle(move |_| {
-                        show_flyout(&seat, submenu.map(|items| (idx, items)));
+                    loop_handle.insert_idle(move |state| {
+                        let handle = state.common.event_loop_handle.clone();
+                        show_flyout(&seat, submenu.map(|items| (idx, items, handle)));
                     });
                 }
             }
@@ -1192,7 +1193,8 @@ fn halo_menu_padding(theme: &CompTheme) -> iced_core::Padding {
 }
 
 /// Replace the Halo menu's fly-out with `flyout`'s rows beside row `idx`, or close it.
-fn show_flyout(seat: &Seat<State>, flyout: Option<(usize, Vec<Item>)>) {
+/// The loop handle comes from the caller, which runs on the event loop.
+fn show_flyout(seat: &Seat<State>, flyout: Option<(usize, Vec<Item>, LoopHandle<'static, State>)>) {
     let grab_state = seat
         .user_data()
         .get::<SeatMenuGrabState>()
@@ -1208,7 +1210,7 @@ fn show_flyout(seat: &Seat<State>, flyout: Option<(usize, Vec<Item>)>) {
         return;
     };
     root.iced.force_update();
-    let Some((idx, items)) = flyout else {
+    let Some((idx, items, handle)) = flyout else {
         return;
     };
     let theme = root.iced.with_theme(|theme| theme.clone());
@@ -1220,12 +1222,7 @@ fn show_flyout(seat: &Seat<State>, flyout: Option<(usize, Vec<Item>)>) {
     };
     let mut menu = ContextMenu::new(items);
     menu.halo = true;
-    let element = IcedElement::new(
-        menu,
-        Size::default(),
-        root.iced.loop_handle(),
-        theme.clone(),
-    );
+    let element = IcedElement::new(menu, Size::default(), handle, theme.clone());
     let size = element.minimum_size();
     element.resize(size);
     // Both cards sit the same shadow padding inside their surfaces.
@@ -2509,7 +2506,7 @@ pub(crate) fn halo_menu_open(seat: &Seat<State>) -> bool {
 /// Hand `key` to the seat's open Halo menu. Returns whether one took it and, for a
 /// press, whether the press chose a row, which closes the menu.
 pub(crate) fn halo_menu_key(seat: &Seat<State>, key: MenuKey, state: &mut State) -> Option<bool> {
-    let chosen = route_menu_key(seat, key)?;
+    let chosen = route_menu_key(seat, key, &state.common.event_loop_handle)?;
     if chosen {
         close_halo_menu(seat, state);
     }
@@ -2528,7 +2525,11 @@ pub(crate) fn close_halo_menu(seat: &Seat<State>, state: &mut State) {
     }
 }
 
-fn route_menu_key(seat: &Seat<State>, key: MenuKey) -> Option<bool> {
+fn route_menu_key(
+    seat: &Seat<State>,
+    key: MenuKey,
+    handle: &LoopHandle<'static, State>,
+) -> Option<bool> {
     let (root, flyout) = halo_menu(seat)?;
     if key == MenuKey::Back {
         close_halo_flyout(seat);
@@ -2564,7 +2565,7 @@ fn route_menu_key(seat: &Seat<State>, key: MenuKey) -> Option<bool> {
     if was_open == Some(idx) && flyout.is_some() {
         root.force_update();
     } else {
-        show_flyout(seat, Some((idx, items)));
+        show_flyout(seat, Some((idx, items, handle.clone())));
     }
     match halo_menu(seat) {
         Some((_, Some(flyout))) => {

@@ -1074,8 +1074,6 @@ fn stepping_scrolls_the_highlighted_row_into_view() {
 /// The overview's desktop menu from the keyboard: rows, a disabled row, and a confirming fly-out.
 #[test]
 fn the_keyboard_walks_a_menu_and_its_confirm_fly_out() {
-    // The fly-out is built with the loop handle, as on the compositor's own thread.
-    crate::utils::iced::mark_main_thread();
     let event_loop = calloop::EventLoop::<State>::try_new().unwrap();
     let mut seats = smithay::input::SeatState::<State>::new();
     let seat = seats.new_seat("halo-menu-keys");
@@ -1126,7 +1124,8 @@ fn the_keyboard_walks_a_menu_and_its_confirm_fly_out() {
         });
     assert!(halo_menu_open(&seat));
 
-    let key = |key| route_menu_key(&seat, key);
+    let handle = event_loop.handle();
+    let key = |key| route_menu_key(&seat, key, &handle);
     let rings = || {
         elements
             .lock()
@@ -1181,7 +1180,6 @@ fn the_keyboard_walks_a_menu_and_its_confirm_fly_out() {
 
 #[test]
 fn enter_picks_the_highlighted_row() {
-    crate::utils::iced::mark_main_thread();
     let event_loop = calloop::EventLoop::<State>::try_new().unwrap();
     let mut seats = smithay::input::SeatState::<State>::new();
     let seat = seats.new_seat("halo-menu-enter");
@@ -1211,13 +1209,16 @@ fn enter_picks_the_highlighted_row() {
             scale: Arc::new(Mutex::new(1.0)),
         });
 
-    route_menu_key(&seat, MenuKey::First);
+    route_menu_key(&seat, MenuKey::First, &event_loop.handle());
     assert_eq!(
-        route_menu_key(&seat, MenuKey::Open),
+        route_menu_key(&seat, MenuKey::Open, &event_loop.handle()),
         Some(false),
         "→ on a plain row does nothing"
     );
-    route_menu_key(&seat, MenuKey::Step(true));
-    assert_eq!(route_menu_key(&seat, MenuKey::Press), Some(true));
+    route_menu_key(&seat, MenuKey::Step(true), &event_loop.handle());
+    assert_eq!(
+        route_menu_key(&seat, MenuKey::Press, &event_loop.handle()),
+        Some(true)
+    );
     assert_eq!(*picked.lock().unwrap(), ["Minimize"]);
 }
