@@ -1172,6 +1172,7 @@ fn desktop_capabilities(removable: bool, assignable: bool) -> WorkspaceCapabilit
 /// Move `handle` into the set that is `group`, on another output: the user
 /// choosing a monitor for a desktop. Refused where desktops span outputs, for
 /// a group that is not one of these sets, and for the set it is already in.
+#[cfg(test)]
 fn assign_desktop(
     sets: &mut IndexMap<Output, WorkspaceSet>,
     mode: WorkspaceMode,
@@ -1405,7 +1406,7 @@ fn own_desktop_moves_alone(
 ) -> Option<(WorkspaceHandle, WorkspaceHandle)> {
     [(a, b), (b, a)]
         .into_iter()
-        .find(|(moving, stays)| own(moving) && !own(stays) && empty(stays))
+        .find(|(moving, stays)| own(*moving) && !own(*stays) && empty(*stays))
         .map(|(moving, stays)| (*moving, *stays))
 }
 
