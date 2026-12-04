@@ -1863,6 +1863,31 @@ impl MenuGrab {
         )
     }
 
+    /// A menu drawn as the shell's dropdowns are, with each row's glyph.
+    pub fn new_halo(
+        start_data: GrabStartData,
+        seat: &Seat<State>,
+        items: impl Iterator<Item = Item>,
+        position: Point<i32, Global>,
+        handle: LoopHandle<'static, State>,
+        theme: CompTheme,
+    ) -> MenuGrab {
+        Self::new_styled(
+            start_data,
+            seat,
+            items,
+            position,
+            MenuAlignment::CORNER,
+            None,
+            handle,
+            theme,
+            true,
+            None,
+            None,
+            None,
+        )
+    }
+
     /// The window's commands, as the palette rather than a menu.
     ///
     /// `items` must be index-aligned with `palette.commands`, so pressing a row

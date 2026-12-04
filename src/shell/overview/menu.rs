@@ -9,12 +9,18 @@ use smithay::{
     utils::{Logical, Point, Serial},
 };
 
-use super::{Focus, Rename, input::Scene};
+use icetron_p::icetron_themes::{Icon, icons};
+
+use super::{
+    Focus, Rename,
+    input::Scene,
+    shown::{self, Shown},
+};
 use crate::{
     fl,
     shell::{
-        CosmicMapped, Shell, WorkspaceDelta,
-        grabs::{GrabStartData, Item, MenuAlignment, MenuGrab},
+        Shell, WorkspaceDelta,
+        grabs::{GrabStartData, Item, MenuGrab},
     },
     state::State,
     utils::prelude::*,
@@ -114,6 +120,22 @@ pub fn monitor_labels(names: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Each entry's glyph, as the panel's overview menus draw them.
+fn icon(entry: &Entry, fullscreen: bool) -> Option<Icon> {
+    Some(match entry {
+        Entry::Rename => icons::PENCIL,
+        Entry::NewDesktop => icons::PLUS,
+        Entry::DesktopToMonitor(_) => icons::MONITOR,
+        Entry::CloseAll | Entry::Close => icons::X,
+        Entry::Delete => icons::TRASH,
+        Entry::Fullscreen if fullscreen => icons::SHRINK,
+        Entry::Fullscreen => icons::EXPAND,
+        Entry::Minimize => icons::MINIMIZE,
+        Entry::Settings => icons::SETTINGS,
+        Entry::WindowToDesktop(_) | Entry::WindowToMonitor(_) => return None,
+    })
+}
+
 fn plain(s: String) -> String {
     crate::dbus::notifications::plain(s)
 }
@@ -145,6 +167,10 @@ impl State {
         drop(shell);
 
         let groups = entries(target, scene.desktops.len(), scene.current, others.len());
+        let fullscreen = match target {
+            Target::Window(i) => scene.windows.get(i).is_some_and(|w| w.is_fullscreen()),
+            _ => false,
+        };
         let mut items = Vec::new();
         for group in groups {
             if !items.is_empty() {
@@ -160,20 +186,23 @@ impl State {
                 match entry {
                     Entry::WindowToDesktop(_) => to_desktop.push(item),
                     Entry::WindowToMonitor(_) => to_monitor.push(item),
-                    _ => items.push(item),
+                    _ => items.push(match icon(&entry, fullscreen) {
+                        Some(glyph) => item.icon(glyph),
+                        None => item,
+                    }),
                 }
             }
             if !to_desktop.is_empty() {
-                items.push(Item::new_submenu(
-                    fl!("overview-menu-to-desktop"),
-                    to_desktop,
-                ));
+                items.push(
+                    Item::new_submenu(fl!("overview-menu-to-desktop"), to_desktop)
+                        .icon(icons::LAYERS),
+                );
             }
             if !to_monitor.is_empty() {
-                items.push(Item::new_submenu(
-                    fl!("overview-menu-to-monitor"),
-                    to_monitor,
-                ));
+                items.push(
+                    Item::new_submenu(fl!("overview-menu-to-monitor"), to_monitor)
+                        .icon(icons::MONITOR),
+                );
             }
         }
 
@@ -186,13 +215,11 @@ impl State {
             location: pointer.current_location(),
         };
         let position = at.as_local().to_global(output).to_i32_round();
-        let grab = MenuGrab::new(
+        let grab = MenuGrab::new_halo(
             GrabStartData::Pointer(start),
             seat,
             items.into_iter(),
             position,
-            MenuAlignment::CORNER,
-            None,
             self.common.event_loop_handle.clone(),
             theme,
         );
@@ -212,12 +239,12 @@ impl State {
         let here = scene.desktops[scene.current];
         let desktop = |i: usize| scene.desktops.get(i).copied();
         let window = |i: usize| scene.windows.get(i).cloned();
-        let windows_on = |handle: WorkspaceHandle| -> Vec<CosmicMapped> {
+        let windows_on = |handle: WorkspaceHandle| -> Vec<Shown> {
             let shell = self.common.shell.read();
             shell
                 .workspaces()
                 .space_for_handle(&handle)
-                .map(|w| w.mapped().cloned().collect())
+                .map(|w| shown::windows(w).into_iter().map(|(w, _)| w).collect())
                 .unwrap_or_default()
         };
         Some(match (target, entry) {
@@ -319,15 +346,33 @@ impl State {
                     )
                 }
             }
+            (Target::Window(i), Entry::Fullscreen) if window(i)?.is_fullscreen() => {
+                let surface = window(i)?.surface();
+                Item::new(
+                    fl!("overview-menu-leave-fullscreen"),
+                    on_idle(move |state| {
+                        let evlh = state.common.event_loop_handle.clone();
+                        let seat = state.common.shell.read().seats.last_active().clone();
+                        let target = state
+                            .common
+                            .shell
+                            .write()
+                            .unfullscreen_request(&surface, &evlh);
+                        if let Some(target) = target {
+                            Shell::set_focus(state, Some(&target), &seat, None, false);
+                        }
+                    }),
+                )
+            }
             (Target::Window(i), Entry::Fullscreen) => {
-                let mapped = window(i)?;
+                let surface = window(i)?.surface();
                 Item::new(
                     fl!("overview-menu-fullscreen"),
                     on_idle(move |state| {
                         let mut shell = state.common.shell.write();
                         let seat = shell.seats.last_active().clone();
                         let target = shell.fullscreen_on_own_desktop(
-                            &mapped.active_window(),
+                            &surface,
                             output.clone(),
                             &state.common.event_loop_handle,
                             &mut state.common.workspace_state.update(),
@@ -344,15 +389,11 @@ impl State {
                 )
             }
             (Target::Window(i), Entry::Minimize) => {
-                let mapped = window(i)?;
+                let surface = window(i)?.surface();
                 Item::new(
                     fl!("overview-menu-minimize"),
                     on_idle(move |state| {
-                        state
-                            .common
-                            .shell
-                            .write()
-                            .minimize_request(&mapped.active_window());
+                        state.common.shell.write().minimize_request(&surface);
                     }),
                 )
             }
@@ -428,15 +469,15 @@ impl State {
 fn close_all(state: &mut State, handle: WorkspaceHandle) {
     let shell = state.common.shell.read();
     if let Some(desktop) = shell.workspaces().space_for_handle(&handle) {
-        for mapped in desktop.mapped() {
-            mapped.send_close();
+        for (window, _) in shown::windows(desktop) {
+            window.send_close();
         }
     }
 }
 
-fn move_window(
+pub(super) fn move_window(
     state: &mut State,
-    mapped: &CosmicMapped,
+    window: &Shown,
     from: WorkspaceHandle,
     to: WorkspaceHandle,
 ) {
@@ -445,15 +486,23 @@ fn move_window(
     }
     let mut shell = state.common.shell.write();
     let seat = shell.seats.last_active().clone();
-    let _ = shell.move_element(
-        Some(&seat),
-        mapped,
-        &from,
-        &to,
-        false,
-        None,
-        &mut state.common.workspace_state.update(),
-    );
+    let mut update = state.common.workspace_state.update();
+    let _ = match window {
+        Shown::Mapped(mapped) => {
+            shell.move_element(Some(&seat), mapped, &from, &to, false, None, &mut update)
+        }
+        // A fullscreen window is no desktop's element: it moves as a surface.
+        Shown::Fullscreen(surface, _) => shell.move_window(
+            Some(&seat),
+            surface,
+            &from,
+            &to,
+            false,
+            None,
+            &mut update,
+            &state.common.event_loop_handle,
+        ),
+    };
 }
 
 #[cfg(test)]
