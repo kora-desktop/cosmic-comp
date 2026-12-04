@@ -23,10 +23,7 @@ use super::{
     layout::{self, Layout, Metrics, Rect},
 };
 use crate::{
-    shell::{
-        CosmicMapped, SeatExt, Shell, WorkspaceDelta, focus::target::KeyboardFocusTarget,
-        focus::target::PointerFocusTarget,
-    },
+    shell::{SeatExt, Shell, WorkspaceDelta, focus::target::PointerFocusTarget},
     state::State,
     utils::prelude::*,
 };
@@ -294,7 +291,7 @@ pub struct Scene {
     pub metrics: Metrics,
     pub desktops: Vec<crate::wayland::protocols::workspace::WorkspaceHandle>,
     pub current: usize,
-    pub windows: Vec<CosmicMapped>,
+    pub windows: Vec<super::shown::Shown>,
     pub names: Vec<String>,
 }
 
@@ -303,10 +300,7 @@ impl Scene {
         let spaces: Vec<_> = shell.workspaces().spaces_for_output(output).collect();
         let active = shell.active_space(output)?;
         let current = spaces.iter().position(|s| s.handle == active.handle)?;
-        let placed: Vec<_> = active
-            .mapped()
-            .filter_map(|m| Some((m.clone(), active.element_geometry(m)?)))
-            .collect();
+        let placed = super::shown::windows(active);
         let sizes: Vec<Size<f64, Logical>> = placed
             .iter()
             .map(|(_, g)| g.size.as_logical().to_f64())
@@ -391,7 +385,7 @@ impl State {
             }
             Outcome::ActivateWindow(i) => {
                 if let Some(window) = scene.windows.get(i) {
-                    let target = KeyboardFocusTarget::Element(window.clone());
+                    let target = window.focus_target();
                     Shell::set_focus(self, Some(&target), seat, None, false);
                 }
                 self.toggle_overview();
@@ -506,16 +500,7 @@ impl State {
         if let (Some(window), true) = (scene.windows.get(drag.window), to != scene.current) {
             let from = scene.desktops[scene.current];
             let to = scene.desktops[to];
-            let mut shell = self.common.shell.write();
-            let _ = shell.move_element(
-                Some(&seat),
-                window,
-                &from,
-                &to,
-                false,
-                None,
-                &mut self.common.workspace_state.update(),
-            );
+            super::menu::move_window(self, window, from, to);
         }
         self.backend.schedule_render(output);
     }

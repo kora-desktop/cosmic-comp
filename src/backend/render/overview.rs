@@ -21,11 +21,13 @@ use super::{AsGlowRenderer, BackdropShader, CosmicElement};
 use crate::{
     comp_theme::CompTheme,
     shell::{
-        CosmicMapped, CosmicMappedRenderElement, Workspace, desktop_label,
+        CosmicMappedRenderElement, Workspace, desktop_label,
+        element::window::CosmicWindowRenderElement,
         overview::{
             self,
             chrome::{self, DesktopInfo},
             layout::{self, Metrics, Rect},
+            shown::{self, Shown},
         },
     },
     utils::{iced::IcedElement, prelude::*},
@@ -46,19 +48,13 @@ fn local(rect: Rect) -> Rectangle<i32, Local> {
     )
 }
 
-/// The windows of a desktop with their places on it, in stacking order.
-fn placed(workspace: &Workspace) -> Vec<(CosmicMapped, Rectangle<i32, Local>)> {
-    workspace
-        .mapped()
-        .filter_map(|mapped| Some((mapped.clone(), workspace.element_geometry(mapped)?)))
-        .collect()
-}
-
-/// Pushes `window` drawn at full size with its top-left at `at`, shrunk by `scale` about it.
+/// Pushes `window` drawn `size` big with its top-left at `at`, shrunk by `scale` about it.
+#[allow(clippy::too_many_arguments)]
 fn picture<R>(
     renderer: &mut R,
-    window: &CosmicMapped,
+    window: &Shown,
     at: Point<f64, Logical>,
+    size: Size<i32, Logical>,
     scale: f64,
     alpha: f32,
     output_scale: f64,
@@ -69,19 +65,49 @@ fn picture<R>(
     CosmicMappedRenderElement<R>: RenderElement<R>,
 {
     let origin = at.to_physical_precise_round(output_scale);
-    let location = (at - window.geometry().loc.to_f64()).to_physical_precise_round(output_scale);
+    let location = (at - window.content_offset().to_f64()).to_physical_precise_round(output_scale);
     let (mut above, mut below) = (Vec::new(), Vec::new());
-    window.push_render_elements::<R>(
-        renderer,
-        location,
-        None,
-        Scale::from(output_scale),
-        alpha,
-        None,
-        None,
-        &mut |e| above.push(e),
-        &mut |e| below.push(e),
-    );
+    let scale = match window {
+        Shown::Mapped(mapped) => {
+            mapped.push_render_elements::<R>(
+                renderer,
+                location,
+                None,
+                Scale::from(output_scale),
+                alpha,
+                None,
+                None,
+                &mut |e| above.push(e),
+                &mut |e| below.push(e),
+            );
+            Scale::from(scale)
+        }
+        Shown::Fullscreen(surface, _) => {
+            surface.push_render_elements::<R>(
+                renderer,
+                location,
+                Scale::from(output_scale),
+                alpha,
+                None,
+                None,
+                false,
+                [0; 4],
+                0,
+                &mut |e| {
+                    above.push(CosmicMappedRenderElement::Window(
+                        CosmicWindowRenderElement::Window(e),
+                    ))
+                },
+                None,
+            );
+            // A game scaled up to the screen draws a smaller buffer than its place.
+            let content = surface.geometry().size;
+            Scale {
+                x: scale * f64::from(size.w) / f64::from(content.w.max(1)),
+                y: scale * f64::from(size.h) / f64::from(content.h.max(1)),
+            }
+        }
+    };
     for e in above.into_iter().chain(below) {
         push(CosmicElement::MoveGrab(RescaleRenderElement::from_element(
             e, origin, scale,
@@ -139,6 +165,7 @@ pub fn elements<R>(
     theme: &CompTheme,
     desktops: &[Workspace],
     current: &Workspace,
+    workspace: Option<&chrome::WorkspaceMark>,
 ) -> Vec<CosmicElement<R>>
 where
     R: AsGlowRenderer + Renderer + ImportAll,
@@ -158,7 +185,7 @@ where
     let size: Size<f64, Logical> = output.geometry().size.as_logical().to_f64();
     let metrics = Metrics::from_theme(&**theme);
 
-    let windows = placed(current);
+    let windows = shown::windows(current);
     let sizes: Vec<_> = windows
         .iter()
         .map(|(_, geo)| geo.size.as_logical().to_f64())
@@ -170,7 +197,7 @@ where
         .map(|(idx, desktop)| DesktopInfo {
             name: desktop_label(idx, desktop.name.as_deref()),
             current: desktop.handle == current.handle,
-            windows: placed(desktop)
+            windows: shown::windows(desktop)
                 .iter()
                 .map(|(window, geo)| (geo.as_logical().to_f64(), window.badge()))
                 .collect(),
@@ -199,8 +226,14 @@ where
                 &mut out,
             );
         }
-        let strip =
-            chrome::Chrome::Strip(chrome::strip(&places, size, &infos, &interaction, theme));
+        let strip = chrome::Chrome::Strip(chrome::strip(
+            &places,
+            size,
+            &infos,
+            workspace,
+            &interaction,
+            theme,
+        ));
         let mut at = places.strip.loc;
         at.y += drop;
         show(
@@ -229,9 +262,16 @@ where
             drag.at.x - f64::from(geo.size.w) * scale / 2.0,
             drag.at.y - f64::from(geo.size.h) * scale / 2.0,
         ));
-        picture(renderer, window, at, scale, 0.9, output_scale, &mut |e| {
-            ghost.push(e)
-        });
+        picture(
+            renderer,
+            window,
+            at,
+            geo.size.as_logical(),
+            scale,
+            0.9,
+            output_scale,
+            &mut |e| ghost.push(e),
+        );
     }
     for (index, ((window, geo), place)) in windows.iter().zip(&places.windows).enumerate() {
         let alpha = if dragged.is_some_and(|d| d.window == index) {
@@ -249,6 +289,7 @@ where
             renderer,
             window,
             at,
+            geo.size.as_logical(),
             lerp(1.0, scale, t),
             alpha,
             output_scale,
@@ -269,10 +310,19 @@ where
         let mut card = *card;
         card.loc.y += drop;
         let (at, scale) = layout::fit(size, card);
-        for (window, geo) in placed(desktop) {
+        for (window, geo) in shown::windows(desktop) {
             let loc = geo.loc.as_logical().to_f64();
             let at = Point::from((at.x + loc.x * scale, at.y + loc.y * scale));
-            picture(renderer, &window, at, scale, alpha, output_scale, push);
+            picture(
+                renderer,
+                &window,
+                at,
+                geo.size.as_logical(),
+                scale,
+                alpha,
+                output_scale,
+                push,
+            );
         }
         push(CosmicElement::PixelShader(BackdropShader::element(
             renderer,
