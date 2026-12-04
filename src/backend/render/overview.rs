@@ -21,13 +21,14 @@ use super::{AsGlowRenderer, BackdropShader, CosmicElement};
 use crate::{
     comp_theme::CompTheme,
     shell::{
-        CosmicMapped, CosmicMappedRenderElement, Workspace,
+        CosmicMapped, CosmicMappedRenderElement, Workspace, desktop_label,
         overview::{
             self,
+            chrome::{self, DesktopInfo},
             layout::{self, Metrics, Rect},
         },
     },
-    utils::prelude::*,
+    utils::{iced::IcedElement, prelude::*},
 };
 
 fn lerp(a: f64, b: f64, t: f64) -> f64 {
@@ -88,6 +89,49 @@ fn picture<R>(
     }
 }
 
+/// The captions show once the windows have nearly arrived.
+fn caption_alpha(t: f64) -> f32 {
+    ((t - 0.8) / 0.2).clamp(0.0, 1.0) as f32
+}
+
+/// Brings `element` up to `model` at `size`, then pushes it at `at` (output-local).
+#[allow(clippy::too_many_arguments)]
+fn show<R>(
+    renderer: &mut R,
+    element: &IcedElement<chrome::Chrome>,
+    model: chrome::Chrome,
+    at: Point<f64, Logical>,
+    size: Size<f64, Logical>,
+    alpha: f32,
+    output_scale: f64,
+    out: &mut Vec<CosmicElement<R>>,
+) where
+    R: AsGlowRenderer + Renderer + ImportAll,
+    R::TextureId: Send + Clone + 'static,
+    CosmicMappedRenderElement<R>: RenderElement<R>,
+{
+    if alpha <= 0.0 {
+        return;
+    }
+    element.update_program(|program| {
+        let changed = *program != model;
+        if changed {
+            *program = model;
+        }
+        changed
+    });
+    element.resize(Size::from((size.w.ceil() as i32, size.h.ceil() as i32)));
+    element.push_render_elements(
+        renderer,
+        at.to_physical_precise_round(output_scale),
+        Scale::from(output_scale),
+        alpha,
+        [0; 4],
+        &mut |e| out.push(e.into()),
+        None,
+    );
+}
+
 /// The overview over `output`, topmost first; empty while it is closed.
 pub fn elements<R>(
     renderer: &mut R,
@@ -120,8 +164,56 @@ where
         .map(|(_, geo)| geo.size.as_logical().to_f64())
         .collect();
     let places = layout::layout(size, desktops.len(), &sizes, &metrics);
+    let infos: Vec<DesktopInfo> = desktops
+        .iter()
+        .enumerate()
+        .map(|(idx, desktop)| DesktopInfo {
+            name: desktop_label(idx, desktop.name.as_deref()),
+            current: desktop.handle == current.handle,
+            windows: placed(desktop)
+                .iter()
+                .map(|(window, geo)| (geo.as_logical().to_f64(), window.badge()))
+                .collect(),
+        })
+        .collect();
+    let (interaction, elements) =
+        overview::with(output, |o| (o.interaction.clone(), o.chrome.clone()));
+    // The strip comes down from above the screen.
+    let drop = (1.0 - t) * -(places.strip.loc.y + places.strip.size.h);
 
     let mut out = Vec::new();
+    let mut strip_chrome = Vec::new();
+    if let Some(elements) = &elements {
+        let current_info = infos.iter().find(|d| d.current);
+        if let Some(current_info) = current_info {
+            let grid =
+                chrome::Chrome::Grid(chrome::grid(&places, size, current_info, &interaction));
+            show(
+                renderer,
+                &elements.grid,
+                grid,
+                Point::default(),
+                size,
+                caption_alpha(t),
+                output_scale,
+                &mut out,
+            );
+        }
+        let strip =
+            chrome::Chrome::Strip(chrome::strip(&places, size, &infos, &interaction, theme));
+        let mut at = places.strip.loc;
+        at.y += drop;
+        show(
+            renderer,
+            &elements.strip,
+            strip,
+            at,
+            places.strip.size,
+            t as f32,
+            output_scale,
+            &mut strip_chrome,
+        );
+    }
     let push = &mut |e| out.push(e);
 
     // The current desktop's windows, each from where it is to its place in the grid.
@@ -142,9 +234,9 @@ where
             push,
         );
     }
+    out.append(&mut strip_chrome);
+    let push = &mut |e| out.push(e);
 
-    // The strip comes down from above the screen.
-    let drop = (1.0 - t) * -(places.strip.loc.y + places.strip.size.h);
     let alpha = t as f32;
     let radius = theme.radii_lg();
     let shapes = overview::with(output, |o| {

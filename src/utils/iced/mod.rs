@@ -883,6 +883,14 @@ impl<P: Program + Send + 'static> IcedElement<P> {
         self.refresh();
     }
 
+    /// Changes the program in place; rebuilds its view when `change` says it changed.
+    pub fn update_program(&self, change: impl FnOnce(&mut P) -> bool) {
+        let mut internal = self.lock();
+        if change(&mut internal.program) {
+            internal.update(UpdateSource::Forced);
+        }
+    }
+
     pub fn force_update(&self) {
         self.lock().update(UpdateSource::Forced);
     }
