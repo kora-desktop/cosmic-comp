@@ -1048,7 +1048,10 @@ impl State {
                 if event.state() == ButtonState::Pressed
                     && self.overview_press(&seat, button, serial)
                 {
-                    seat.supressed_buttons().add(button);
+                    // A menu or a window drag opened by the press takes its release.
+                    if !seat.get_pointer().unwrap().is_grabbed() {
+                        seat.supressed_buttons().add(button);
+                    }
                     return;
                 }
 
