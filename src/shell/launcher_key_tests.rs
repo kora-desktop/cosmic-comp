@@ -190,3 +190,42 @@ fn the_desktop_launcher_opens_where_the_person_works_not_over_the_game() {
         "no game"
     );
 }
+
+/// Game on the external screen, Play on the laptop's. The first Super switched the game's
+/// screen to its next desktop and left focus there, so the second opened the desktop launcher.
+#[test]
+fn super_twice_with_play_on_the_other_screen_stays_with_play() {
+    with_screens(|laptop, on_laptop, external, on_external| {
+        let game = playing_on(on_external, external);
+        let play = on_laptop.workspaces[PLAY].handle;
+        assert!(goes_to_play(external, on_external, GAME, &[&game], false));
+
+        let home = Some(on_external.workspaces[DESKTOP].handle);
+        let (screen, desktop) =
+            crate::dbus::game_mode::launcher_destination(external, Some((laptop, play)), home);
+        assert_eq!(&screen, laptop, "Play comes forward where it is");
+        assert_eq!(desktop, Some(play));
+
+        // Play now has focus on its own desktop: the second Super is Play's too.
+        assert!(goes_to_play(laptop, on_laptop, PLAY, &[&game], true));
+    });
+}
+
+/// With Play on the game's screen it takes the game's place; with no Play window, the
+/// desktop game mode was entered from does.
+#[test]
+fn the_launcher_on_the_game_s_screen_takes_its_place() {
+    with_screens(|_, _, external, on_external| {
+        let play = on_external.workspaces[PLAY].handle;
+        let home = Some(on_external.workspaces[DESKTOP].handle);
+        let launcher_destination = crate::dbus::game_mode::launcher_destination;
+        assert_eq!(
+            launcher_destination(external, Some((external, play)), home),
+            (external.clone(), Some(play))
+        );
+        assert_eq!(
+            launcher_destination(external, None, home),
+            (external.clone(), home)
+        );
+    });
+}
