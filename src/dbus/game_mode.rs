@@ -224,12 +224,6 @@ pub(crate) fn dismissed_when_game_returns(
     armed && on_output && !from_launcher
 }
 
-/// Whether an overlay claim draws a window over the game. The launcher's window is drawn
-/// there only while it is off screen: shown on its own desktop, its menus are its own.
-fn drawn_over_game(x11_overlay: bool, session_launcher: bool, on_screen: bool) -> bool {
-    x11_overlay || (session_launcher && !on_screen)
-}
-
 /// The rule behind [`is_session_quick_access`] for a window named as quick access.
 fn quick_access_from_launcher<C: PartialEq>(
     window_client: Option<&C>,
@@ -3474,13 +3468,8 @@ impl State {
             // A real X11 STEAM_OVERLAY/GAMESCOPE_EXTERNAL_OVERLAY window composites
             // via its own override-redirect render path, so don't stack a launcher
             // for it (that would wrongly show Grid over the game on Shift+Tab).
-            let is_overlay_window = |w: &CosmicSurface| {
-                drawn_over_game(
-                    w.is_overlay(),
-                    is_session_launcher_window(&shell, w),
-                    shell.window_on_screen(w),
-                )
-            };
+            // Never the launcher's own window: what it shows over a game is on overlay layers.
+            let is_overlay_window = |w: &CosmicSurface| w.is_overlay();
             let find = |wanted: &dyn Fn(&CosmicSurface) -> bool| {
                 shell.workspaces().spaces().find_map(|ws| {
                     // Normal mapped windows first, then fullscreen surfaces: when
@@ -3497,8 +3486,8 @@ impl State {
                         })
                 })
             };
-            // The quick-access menu's own window while it is open, else the
-            // launcher; nothing when the menu is a layer surface.
+            // The quick-access menu's own window while it is open, else an X11 overlay
+            // window; nothing when the menu is a layer surface.
             let surface = (active && asserted && !launcher_has_overlay_layer(&shell))
                 .then(|| {
                     find(&|w| is_session_quick_access(&shell, w))
@@ -3582,8 +3571,7 @@ impl State {
         }
         // The input grab follows the overlay onto the quick-access window, which
         // maps after the launcher has already asserted a blocking overlay.
-        // So does a blocking overlay whose surface resolves late: the launcher's
-        // window, once its quick-settings layer has slid away.
+        // So does a blocking overlay whose surface resolves late.
         let regrab = {
             let gm = &self.common.shell.read().game_mode;
             match (&gm.input_grab, &gm.overlay_surface) {
@@ -3635,7 +3623,8 @@ impl State {
     }
 
     /// Best-effort input grab for the native QAM (`SetOverlay(blocking)`): route
-    /// focus to a present overlay window, else the launcher.
+    /// focus to a present overlay window. The launcher's pieces over a game are layer
+    /// surfaces that ask for the keyboard themselves.
     fn grab_overlay_input(&mut self) {
         if !self.common.shell.read().game_mode.active {
             return;
@@ -3648,7 +3637,7 @@ impl State {
                     .spaces()
                     .flat_map(|ws| ws.mapped())
                     .flat_map(|m| m.windows().map(|(s, _)| s))
-                    .find(|w| w.is_overlay() || is_session_launcher_window(&shell, w))
+                    .find(CosmicSurface::is_overlay)
             })
         };
         if let Some(window) = target {
@@ -4178,16 +4167,6 @@ mod tests {
             Some("inc.kora.grid")
         ))));
         assert!(!launcher_sandbox_allowed(Some((Some(APP_ENGINE), None))));
-    }
-
-    #[test]
-    fn the_launcher_on_screen_is_not_mirrored_over_its_game() {
-        // The launcher on one screen and its game on another: its menu stays on its screen.
-        assert!(!drawn_over_game(false, true, true));
-        // Behind the game, it is drawn over it, as quick access was before its own window.
-        assert!(drawn_over_game(false, true, false));
-        assert!(!drawn_over_game(false, false, false));
-        assert!(drawn_over_game(true, false, true));
     }
 
     #[test]
