@@ -66,7 +66,19 @@ impl WorkspaceHandler for State {
                 Request::Assign { workspace, group } => {
                     let mut shell = self.common.shell.write();
                     let mut guard = self.common.workspace_state.update();
-                    shell.assign_desktop(&workspace, &group, &mut guard);
+                    let moved = shell.assign_desktop(&workspace, &group, &mut guard);
+                    // The protocol has no error to reply with, and the taskbar's menu has closed.
+                    if !moved
+                        && shell
+                            .workspaces()
+                            .group_of(&workspace)
+                            .is_some_and(|from| from != group)
+                    {
+                        self.common.dbus_state.system_toast(
+                            crate::fl!("desktop-move-failed"),
+                            crate::dbus::notifications::Tone::Destructive,
+                        );
+                    }
                 }
                 Request::SetTilingState { workspace, state } => {
                     let mut shell = self.common.shell.write();
