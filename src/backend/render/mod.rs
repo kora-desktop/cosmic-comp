@@ -1409,6 +1409,8 @@ where
         &output_geos,
         &mut |elem| elements.push(elem),
     );
+    // The pointer, a dragged window and menus stay over the overview.
+    let over_overview = elements.len();
 
     {
         let shell_guard = shell.read();
@@ -2323,7 +2325,7 @@ where
         ControlFlow::Continue(())
     })?;
 
-    // Over everything else on the output, the bar included.
+    // Over everything but the pointer and menus, the bar included.
     let shown = overview::elements(
         renderer,
         output,
@@ -2332,7 +2334,7 @@ where
         workspace,
         shell.overview_workspace().as_ref(),
     );
-    elements.splice(0..0, shown);
+    elements.splice(over_overview..over_overview, shown);
 
     let ws_elapsed = ws_start.elapsed();
     // Only log at debug level when workspace_elements takes a long time (>2ms)

@@ -9,6 +9,8 @@ use smithay::{
     utils::{Logical, Point, Serial},
 };
 
+use icetron_p::icetron_themes::{Icon, icons};
+
 use super::{
     Focus, Rename,
     input::Scene,
@@ -18,7 +20,7 @@ use crate::{
     fl,
     shell::{
         Shell, WorkspaceDelta,
-        grabs::{GrabStartData, Item, MenuAlignment, MenuGrab},
+        grabs::{GrabStartData, Item, MenuGrab},
     },
     state::State,
     utils::prelude::*,
@@ -118,6 +120,22 @@ pub fn monitor_labels(names: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Each entry's glyph, as the panel's overview menus draw them.
+fn icon(entry: &Entry, fullscreen: bool) -> Option<Icon> {
+    Some(match entry {
+        Entry::Rename => icons::PENCIL,
+        Entry::NewDesktop => icons::PLUS,
+        Entry::DesktopToMonitor(_) => icons::MONITOR,
+        Entry::CloseAll | Entry::Close => icons::X,
+        Entry::Delete => icons::TRASH,
+        Entry::Fullscreen if fullscreen => icons::SHRINK,
+        Entry::Fullscreen => icons::EXPAND,
+        Entry::Minimize => icons::MINIMIZE,
+        Entry::Settings => icons::SETTINGS,
+        Entry::WindowToDesktop(_) | Entry::WindowToMonitor(_) => return None,
+    })
+}
+
 fn plain(s: String) -> String {
     crate::dbus::notifications::plain(s)
 }
@@ -149,6 +167,10 @@ impl State {
         drop(shell);
 
         let groups = entries(target, scene.desktops.len(), scene.current, others.len());
+        let fullscreen = match target {
+            Target::Window(i) => scene.windows.get(i).is_some_and(|w| w.is_fullscreen()),
+            _ => false,
+        };
         let mut items = Vec::new();
         for group in groups {
             if !items.is_empty() {
@@ -164,20 +186,23 @@ impl State {
                 match entry {
                     Entry::WindowToDesktop(_) => to_desktop.push(item),
                     Entry::WindowToMonitor(_) => to_monitor.push(item),
-                    _ => items.push(item),
+                    _ => items.push(match icon(&entry, fullscreen) {
+                        Some(glyph) => item.icon(glyph),
+                        None => item,
+                    }),
                 }
             }
             if !to_desktop.is_empty() {
-                items.push(Item::new_submenu(
-                    fl!("overview-menu-to-desktop"),
-                    to_desktop,
-                ));
+                items.push(
+                    Item::new_submenu(fl!("overview-menu-to-desktop"), to_desktop)
+                        .icon(icons::LAYERS),
+                );
             }
             if !to_monitor.is_empty() {
-                items.push(Item::new_submenu(
-                    fl!("overview-menu-to-monitor"),
-                    to_monitor,
-                ));
+                items.push(
+                    Item::new_submenu(fl!("overview-menu-to-monitor"), to_monitor)
+                        .icon(icons::MONITOR),
+                );
             }
         }
 
@@ -190,13 +215,11 @@ impl State {
             location: pointer.current_location(),
         };
         let position = at.as_local().to_global(output).to_i32_round();
-        let grab = MenuGrab::new(
+        let grab = MenuGrab::new_halo(
             GrabStartData::Pointer(start),
             seat,
             items.into_iter(),
             position,
-            MenuAlignment::CORNER,
-            None,
             self.common.event_loop_handle.clone(),
             theme,
         );
@@ -326,7 +349,7 @@ impl State {
             (Target::Window(i), Entry::Fullscreen) if window(i)?.is_fullscreen() => {
                 let surface = window(i)?.surface();
                 Item::new(
-                    fl!("overview-menu-exit-fullscreen"),
+                    fl!("overview-menu-leave-fullscreen"),
                     on_idle(move |state| {
                         let evlh = state.common.event_loop_handle.clone();
                         let seat = state.common.shell.read().seats.last_active().clone();
