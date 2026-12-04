@@ -151,6 +151,11 @@ version = "0.2.0"
 features = ["svg"]
 optional = true
 
+[dev-dependencies]
+# A real client in the protocol tests.
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+
 [features]
 debug = ["egui", "egui_plot", "smithay-egui", "anyhow/backtrace"]
 default = ["systemd"]

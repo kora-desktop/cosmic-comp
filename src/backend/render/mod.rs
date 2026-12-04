@@ -102,9 +102,11 @@ pub mod capture_exclusion;
 pub mod cursor;
 pub mod element;
 pub mod gpu_profiler;
+pub mod overview;
 pub mod perf_badge;
 pub mod shadow;
 pub mod shatter;
+pub mod workspace_preview;
 // MERGE: our `blur` + `clipped_surface` modules are replaced by upstream's
 // `wayland::{blur_effect, clipped_surface}` (PR #2179 frosted glass).
 pub mod wayland;
@@ -1408,6 +1410,8 @@ where
         &output_geos,
         &mut |elem| elements.push(elem),
     );
+    // The pointer, a dragged window and menus stay over the overview.
+    let over_overview = elements.len();
 
     {
         let shell_guard = shell.read();
@@ -1928,6 +1932,44 @@ where
                 // Neighbor squish (e.g. kora-panel bottom bar tracking a side
                 // panel slide). Computed once so both the surface content AND its
                 // shadow scale by the same factor about the left edge.
+                // Desktops the client placed on this surface, over its own content.
+                if crate::wayland::protocols::workspace_preview::any_previews() {
+                    let frame = workspace_preview::SurfaceFrame {
+                        origin: surface_render_phys_loc,
+                        output_scale: scale,
+                        zoom: is_scaling.then_some((open_origin_phys, f64::from(anim_scale))),
+                    };
+                    let previews = workspace_preview::elements(
+                        renderer,
+                        &shell,
+                        layer.wl_surface(),
+                        frame,
+                        alpha,
+                        &mut |renderer| {
+                            let mut own = Vec::new();
+                            push_render_elements_from_surface_tree(
+                                renderer,
+                                layer.wl_surface(),
+                                surface_render_phys_loc,
+                                geometry.to_f64(),
+                                Scale::from(scale),
+                                alpha,
+                                false,
+                                radii,
+                                padded.to_f64(),
+                                blur_strength,
+                                FRAME_TIME_FILTER,
+                                &mut |elem| own.push(elem),
+                                None,
+                            );
+                            own
+                        },
+                    );
+                    for elem in previews {
+                        elements.extend(crop_to_output(elem).map(Into::into));
+                    }
+                }
+
                 if is_scaling {
                     // OPENING or CLOSING: render the surface tree as bare Wayland
                     // elements (alpha already baked in via `alpha`), then wrap each
@@ -2321,6 +2363,17 @@ where
 
         ControlFlow::Continue(())
     })?;
+
+    // Over everything but the pointer and menus, the bar included.
+    let shown = overview::elements(
+        renderer,
+        output,
+        &theme,
+        &set.workspaces,
+        workspace,
+        shell.overview_workspace().as_ref(),
+    );
+    elements.splice(over_overview..over_overview, shown);
 
     let ws_elapsed = ws_start.elapsed();
     // Only log at debug level when workspace_elements takes a long time (>2ms)
