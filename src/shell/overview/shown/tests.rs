@@ -93,7 +93,41 @@ fn closing_it_still_draws_them_but_lets_them_rest() {
         });
         assert_eq!(drawn(output, set).len(), set.workspaces.len() - 1);
         assert!(!overview::keeps_awake(output), "not while it fades");
-        overview::with(output, |o| o.progress(now + run, run));
+        overview::with(output, |o| o.settle(now + run));
         assert!(drawn(output, set).is_empty(), "closed");
     });
+}
+
+/// Clicking a window raises it as the overview closes; the windows used to trade
+/// grid places at that moment and flew home from each other's spots.
+#[test]
+fn a_raised_window_keeps_its_grid_place() {
+    let mut seen = Vec::new();
+    let opened = [Some("store"), Some("settings"), Some("files")];
+    assert_eq!(slots(&opened, &mut seen), vec![0, 1, 2]);
+    // Settings, clicked, is now on top.
+    let raised = [Some("settings"), Some("store"), Some("files")];
+    let order = slots(&raised, &mut seen);
+    let places: Vec<_> = order.iter().map(|&i| raised[i].unwrap()).collect();
+    assert_eq!(places, ["store", "settings", "files"]);
+    // A window that opens meanwhile takes the next place, and one without a name the last.
+    let more = [
+        None,
+        Some("term"),
+        Some("settings"),
+        Some("store"),
+        Some("files"),
+    ];
+    let order = slots(&more, &mut seen);
+    let places: Vec<_> = order.iter().map(|&i| more[i]).collect();
+    assert_eq!(
+        places,
+        [
+            Some("store"),
+            Some("settings"),
+            Some("files"),
+            Some("term"),
+            None
+        ]
+    );
 }

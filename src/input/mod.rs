@@ -816,6 +816,7 @@ impl State {
                         },
                     );
                     ptr.frame(self);
+                    self.overview_hover(&seat);
 
                     // If pointer is now in a constraint region and window is in focused, activate it
                     if let Some((target, under, surface_location)) =
@@ -994,6 +995,7 @@ impl State {
                         },
                     );
                     ptr.frame(self);
+                    self.overview_hover(&seat);
 
                     // Record for input-latency measurement (see PointerMotion arm).
                     self.record_pointer_latency(smithay::backend::input::Event::time(&event));
@@ -3320,6 +3322,11 @@ impl State {
         // desktop paints behind it. It is a render element only, so without this the
         // pointer would hover and click windows the user cannot see.
         if crate::backend::kms::handoff_active() {
+            return None;
+        }
+        // The overview covers its output and answers the pointer itself: nothing it
+        // hides may hover or set the cursor.
+        if crate::shell::overview::is_shown(output) {
             return None;
         }
 

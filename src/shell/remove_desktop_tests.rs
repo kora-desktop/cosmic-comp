@@ -175,3 +175,71 @@ fn landing_order_is_next_then_previous_then_the_spare() {
     // Only the spare is left.
     assert_eq!(desktop_landing(1, 0, true), 0);
 }
+
+/// Moves the shown desktop's windows to the next one, as the overview does.
+fn empty_shown(
+    sets: &mut IndexMap<Output, WorkspaceSet>,
+    state: &mut WorkspaceState<State>,
+    global: bool,
+) -> (Vec<WorkspaceHandle>, bool) {
+    let display = Display::<State>::new().unwrap();
+    let activation = XdgActivationState::new::<State>(&display.handle());
+    let before = handles(&sets[0]);
+    let landed = leave_emptied_desktop(
+        sets,
+        global,
+        &before[0],
+        &before[1],
+        &mut state.update(),
+        &activation,
+    );
+    for set in sets.values_mut() {
+        set.ensure_last_empty(&mut state.update(), &activation, &[]);
+    }
+    (before, landed)
+}
+
+/// Dragging every window off the desktop on screen in the overview left it
+/// behind, empty, because the shell keeps the desktop it shows.
+#[test]
+fn a_desktop_emptied_by_a_move_goes_and_its_output_shows_where_they_went() {
+    two_outputs(3, |sets, state| {
+        let (before, landed) = empty_shown(sets, state, false);
+        assert!(landed);
+        let after = handles(&sets[0]);
+        assert!(!after.contains(&before[0]), "{before:?} -> {after:?}");
+        assert_eq!(sets[0].workspaces[sets[0].active].handle, before[1]);
+        assert!(sets[0].previously_active.is_none());
+        assert_eq!(sets[1].active, 0, "the other output keeps its desktop");
+    });
+}
+
+#[test]
+fn global_desktops_all_move_to_where_the_windows_went() {
+    two_outputs(3, |sets, state| {
+        let (_, landed) = empty_shown(sets, state, true);
+        assert!(landed);
+        let idx = sets[0].active;
+        assert_eq!(sets[1].active, idx);
+    });
+}
+
+#[test]
+fn a_pinned_desktop_stays_shown_when_emptied() {
+    two_outputs(3, |sets, state| {
+        sets[0].workspaces[0].pinned = true;
+        let (before, landed) = empty_shown(sets, state, false);
+        assert!(!landed);
+        assert_eq!(sets[0].workspaces[sets[0].active].handle, before[0]);
+    });
+}
+
+#[test]
+fn a_desktop_not_on_screen_is_left_to_the_usual_pruning() {
+    two_outputs(3, |sets, state| {
+        sets[0].active = 2;
+        let (before, landed) = empty_shown(sets, state, false);
+        assert!(!landed, "nothing to hand over");
+        assert_eq!(sets[0].workspaces[sets[0].active].handle, before[2]);
+    });
+}

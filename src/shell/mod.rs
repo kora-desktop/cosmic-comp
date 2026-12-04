@@ -1755,6 +1755,41 @@ fn remove_desktop_in(
     Some(true)
 }
 
+/// After a window moved from `from` to `to`: when that emptied the desktop on
+/// screen, show `to` at once, so the set's pruning takes the empty one away as
+/// it does any it is not showing. `true` when it landed.
+fn leave_emptied_desktop(
+    sets: &mut IndexMap<Output, WorkspaceSet>,
+    global: bool,
+    from: &WorkspaceHandle,
+    to: &WorkspaceHandle,
+    workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    xdg_activation_state: &XdgActivationState,
+) -> bool {
+    let Some(set) = sets
+        .values()
+        .find(|set| set.workspaces.iter().any(|w| w.handle == *from))
+    else {
+        return false;
+    };
+    let (Some(idx), Some(into)) = (
+        set.workspaces.iter().position(|w| w.handle == *from),
+        set.workspaces.iter().position(|w| w.handle == *to),
+    ) else {
+        return false;
+    };
+    if set.active != idx || !set.workspaces[idx].can_auto_remove(xdg_activation_state) {
+        return false;
+    }
+    // Global desktops move together: every output shows the same index.
+    for set in sets.values_mut() {
+        if global || set.workspaces.get(idx).is_some_and(|w| w.handle == *from) {
+            set.land_on(into, workspace_state);
+        }
+    }
+    true
+}
+
 /// Where an output lands when the desktop it showed, at `removed`, is gone
 /// and `len` are left: the next desktop, else the one before, and the empty
 /// spare that ends a dynamic set only when there is no other.
@@ -4018,6 +4053,39 @@ impl Shell {
             }
         }
         false
+    }
+
+    /// Prunes the desktop a moved window left empty, even the one on screen,
+    /// which hands over to `to`. Explicit desktops are never taken away.
+    pub fn drop_emptied_desktop(
+        &mut self,
+        from: &WorkspaceHandle,
+        to: &WorkspaceHandle,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+        xdg_activation_state: &XdgActivationState,
+    ) -> bool {
+        let Some(realm) = self.realms.values_mut().find(|realm| {
+            realm
+                .sets
+                .values()
+                .any(|set| set.workspaces.iter().any(|w| w.handle == *from))
+        }) else {
+            return false;
+        };
+        if !realm.dynamic {
+            return false;
+        }
+        let global = realm.mode == WorkspaceMode::Global;
+        let landed = leave_emptied_desktop(
+            &mut realm.sets,
+            global,
+            from,
+            to,
+            workspace_state,
+            xdg_activation_state,
+        );
+        realm.refresh(workspace_state, xdg_activation_state);
+        landed
     }
 
     /// The realm holding `handle`, active or not.

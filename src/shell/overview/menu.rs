@@ -507,6 +507,17 @@ pub(super) fn move_window(
             &state.common.event_loop_handle,
         ),
     };
+    let xdg = &state.common.xdg_activation_state;
+    if shell.drop_emptied_desktop(&from, &to, &mut update, xdg) {
+        // The strip lost a card: indices into it are stale.
+        for output in shell.outputs() {
+            super::with(output, |o| {
+                o.interaction.focus = None;
+                o.interaction.target = None;
+                o.interaction.hover = None;
+            });
+        }
+    }
 }
 
 #[cfg(test)]

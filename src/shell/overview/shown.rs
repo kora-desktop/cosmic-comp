@@ -6,8 +6,9 @@
 use smithay::{
     desktop::{WindowSurfaceType, space::SpaceElement},
     output::Output,
-    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    reexports::wayland_server::{Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
     utils::Rectangle,
+    wayland::seat::WaylandFocus,
 };
 
 use super::chrome::Badge;
@@ -50,6 +51,11 @@ impl Shown {
         }
     }
 
+    /// Names the window for as long as it lives, without holding it.
+    pub fn key(&self) -> Option<ObjectId> {
+        self.surface().wl_surface().map(|surface| surface.id())
+    }
+
     pub fn is_fullscreen(&self) -> bool {
         matches!(self, Shown::Fullscreen(..))
     }
@@ -87,6 +93,34 @@ pub fn windows(workspace: &Workspace) -> Vec<(Shown, Rectangle<i32, Local>)> {
         ))
     });
     fullscreen.chain(mapped).collect()
+}
+
+/// The current desktop's windows on `output` in their grid order: each keeps the
+/// place it had when the overview first showed it, so raising one does not swap places.
+pub fn in_grid(output: &Output, workspace: &Workspace) -> Vec<(Shown, Rectangle<i32, Local>)> {
+    let live = windows(workspace);
+    let keys: Vec<_> = live.iter().map(|(window, _)| window.key()).collect();
+    let order = super::with(output, |o| slots(&keys, &mut o.seen));
+    let mut live: Vec<_> = live.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| live[i].take()).collect()
+}
+
+/// Indices into `live` in slot order, each key placed where it was first seen; new
+/// ones go after, and are noted in `seen`.
+pub fn slots<K: PartialEq + Clone>(live: &[Option<K>], seen: &mut Vec<K>) -> Vec<usize> {
+    for key in live.iter().flatten() {
+        if !seen.contains(key) {
+            seen.push(key.clone());
+        }
+    }
+    let mut order: Vec<usize> = (0..live.len()).collect();
+    order.sort_by_key(|&i| {
+        live[i]
+            .as_ref()
+            .and_then(|key| seen.iter().position(|s| s == key))
+            .unwrap_or(usize::MAX)
+    });
+    order
 }
 
 /// The desktops of `set`, on `output`, whose windows the overview there draws

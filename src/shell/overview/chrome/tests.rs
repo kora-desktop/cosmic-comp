@@ -9,6 +9,7 @@ use smithay::utils::Size;
 use super::*;
 use crate::shell::overview::{
     Focus, Interaction, Rename,
+    input::Hit,
     layout::{self, Metrics},
 };
 
@@ -254,4 +255,46 @@ fn the_strip_is_titled_with_its_workspace_as_the_bar_names_it() {
         drawn.iter().any(|(text, _)| text.as_str() == "Meridian"),
         "{drawn:?}"
     );
+}
+
+/// The pointer lights one thing at a time: the card, the window or the close mark under it.
+#[test]
+fn what_the_pointer_is_over_is_lit() {
+    let theme = theme();
+    let desktops = desktops();
+    let places = laid_out(&theme, &desktops);
+    let over = |hover| Interaction {
+        hover: Some(hover),
+        ..Interaction::default()
+    };
+    let lit_cards = |state: &Interaction| -> Vec<bool> {
+        strip(&places, Size::from(OUTPUT), &desktops, None, state, &theme)
+            .cards
+            .iter()
+            .map(|c| c.hovered)
+            .collect()
+    };
+    let lit_windows = |state: &Interaction| -> Vec<bool> {
+        grid(&places, Size::from(OUTPUT), &desktops[0], state)
+            .captions
+            .iter()
+            .map(|c| c.hovered)
+            .collect()
+    };
+    assert_eq!(lit_cards(&over(Hit::Desktop(1))), [false, true]);
+    assert_eq!(lit_windows(&over(Hit::Desktop(1))), [false, false]);
+    assert_eq!(lit_windows(&over(Hit::Window(1))), [false, true]);
+    assert_eq!(lit_cards(&over(Hit::Window(1))), [false, false]);
+    let close = strip(
+        &places,
+        Size::from(OUTPUT),
+        &desktops,
+        None,
+        &over(Hit::Close),
+        &theme,
+    );
+    assert!(close.close_hovered);
+    let none = Interaction::default();
+    assert!(!strip(&places, Size::from(OUTPUT), &desktops, None, &none, &theme).close_hovered);
+    assert_eq!(lit_cards(&none), [false, false]);
 }
