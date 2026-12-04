@@ -1275,6 +1275,19 @@ fn swap_desktops(
     true
 }
 
+/// Where desktop `on`, shown on `was` before desktops moved, is now: its output and index
+/// there, when it went to another output.
+fn moved_desktop_place(
+    sets: &IndexMap<Output, WorkspaceSet>,
+    on: &WorkspaceHandle,
+    was: &Output,
+) -> Option<(Output, usize)> {
+    sets.iter().find_map(|(output, set)| {
+        let idx = set.workspaces.iter().position(|w| w.handle == *on)?;
+        (output != was).then(|| (output.clone(), idx))
+    })
+}
+
 /// Re-home the fullscreen desktops in `homes` (desktop, home) that are among `moved` and
 /// whose home stayed on another output: the desktop before it there (after it, for the
 /// first), or that one's own home when it is a fullscreen desktop too. Returns those left
@@ -3687,6 +3700,53 @@ impl Shell {
             self.follow_game_desktops();
         }
         swapped
+    }
+
+    /// The desktop each seat is on: the one on screen where its active window is.
+    pub fn desktops_seats_are_on(&self) -> Vec<(Seat<State>, Output, WorkspaceHandle)> {
+        self.seats
+            .iter()
+            .filter_map(|seat| {
+                let output = seat.active_window_output();
+                let handle = self.active_space(&output)?.handle;
+                Some((seat.clone(), output, handle))
+            })
+            .collect()
+    }
+
+    /// Keep each seat in `on` with its desktop where that desktop moved to another output:
+    /// show it there and make that output the seat's. Returns the window each such seat's
+    /// keyboard goes to.
+    pub fn follow_moved_desktops(
+        &mut self,
+        on: Vec<(Seat<State>, Output, WorkspaceHandle)>,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> Vec<(Seat<State>, Option<KeyboardFocusTarget>)> {
+        let mut follows = Vec::new();
+        for (seat, was, handle) in on {
+            let Some((output, idx)) = moved_desktop_place(&self.workspaces().sets, &handle, &was)
+            else {
+                continue;
+            };
+            if self.workspaces().active_num(&output).1 != idx {
+                let _ = self.activate(
+                    &output,
+                    idx,
+                    WorkspaceDelta::new_shortcut(),
+                    workspace_state,
+                );
+            }
+            seat.set_active_output(&output);
+            seat.set_focused_output(Some(&output));
+            seat.set_window_output(Some(&output));
+            let target = self
+                .workspaces()
+                .space_for_handle(&handle)
+                .and_then(|workspace| workspace.focus_stack.get(&seat).last().cloned())
+                .map(Into::<KeyboardFocusTarget>::into);
+            follows.push((seat, target));
+        }
+        follows
     }
 
     /// Remove `handle`. A desktop with windows hands them to the one before it

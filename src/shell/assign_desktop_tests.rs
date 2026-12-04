@@ -423,3 +423,44 @@ fn alone_on_its_new_output_it_has_no_home() {
         );
     });
 }
+
+/// A seat goes with the desktop it was on, swapped or moved, and not with another.
+#[test]
+fn a_seat_follows_only_the_desktop_it_was_on() {
+    two_outputs(2, |sets, state| {
+        sets[0].active = 0;
+        sets[1].active = 0;
+        let built_in = sets.get_index(0).unwrap().0.clone();
+        let external = sets.get_index(1).unwrap().0.clone();
+        let mine = sets[0].workspaces[0].handle;
+        let other = sets[1].workspaces[0].handle;
+        let spare = sets[0].workspaces[1].handle;
+        assert!(swap_desktops(
+            sets,
+            WorkspaceMode::OutputBound,
+            &mine,
+            &other,
+            &mut state.update(),
+        ));
+        assert_eq!(
+            moved_desktop_place(sets, &mine, &built_in),
+            Some((external.clone(), 0))
+        );
+        assert_eq!(moved_desktop_place(sets, &spare, &built_in), None);
+
+        let external_group = sets[1].group;
+        assert!(assign_desktop(
+            sets,
+            WorkspaceMode::OutputBound,
+            &spare,
+            &external_group,
+            &mut state.update(),
+        ));
+        assert_eq!(moved_desktop_place(sets, &mine, &external), None);
+        let at = handles(&sets[1]).iter().position(|h| *h == spare).unwrap();
+        assert_eq!(
+            moved_desktop_place(sets, &spare, &built_in),
+            Some((external, at))
+        );
+    });
+}
