@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="kora_workspace_preview_v1">
+  <copyright><![CDATA[
+    Copyright © 2026 Playtron
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  ]]></copyright>
+
+  <description summary="desktops drawn live into a client's surface">
+    A shell component such as a desktop switcher shows small pictures of
+    desktops. Copying each desktop to the client and drawing it again there
+    costs a full render and a copy per picture, and a picture of a desktop
+    that holds the client's own surface feeds back into itself, so such
+    pictures are taken once and go stale.
+
+    With this protocol the client marks where a desktop goes on its surface
+    and the compositor draws that desktop's windows there itself, scaled
+    down, every time it composes the surface. Only windows are drawn: layer
+    surfaces such as panels and wallpapers are not part of a preview. The
+    client draws whatever should show under the windows, a wallpaper for
+    example, in its own content.
+
+    Warning! The protocol described in this file is currently in the testing
+    phase. Backward compatible changes may be added together with the
+    corresponding interface version bump. Backward incompatible changes can
+    only be done by creating a new major version of the extension.
+  </description>
+
+  <interface name="kora_workspace_preview_manager_v1" version="1">
+    <description summary="creates desktop previews">
+      Creates previews that place a desktop on a surface.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager">
+        Informs the server that the client will no longer use this global.
+        Previews already created keep working.
+      </description>
+    </request>
+
+    <request name="get_preview">
+      <description summary="place a desktop on a surface">
+        Creates a preview of the desktop `workspace` on `surface`. It shows
+        nothing until a geometry is set and the surface committed. A surface
+        may hold any number of previews; they are drawn in the order they were
+        created, the last on top.
+      </description>
+      <arg name="id" type="new_id" interface="kora_workspace_preview_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="workspace" type="object" interface="ext_workspace_handle_v1"/>
+    </request>
+  </interface>
+
+  <interface name="kora_workspace_preview_v1" version="1">
+    <description summary="a desktop drawn into part of a surface">
+      The place on its surface where a desktop is drawn. All state is
+      double-buffered: it applies on the surface's next wl_surface.commit.
+      The desktop's windows are drawn over the surface's own content, scaled
+      as a whole to fit the geometry's width, and clipped to the geometry
+      with rounded corners and to the clip rectangle.
+    </description>
+
+    <enum name="error">
+      <entry name="invalid_size" value="0" summary="a negative width, height or radius"/>
+      <entry name="invalid_above" value="1" summary="the above array is not whole rectangles"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="remove the preview">
+        The preview is removed from the surface on its next commit.
+      </description>
+    </request>
+
+    <request name="set_geometry">
+      <description summary="where the desktop is drawn">
+        Surface-local coordinates. A width or height of zero hides the
+        preview. `radius` rounds the corners.
+      </description>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="radius" type="int"/>
+    </request>
+
+    <request name="set_clip">
+      <description summary="the part of the surface the preview may cover">
+        Surface-local coordinates, for a preview in a scrolled area that is
+        partly out of view. A width or height of zero removes the clip.
+      </description>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </request>
+
+    <request name="set_above">
+      <description summary="parts of the surface drawn over the preview">
+        Rounded rectangles of the surface's own content that stay on top of
+        the windows, such as a badge drawn on the picture: an array of 32-bit
+        integers, five per rectangle (x, y, width, height, radius), in
+        surface-local coordinates. An empty array removes them.
+      </description>
+      <arg name="rectangles" type="array"/>
+    </request>
+  </interface>
+</protocol>
