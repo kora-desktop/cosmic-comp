@@ -172,3 +172,79 @@ fn a_press_becomes_a_drag_only_past_the_slop() {
     d.moved_to(from);
     assert!(d.moved);
 }
+
+fn display(name: &str, x: i32) -> Output {
+    use smithay::output::{Mode, PhysicalProperties, Subpixel};
+    let output = Output::new(
+        name.into(),
+        PhysicalProperties {
+            size: (300, 200).into(),
+            subpixel: Subpixel::Unknown,
+            make: "test".into(),
+            model: "test".into(),
+            serial_number: String::new(),
+        },
+    );
+    output.change_current_state(
+        Some(Mode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        }),
+        None,
+        None,
+        Some((x, 0).into()),
+    );
+    output
+}
+
+fn realm() -> Workspaces {
+    Workspaces {
+        sets: indexmap::IndexMap::new(),
+        backup_set: None,
+        layout: cosmic_comp_config::workspace::WorkspaceLayout::default(),
+        mode: cosmic_comp_config::workspace::WorkspaceMode::OutputBound,
+        tiling_enabled: false,
+        autotile: false,
+        autotile_behavior: cosmic_comp_config::TileBehavior::default(),
+        theme: crate::comp_theme::CompTheme::default(),
+        appearance: cosmic_comp_config::AppearanceConfig::default(),
+        persisted_workspaces: Vec::new(),
+        dynamic: false,
+        fullscreen_desktops: Vec::new(),
+        left_on_screen: Vec::new(),
+    }
+}
+
+/// With another desktop on the external screen than on the built-in one, each
+/// output's overview takes its own as current, not the first screen's.
+#[test]
+fn each_output_shows_its_own_current_desktop() {
+    let display_handle = smithay::reexports::wayland_server::Display::<State>::new().unwrap();
+    let mut state = crate::wayland::protocols::workspace::WorkspaceState::<State>::new(
+        &display_handle.handle(),
+        |_| true,
+    );
+    let (built_in, external) = (display("eDP-test", 0), display("HDMI-test", 1920));
+    let mut realm = realm();
+    realm.add_output(&built_in, &mut state.update());
+    realm.add_output(&external, &mut state.update());
+    let set = realm.sets.get_mut(&external).unwrap();
+    while set.workspaces.len() < 3 {
+        set.add_empty_workspace(&mut state.update());
+    }
+    set.active = 2;
+    let ext: Vec<_> = set.workspaces.iter().map(|w| w.handle).collect();
+    let main = realm.sets[&built_in].workspaces[realm.sets[&built_in].active].handle;
+
+    let on_external = Scene::in_realm(&realm, &external, metrics()).unwrap();
+    assert_eq!(
+        on_external.desktops, ext,
+        "the strip lists the output's own"
+    );
+    assert_eq!(on_external.desktops[on_external.current], ext[2]);
+    assert_ne!(on_external.desktops[on_external.current], main);
+
+    let on_built_in = Scene::in_realm(&realm, &built_in, metrics()).unwrap();
+    assert_eq!(on_built_in.desktops[on_built_in.current], main);
+    assert!(!on_built_in.desktops.iter().any(|d| ext.contains(d)));
+}
