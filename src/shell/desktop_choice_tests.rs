@@ -112,3 +112,28 @@ fn a_dialog_over_the_game_goes_with_its_parent_and_takes_no_screen() {
         assert_eq!(over_game(app, Parent::Elsewhere, game), OverGame::Stays);
     }
 }
+
+#[test]
+fn an_app_over_another_apps_fullscreen_desktop_goes_to_its_home() {
+    let h = handles(2);
+    let home = h[0];
+    // Slate opened while Play is fullscreen on its own desktop.
+    assert_eq!(
+        off_fullscreen_desktop(true, Parent::None, false, home),
+        Some(home)
+    );
+    // Play's own new window, a dialog, or something that is not an app's stays.
+    assert_eq!(off_fullscreen_desktop(true, Parent::None, true, home), None);
+    assert_eq!(
+        off_fullscreen_desktop(true, Parent::On(h[1]), false, home),
+        None
+    );
+    assert_eq!(
+        off_fullscreen_desktop(true, Parent::Elsewhere, false, home),
+        None
+    );
+    assert_eq!(
+        off_fullscreen_desktop(false, Parent::None, false, home),
+        None
+    );
+}

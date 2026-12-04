@@ -58,7 +58,8 @@ cargo test
 - Preserve the controller pid and base-layer priority when adopting a new surface.
   A surface can still be alive after X11 unmaps it; check workspace membership too.
 - Game mode never hides an app the user opens: over the launcher it draws it on top; over a
-  game it gives it an empty desktop beside the game's and shows that desktop. Only an app's
+  game it gives it an empty desktop beside the game's and shows that desktop. An app opened
+  on another app's fullscreen desktop (Play's) goes to that desktop's home, shown. Only an app's
   own new window moves: a dialog goes with its parent; layer surfaces and popups never reach
   `map_window`.
 - Client unfullscreen requests cannot release the controller's surface. Repairing
