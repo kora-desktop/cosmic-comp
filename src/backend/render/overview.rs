@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Draws the desktop overview (`shell::overview`) in the compositor's own pass:
+//! each window from its current buffer, shrunk on the GPU, so nothing is
+//! copied and no client redraws for it.
+
+use std::time::Instant;
+
+use iced_core::Color;
+use smithay::{
+    backend::renderer::{
+        ImportAll, Renderer,
+        element::{RenderElement, utils::RescaleRenderElement},
+    },
+    desktop::space::SpaceElement,
+    output::Output,
+    utils::{Logical, Point, Rectangle, Scale, Size},
+};
+
+use super::{AsGlowRenderer, BackdropShader, CosmicElement};
+use crate::{
+    comp_theme::CompTheme,
+    shell::{
+        CosmicMapped, CosmicMappedRenderElement, Workspace,
+        overview::{
+            self,
+            layout::{self, Metrics, Rect},
+        },
+    },
+    utils::prelude::*,
+};
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+fn rgb(c: Color) -> [f32; 3] {
+    [c.r, c.g, c.b]
+}
+
+fn local(rect: Rect) -> Rectangle<i32, Local> {
+    Rectangle::new(
+        (rect.loc.x.round() as i32, rect.loc.y.round() as i32).into(),
+        (rect.size.w.round() as i32, rect.size.h.round() as i32).into(),
+    )
+}
+
+/// The windows of a desktop with their places on it, in stacking order.
+fn placed(workspace: &Workspace) -> Vec<(CosmicMapped, Rectangle<i32, Local>)> {
+    workspace
+        .mapped()
+        .filter_map(|mapped| Some((mapped.clone(), workspace.element_geometry(mapped)?)))
+        .collect()
+}
+
+/// Pushes `window` drawn at full size with its top-left at `at`, shrunk by `scale` about it.
+fn picture<R>(
+    renderer: &mut R,
+    window: &CosmicMapped,
+    at: Point<f64, Logical>,
+    scale: f64,
+    alpha: f32,
+    output_scale: f64,
+    push: &mut dyn FnMut(CosmicElement<R>),
+) where
+    R: AsGlowRenderer + Renderer + ImportAll,
+    R::TextureId: Send + Clone + 'static,
+    CosmicMappedRenderElement<R>: RenderElement<R>,
+{
+    let origin = at.to_physical_precise_round(output_scale);
+    let location = (at - window.geometry().loc.to_f64()).to_physical_precise_round(output_scale);
+    let (mut above, mut below) = (Vec::new(), Vec::new());
+    window.push_render_elements::<R>(
+        renderer,
+        location,
+        None,
+        Scale::from(output_scale),
+        alpha,
+        None,
+        None,
+        &mut |e| above.push(e),
+        &mut |e| below.push(e),
+    );
+    for e in above.into_iter().chain(below) {
+        push(CosmicElement::MoveGrab(RescaleRenderElement::from_element(
+            e, origin, scale,
+        )));
+    }
+}
+
+/// The overview over `output`, topmost first; empty while it is closed.
+pub fn elements<R>(
+    renderer: &mut R,
+    output: &Output,
+    theme: &CompTheme,
+    desktops: &[Workspace],
+    current: &Workspace,
+) -> Vec<CosmicElement<R>>
+where
+    R: AsGlowRenderer + Renderer + ImportAll,
+    R::TextureId: Send + Clone + 'static,
+    CosmicMappedRenderElement<R>: RenderElement<R>,
+{
+    let duration = if theme.reduced_motion {
+        std::time::Duration::ZERO
+    } else {
+        theme.motion.overview
+    };
+    let Some(t) = overview::with(output, |o| o.progress(Instant::now(), duration)) else {
+        return Vec::new();
+    };
+    let t = f64::from(theme.motion.overview_ease(t as f32));
+    let output_scale = output.current_scale().fractional_scale();
+    let size: Size<f64, Logical> = output.geometry().size.as_logical().to_f64();
+    let metrics = Metrics::from_theme(&**theme);
+
+    let windows = placed(current);
+    let sizes: Vec<_> = windows
+        .iter()
+        .map(|(_, geo)| geo.size.as_logical().to_f64())
+        .collect();
+    let places = layout::layout(size, desktops.len(), &sizes, &metrics);
+
+    let mut out = Vec::new();
+    let push = &mut |e| out.push(e);
+
+    // The current desktop's windows, each from where it is to its place in the grid.
+    for ((window, geo), place) in windows.iter().zip(&places.windows) {
+        let from = geo.loc.as_logical().to_f64();
+        let scale = place.frame.size.w / f64::from(geo.size.w.max(1));
+        let at = Point::from((
+            lerp(from.x, place.frame.loc.x, t),
+            lerp(from.y, place.frame.loc.y, t),
+        ));
+        picture(
+            renderer,
+            window,
+            at,
+            lerp(1.0, scale, t),
+            1.0,
+            output_scale,
+            push,
+        );
+    }
+
+    // The strip comes down from above the screen.
+    let drop = (1.0 - t) * -(places.strip.loc.y + places.strip.size.h);
+    let alpha = t as f32;
+    let radius = theme.radii_lg();
+    let shapes = overview::with(output, |o| {
+        let cards: Vec<_> = (0..desktops.len()).map(|i| o.shapes.card(i)).collect();
+        (o.shapes.dim.clone(), o.shapes.strip.clone(), cards)
+    });
+    for ((desktop, card), id) in desktops.iter().zip(&places.cards).zip(shapes.2) {
+        let mut card = *card;
+        card.loc.y += drop;
+        let (at, scale) = layout::fit(size, card);
+        for (window, geo) in placed(desktop) {
+            let loc = geo.loc.as_logical().to_f64();
+            let at = Point::from((at.x + loc.x * scale, at.y + loc.y * scale));
+            picture(renderer, &window, at, scale, alpha, output_scale, push);
+        }
+        push(CosmicElement::PixelShader(BackdropShader::element(
+            renderer,
+            id,
+            local(card),
+            [radius; 4],
+            alpha,
+            rgb(theme.background()),
+        )));
+    }
+
+    let mut strip = places.strip;
+    strip.loc.y += drop;
+    let glass = theme.glass_glance();
+    push(CosmicElement::PixelShader(BackdropShader::element(
+        renderer,
+        shapes.1,
+        local(strip),
+        [radius; 4],
+        glass.a * alpha,
+        rgb(glass),
+    )));
+
+    let scrim = theme.scrim_mid();
+    push(CosmicElement::PixelShader(BackdropShader::element(
+        renderer,
+        shapes.0,
+        local(Rectangle::from_size(size)),
+        [0.0; 4],
+        scrim.a * alpha,
+        rgb(scrim),
+    )));
+    out
+}

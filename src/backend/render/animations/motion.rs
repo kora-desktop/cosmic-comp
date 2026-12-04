@@ -77,6 +77,10 @@ pub struct Motion {
     pub layer_open: Duration,
     /// Minimize / unminimize scale-to-dock (was 320ms). `slow`.
     pub minimize: Duration,
+    /// The desktop overview opening and closing. `slow`.
+    pub overview: Duration,
+    /// Its curve, `--ease-out-quart`.
+    pub overview_ease_cp: [f32; 4],
     /// Panel show/hide slide + width resize (was 420ms). `slower`.
     pub panel_slide: Duration,
     /// Panel slide / width-resize ease-out control points (design
@@ -139,6 +143,8 @@ impl Motion {
             realm_shatter: ms(theme.duration_slower()) * 2,
             layer_open: ms(theme.duration_normal()),
             minimize: ms(theme.duration_slow()),
+            overview: ms(theme.duration_slow()),
+            overview_ease_cp: theme.ease_out_quart(),
             panel_slide: ms(theme.duration_slower()),
             panel_ease_cp: theme.ease_out_expo(),
             ease_in_out_cp: theme.ease_in_out(),
@@ -162,6 +168,11 @@ impl Motion {
     /// Eased `--ease-in-out` factor at progress `t`.
     pub fn ease_in_out(&self, t: f32) -> f32 {
         cubic_bezier_cp(t, self.ease_in_out_cp)
+    }
+
+    /// Eased overview factor at progress `t`.
+    pub fn overview_ease(&self, t: f32) -> f32 {
+        cubic_bezier_cp(t, self.overview_ease_cp)
     }
 
     /// Eased `--ease-standard` factor at progress `t`.
