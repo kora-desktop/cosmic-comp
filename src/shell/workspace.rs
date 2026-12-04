@@ -907,6 +907,7 @@ impl Workspace {
         {
             toplevel_leave_output(&f.surface, &self.output);
             toplevel_enter_output(&f.surface, output);
+            carry_fullscreen(&f.surface, &self.output, output);
         }
         if explicit {
             self.output_stack.clear();
@@ -1412,7 +1413,7 @@ impl Workspace {
     }
 
     /// Where a controlled fullscreen surface is drawn, as `render` places it.
-    fn presented_rect(&self, fullscreen: &FullscreenSurface) -> Rectangle<f64, Local> {
+    pub(crate) fn presented_rect(&self, fullscreen: &FullscreenSurface) -> Rectangle<f64, Local> {
         let output_scale = self.output.current_scale().fractional_scale();
         if fullscreen.scale_mode == crate::dbus::game_mode::ScalingMode::Integer {
             crate::backend::render::game::integer_rect(
@@ -3552,6 +3553,104 @@ fn centered_fixed(
 /// origin: only inside its bbox, whatever its own hit-test claims beyond it.
 fn child_holds(bbox: Rectangle<i32, Logical>, relative: Point<f64, Logical>) -> bool {
     bbox.to_f64().contains(relative)
+}
+
+/// Tells a fullscreen window its desktop took it from `from` to `to`. The layouts do this
+/// for the windows they hold; a client left on the old output places its own surfaces there.
+fn carry_fullscreen(window: &impl SpaceElement, from: &Output, to: &Output) {
+    if from == to {
+        return;
+    }
+    window.output_leave(from);
+    window.output_enter(
+        to,
+        Rectangle::new(Point::new(0, 0), to.geometry().size.as_logical()),
+    );
+}
+
+#[cfg(test)]
+mod carry_fullscreen_tests {
+    use super::*;
+    use smithay::output::{Mode, PhysicalProperties, Subpixel};
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Recorded(RefCell<Vec<String>>);
+
+    impl IsAlive for Recorded {
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+
+    impl SpaceElement for Recorded {
+        fn bbox(&self) -> Rectangle<i32, Logical> {
+            Rectangle::default()
+        }
+        fn is_in_input_region(&self, _: &Point<f64, Logical>) -> bool {
+            false
+        }
+        fn set_activate(&self, _: bool) {}
+        fn output_enter(&self, output: &Output, overlap: Rectangle<i32, Logical>) {
+            self.0.borrow_mut().push(format!(
+                "enter {} {}x{}",
+                output.name(),
+                overlap.size.w,
+                overlap.size.h
+            ));
+        }
+        fn output_leave(&self, output: &Output) {
+            self.0.borrow_mut().push(format!("leave {}", output.name()));
+        }
+    }
+
+    fn output(name: &str, size: (i32, i32)) -> Output {
+        let output = Output::new(
+            name.into(),
+            PhysicalProperties {
+                size: (300, 200).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: String::new(),
+            },
+        );
+        output.change_current_state(
+            Some(Mode {
+                size: size.into(),
+                refresh: 60_000,
+            }),
+            None,
+            None,
+            None,
+        );
+        output
+    }
+
+    /// Play fullscreen on the laptop's screen, its desktop moved to the external one: Play
+    /// reads its screen from these events, and on the old one opened quick settings over the
+    /// game there and drew itself as if over that game.
+    #[test]
+    fn a_moved_desktop_tells_its_fullscreen_window() {
+        let (internal, external) = (
+            output("eDP-1", (1280, 800)),
+            output("HDMI-A-1", (1920, 1080)),
+        );
+        let window = Recorded::default();
+        carry_fullscreen(&window, &internal, &external);
+        assert_eq!(
+            *window.0.borrow(),
+            ["leave eDP-1", "enter HDMI-A-1 1920x1080"]
+        );
+    }
+
+    #[test]
+    fn staying_on_its_output_says_nothing() {
+        let internal = output("eDP-1", (1280, 800));
+        let window = Recorded::default();
+        carry_fullscreen(&window, &internal, &internal);
+        assert!(window.0.borrow().is_empty());
+    }
 }
 
 #[cfg(test)]

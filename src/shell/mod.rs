@@ -524,7 +524,7 @@ pub struct GameMode {
     /// QAM, which can't set the X11 overlay marker). OR'd with real overlay
     /// presence into `overlay_active`.
     pub overlay_asserted: bool,
-    /// Whether the session's game was on screen at the last refresh; see [`GameMode::left_screen`].
+    /// Whether the session's game was on screen at the last refresh; see [`GameMode::screen_changed`].
     pub game_shown: bool,
     /// Whether that assertion takes input (`SetOverlay(_, blocking)`): the
     /// overlay gets the pointer and the keyboard, not the game behind it.
@@ -568,10 +568,10 @@ impl GameMode {
         self.active && (window_present || self.overlay_asserted)
     }
 
-    /// Records whether the game is on screen now, and says whether it just left it, as when
-    /// the launcher comes forward over it: quick access over the game closes then.
-    pub fn left_screen(&mut self, shown: bool) -> bool {
-        std::mem::replace(&mut self.game_shown, shown) && !shown
+    /// Records whether the game is on screen now, and says so if that changed: quick access
+    /// closes as the game leaves, and the desktop's popovers there as it comes back.
+    pub fn screen_changed(&mut self, shown: bool) -> Option<bool> {
+        (std::mem::replace(&mut self.game_shown, shown) != shown).then_some(shown)
     }
 
     /// Whether the game may tear: never under an overlay, which must composite above it.
@@ -587,6 +587,11 @@ impl GameMode {
         self.output = Some(output.clone());
         // The render size the game was sent fit the output it left.
         self.spoof_requested = None;
+        // Requests are routed by output: keyed by the old one, resuming the game made it a
+        // second session.
+        if self.session_output.is_some() {
+            self.session_output = Some(output.name());
+        }
         true
     }
 
@@ -3587,6 +3592,7 @@ impl Shell {
             .assign_desktop(handle, group, workspace_state);
         if moved {
             self.refresh_removable(workspace_state);
+            self.follow_game_desktops();
         }
         moved
     }
@@ -4819,6 +4825,7 @@ impl Shell {
         workspace: Option<String>,
         focused: &Output,
         starts_game: bool,
+        shows: Option<u32>,
     ) -> bool {
         let focused = focused.name();
         let route = {
@@ -4831,6 +4838,7 @@ impl Shell {
                 workspace.as_deref(),
                 &focused,
                 starts_game,
+                shows,
             )
         };
         match route {
