@@ -335,3 +335,25 @@ fn a_fullscreen_desktop_goes_by_the_app_name_until_the_title_arrives() {
     assert_eq!(fullscreen_desktop_name(" ".into(), || None), " ");
     assert_eq!(fullscreen_desktop_name("Game".into(), app), "Game");
 }
+
+/// Moved alone onto another screen, it is its own home: leaving fullscreen keeps it there.
+#[test]
+fn an_own_desktop_that_is_its_own_home_stays_as_an_ordinary_desktop() {
+    let alone = FullscreenDesktopFacts {
+        home: Some(0),
+        desktop: 0,
+        len: 2,
+        active: 0,
+        ..facts(1, 1)
+    };
+    assert_eq!(
+        fullscreen_desktop_step(alone),
+        FullscreenDesktopStep::Release
+    );
+    let mut still_fullscreen = alone;
+    still_fullscreen.owner_here = true;
+    assert_eq!(
+        fullscreen_desktop_step(still_fullscreen),
+        FullscreenDesktopStep::Keep
+    );
+}
