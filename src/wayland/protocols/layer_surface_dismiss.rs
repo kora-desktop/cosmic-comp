@@ -312,6 +312,13 @@ pub fn is_layer_chrome(output: &Output, surface: &WlSurface) -> bool {
         .is_some_and(|layer| layer.layer() != Layer::Background)
 }
 
+/// Whether `surface` is the wallpaper, which a click on the bare desktop lands on.
+pub fn is_wallpaper(output: &Output, surface: &WlSurface) -> bool {
+    layer_map_for_output(output)
+        .layer_for_surface(surface, WindowSurfaceType::ALL)
+        .is_some_and(|layer| layer.layer() == Layer::Background)
+}
+
 /// Check if a click should trigger dismiss for any armed controllers.
 ///
 /// `clicked_surface_id` is the surface under the pointer/touch, or `None` when

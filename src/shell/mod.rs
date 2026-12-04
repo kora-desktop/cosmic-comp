@@ -354,6 +354,19 @@ fn agnostic_layer_output<'a>(
         .unwrap_or(active)
 }
 
+/// The screen the launcher answers Super on: the focused one when Super goes to it there,
+/// else the first that would send Super to it, as the screen showing Play.
+fn launcher_screen<'a>(
+    focused: &Output,
+    mut outputs: impl Iterator<Item = &'a Output>,
+    goes_to_launcher: impl Fn(&Output) -> bool,
+) -> Option<Output> {
+    if goes_to_launcher(focused) {
+        return Some(focused.clone());
+    }
+    outputs.find(|output| goes_to_launcher(output)).cloned()
+}
+
 /// A surface taking the keyboard opens where the person works, never over a game on another
 /// screen: placed by the pointer, the desktop launcher covered the game.
 fn keep_off_game(
@@ -524,7 +537,7 @@ pub struct GameMode {
     /// QAM, which can't set the X11 overlay marker). OR'd with real overlay
     /// presence into `overlay_active`.
     pub overlay_asserted: bool,
-    /// Whether the session's game was on screen at the last refresh; see [`GameMode::left_screen`].
+    /// Whether the session's game was on screen at the last refresh; see [`GameMode::screen_changed`].
     pub game_shown: bool,
     /// Whether that assertion takes input (`SetOverlay(_, blocking)`): the
     /// overlay gets the pointer and the keyboard, not the game behind it.
@@ -568,10 +581,10 @@ impl GameMode {
         self.active && (window_present || self.overlay_asserted)
     }
 
-    /// Records whether the game is on screen now, and says whether it just left it, as when
-    /// the launcher comes forward over it: quick access over the game closes then.
-    pub fn left_screen(&mut self, shown: bool) -> bool {
-        std::mem::replace(&mut self.game_shown, shown) && !shown
+    /// Records whether the game is on screen now, and says so if that changed: quick access
+    /// closes as the game leaves, and the desktop's popovers there as it comes back.
+    pub fn screen_changed(&mut self, shown: bool) -> Option<bool> {
+        (std::mem::replace(&mut self.game_shown, shown) != shown).then_some(shown)
     }
 
     /// Whether the game may tear: never under an overlay, which must composite above it.
@@ -8717,7 +8730,33 @@ impl Shell {
                     && layer.cached_state().keyboard_interactivity != KeyboardInteractivity::None
             })
         });
+        let client = self.outputs().find_map(|output| {
+            layer_map_for_output(output)
+                .layers()
+                .find(|layer| layer.wl_surface().id() == *surface_id)
+                .and_then(|layer| layer.wl_surface().client())
+        });
+        if let Some(output) = self.launcher_layer_output(client.as_ref(), takes_keyboard, seat) {
+            return output;
+        }
         self.keep_off_game(output, seat, takes_keyboard)
+    }
+
+    /// Where the launcher's own surface taking the keyboard, as quick access, opens: the
+    /// screen Super goes to it on. Placed by the pointer, it opened on a desktop beside Play.
+    fn launcher_layer_output(
+        &self,
+        client: Option<&Client>,
+        takes_keyboard: bool,
+        seat: &Seat<State>,
+    ) -> Option<Output> {
+        let launcher = crate::dbus::game_mode::launcher_client(self)?;
+        if !takes_keyboard || client != Some(&launcher) {
+            return None;
+        }
+        launcher_screen(&seat.focused_or_active_output(), self.outputs(), |output| {
+            self.game_mode_has_launcher_key(output)
+        })
     }
 
     /// [`keep_off_game`] for `seat`'s focus.
@@ -10750,8 +10789,14 @@ impl Shell {
             }
             let takes_keyboard = pending.surface.cached_state().keyboard_interactivity
                 != KeyboardInteractivity::None;
+            let client = pending.surface.wl_surface().client();
             pending.output =
-                self.keep_off_game(pending.output.clone(), &pending.seat, takes_keyboard);
+                match self.launcher_layer_output(client.as_ref(), takes_keyboard, &pending.seat) {
+                    Some(output) => output,
+                    None => {
+                        self.keep_off_game(pending.output.clone(), &pending.seat, takes_keyboard)
+                    }
+                };
         }
         // A workspace client's layer surfaces belong to its workspace, no
         // request needed and none honoured; an assignment made before the
