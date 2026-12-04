@@ -123,3 +123,4 @@ overview-confirm-cancel = Cancel
 overview-monitor-built-in = Built-in
 overview-monitor-external = External
 overview-monitor-external-numbered = External { $n }
+desktop-move-failed = Couldn’t move this desktop to that screen.
