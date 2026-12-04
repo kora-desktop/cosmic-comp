@@ -226,6 +226,15 @@ pub fn is_shown(output: &Output) -> bool {
         .is_some_and(|o| o.lock().unwrap().is_shown())
 }
 
+/// Open or opening on `output`: its desktops off screen stay awake, since it
+/// pictures their windows. Closing lets them rest while the pictures fade.
+pub fn keeps_awake(output: &Output) -> bool {
+    output
+        .user_data()
+        .get::<Mutex<Overview>>()
+        .is_some_and(|o| o.lock().unwrap().is_opening())
+}
+
 pub fn is_animating(output: &Output) -> bool {
     output
         .user_data()
@@ -265,6 +274,8 @@ impl State {
                 s.open(now, duration);
             });
         }
+        // Desktops off screen wake while it pictures them, and rest once it closes.
+        self.common.shell.read().update_suspended();
         for output in &outputs {
             self.backend.schedule_render(output);
         }

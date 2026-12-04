@@ -3,12 +3,17 @@
 //! The windows the overview shows for a desktop: those on its layers and the
 //! fullscreen ones over them, which a desktop keeps apart from its layers.
 
-use smithay::{desktop::space::SpaceElement, utils::Rectangle};
+use smithay::{
+    desktop::{WindowSurfaceType, space::SpaceElement},
+    output::Output,
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::Rectangle,
+};
 
 use super::chrome::Badge;
 use crate::{
     shell::{
-        CosmicMapped, CosmicSurface, Workspace, element::CosmicWindow,
+        CosmicMapped, CosmicSurface, Shell, Workspace, WorkspaceSet, element::CosmicWindow,
         focus::target::KeyboardFocusTarget,
     },
     utils::prelude::*,
@@ -83,3 +88,39 @@ pub fn windows(workspace: &Workspace) -> Vec<(Shown, Rectangle<i32, Local>)> {
     });
     fullscreen.chain(mapped).collect()
 }
+
+/// The desktops of `set`, on `output`, whose windows the overview there draws
+/// besides the one on screen: all the others while it shows, none once closed.
+/// Windows off screen otherwise get no frame callbacks of their own.
+pub fn other_desktops<'a>(
+    output: &Output,
+    set: &'a WorkspaceSet,
+) -> impl Iterator<Item = &'a Workspace> {
+    let shown = super::is_shown(output);
+    set.workspaces
+        .iter()
+        .enumerate()
+        .filter(move |(index, _)| shown && *index != set.active)
+        .map(|(_, workspace)| workspace)
+}
+
+/// The outputs whose overview draws the window holding `surface` on a desktop
+/// off screen, which must draw again when it changes.
+pub fn outputs_showing(shell: &Shell, surface: &WlSurface) -> Vec<Output> {
+    shell
+        .workspaces()
+        .sets
+        .iter()
+        .filter(|(output, set)| {
+            other_desktops(output, set).any(|desktop| {
+                windows(desktop)
+                    .iter()
+                    .any(|(shown, _)| shown.surface().has_surface(surface, WindowSurfaceType::ALL))
+            })
+        })
+        .map(|(output, _)| output.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;
