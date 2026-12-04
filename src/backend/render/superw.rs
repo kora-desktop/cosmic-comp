@@ -3,7 +3,10 @@
 //! `utils::superw_proto`). Not for release.
 
 use smithay::{
-    backend::renderer::{ImportAll, Renderer, element::RenderElement},
+    backend::renderer::{
+        ImportAll, Renderer,
+        element::{RenderElement, utils::RescaleRenderElement},
+    },
     desktop::space::SpaceElement,
     output::Output,
     utils::{Logical, Point, Rectangle, Scale, Size},
@@ -65,7 +68,7 @@ fn windows<R>(
 {
     let placed: Vec<_> = workspace
         .mapped()
-        .filter_map(|mapped| Some((mapped.active_window(), workspace.element_geometry(mapped)?)))
+        .filter_map(|mapped| Some((mapped, workspace.element_geometry(mapped)?)))
         .collect();
     let n = placed.len();
     if n == 0 {
@@ -104,24 +107,27 @@ fn windows<R>(
                 lerp(1.0, s, t),
             )
         };
-        let scale = scale * output_scale;
-        // The window's own geometry starts inside its surface (client decorations).
-        let inset = window.geometry().loc.to_f64();
-        let location = Point::<f64, Logical>::from((loc.x * output_scale, loc.y * output_scale))
-            - inset.upscale(scale);
-        window.push_render_elements(
+        // Drawn at full size where it goes, then shrunk about that corner by the GPU.
+        let at = Point::<f64, Logical>::from((loc.x, loc.y));
+        let origin = at.to_physical_precise_round(output_scale);
+        let location = (at - window.geometry().loc.to_f64()).to_physical_precise_round(output_scale);
+        let (mut elems, mut below) = (Vec::new(), Vec::new());
+        window.push_render_elements::<R>(
             renderer,
-            (location.x.round() as i32, location.y.round() as i32).into(),
-            Scale::from(scale),
+            location,
+            None,
+            Scale::from(output_scale),
             1.0,
             None,
             None,
-            false,
-            [0; 4],
-            0,
-            &mut |elem| push(CosmicElement::Dnd(elem)),
-            None,
+            &mut |e| elems.push(e),
+            &mut |e| below.push(e),
         );
+        for e in elems.into_iter().chain(below) {
+            push(CosmicElement::MoveGrab(RescaleRenderElement::from_element(
+                e, origin, scale,
+            )));
+        }
     }
 }
 
