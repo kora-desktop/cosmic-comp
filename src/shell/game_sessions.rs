@@ -68,6 +68,8 @@ pub struct SessionView<'a> {
     pub output: Option<&'a str>,
     /// Active, or waiting for its app's window.
     pub in_use: bool,
+    /// The app it shows or waits for.
+    pub game: Option<u32>,
 }
 
 impl<'a> SessionView<'a> {
@@ -76,6 +78,7 @@ impl<'a> SessionView<'a> {
             workspace: mode.controller_workspace.as_deref(),
             output: mode.session_output.as_deref(),
             in_use: mode.active || mode.pending_app_id.is_some(),
+            game: mode.pending_app_id.or(mode.app_id.filter(|_| mode.active)),
         }
     }
 }
@@ -88,14 +91,22 @@ pub enum Route {
     New,
 }
 
+/// The output an idle session reused to start a game is for: the focused one, where the
+/// launcher that asked is, never the one it last ran on.
+pub fn start_output(starts_game: bool, in_use: bool, focused_output: &str) -> Option<String> {
+    (starts_game && !in_use).then(|| focused_output.to_string())
+}
+
 /// The session a request from a client in `caller` acts on. A game started from a
-/// workspace with a session on another output gets a session of its own there.
+/// workspace with a session on another output gets a session of its own there; asking
+/// to show a game (`shows`) that a session already runs acts on that session.
 pub fn route(
     live: SessionView<'_>,
     parked: &[SessionView<'_>],
     caller: Option<&str>,
     focused_output: &str,
     starts_game: bool,
+    shows: Option<u32>,
 ) -> Route {
     // Outside Kora workspaces, and for the machine plane, there is the one session.
     let Some(caller) = caller else {
@@ -109,6 +120,19 @@ pub fn route(
                 .map(|(idx, view)| (Route::Parked(idx), *view)),
         )
         .filter(|(_, view)| view.workspace == Some(caller));
+    // Resuming a game on another output than the focused one must not start a second
+    // session for it. Two games may share an app id, so the focused output's comes first.
+    if let Some(app) = shows.filter(|_| starts_game) {
+        let runs: Vec<_> = (candidates.clone())
+            .filter(|(_, view)| view.game == Some(app))
+            .collect();
+        let here = runs
+            .iter()
+            .find(|(_, view)| view.output == Some(focused_output));
+        if let Some((route, _)) = here.or(runs.first()) {
+            return *route;
+        }
+    }
     let found = if starts_game {
         let mut fallback = None;
         let mut found = None;
@@ -234,11 +258,27 @@ pub fn keeps_waiting(
 mod tests {
     use super::*;
 
+    // Play on the external screen reuses a session that last ran a game on the internal one.
+    #[test]
+    fn an_idle_session_starts_a_game_on_the_focused_output() {
+        assert_eq!(
+            start_output(true, false, "HDMI-A-1").as_deref(),
+            Some("HDMI-A-1")
+        );
+    }
+
+    #[test]
+    fn a_session_in_use_keeps_its_output() {
+        assert_eq!(start_output(true, true, "HDMI-A-1"), None);
+        assert_eq!(start_output(false, false, "HDMI-A-1"), None);
+    }
+
     fn view<'a>(workspace: &'a str, output: Option<&'a str>, in_use: bool) -> SessionView<'a> {
         SessionView {
             workspace: Some(workspace),
             output,
             in_use,
+            game: None,
         }
     }
 
@@ -246,22 +286,28 @@ mod tests {
     fn the_machine_plane_and_plain_sessions_act_on_the_live_session() {
         let live = view("a", Some("DP-1"), true);
         let parked = [view("b", Some("DP-2"), true)];
-        assert_eq!(route(live, &parked, None, "DP-2", true), Route::Live);
+        assert_eq!(route(live, &parked, None, "DP-2", true, None), Route::Live);
     }
 
     #[test]
     fn one_output_keeps_one_session_per_workspace() {
         let live = view("a", Some("DP-1"), true);
-        assert_eq!(route(live, &[], Some("a"), "DP-1", true), Route::Live);
-        assert_eq!(route(live, &[], Some("a"), "DP-1", false), Route::Live);
+        assert_eq!(route(live, &[], Some("a"), "DP-1", true, None), Route::Live);
+        assert_eq!(
+            route(live, &[], Some("a"), "DP-1", false, None),
+            Route::Live
+        );
     }
 
     #[test]
     fn a_game_on_another_output_gets_its_own_session() {
         let live = view("a", Some("DP-1"), true);
-        assert_eq!(route(live, &[], Some("a"), "DP-2", true), Route::New);
+        assert_eq!(route(live, &[], Some("a"), "DP-2", true, None), Route::New);
         // The workspace's other requests stay with its session.
-        assert_eq!(route(live, &[], Some("a"), "DP-2", false), Route::Live);
+        assert_eq!(
+            route(live, &[], Some("a"), "DP-2", false, None),
+            Route::Live
+        );
     }
 
     #[test]
@@ -269,28 +315,76 @@ mod tests {
         let live = view("a", Some("DP-1"), true);
         let parked = [view("b", Some("DP-1"), true), view("a", Some("DP-2"), true)];
         assert_eq!(
-            route(live, &parked, Some("b"), "DP-1", false),
+            route(live, &parked, Some("b"), "DP-1", false, None),
             Route::Parked(0)
         );
         assert_eq!(
-            route(live, &parked, Some("a"), "DP-2", true),
+            route(live, &parked, Some("a"), "DP-2", true, None),
             Route::Parked(1)
         );
-        assert_eq!(route(live, &parked, Some("a"), "DP-1", true), Route::Live);
+        assert_eq!(
+            route(live, &parked, Some("a"), "DP-1", true, None),
+            Route::Live
+        );
     }
 
     #[test]
     fn another_workspace_gets_a_new_session_unless_the_live_one_is_idle() {
         let busy = view("a", Some("DP-1"), true);
-        assert_eq!(route(busy, &[], Some("b"), "DP-1", false), Route::New);
+        assert_eq!(route(busy, &[], Some("b"), "DP-1", false, None), Route::New);
         let idle = view("a", Some("DP-1"), false);
-        assert_eq!(route(idle, &[], Some("b"), "DP-1", true), Route::Live);
+        assert_eq!(route(idle, &[], Some("b"), "DP-1", true, None), Route::Live);
+    }
+
+    #[test]
+    fn resuming_a_game_on_another_output_keeps_its_session() {
+        let game = |output, app| SessionView {
+            game: Some(app),
+            ..view("a", Some(output), true)
+        };
+        // The game plays on HDMI-A-1 while Play's screen, eDP-1, has focus.
+        let live = game("HDMI-A-1", 281_200);
+        assert_eq!(
+            route(live, &[], Some("a"), "eDP-1", true, Some(281_200)),
+            Route::Live
+        );
+        let parked = [game("HDMI-A-1", 281_200)];
+        assert_eq!(
+            route(
+                game("eDP-1", 7),
+                &parked,
+                Some("a"),
+                "eDP-1",
+                true,
+                Some(281_200)
+            ),
+            Route::Parked(0)
+        );
+        // Of two sessions showing one app id, the focused output's is asked.
+        let parked = [game("eDP-1", 2)];
+        assert_eq!(
+            route(
+                game("HDMI-A-1", 2),
+                &parked,
+                Some("a"),
+                "eDP-1",
+                true,
+                Some(2)
+            ),
+            Route::Parked(0)
+        );
+        // Another workspace's game with that id is not it, nor is a new process.
+        assert_eq!(
+            route(live, &[], Some("b"), "eDP-1", true, Some(281_200)),
+            Route::New
+        );
+        assert_eq!(route(live, &[], Some("a"), "eDP-1", true, None), Route::New);
     }
 
     #[test]
     fn a_session_not_yet_placed_takes_the_workspace_s_first_game() {
         let live = view("a", None, false);
-        assert_eq!(route(live, &[], Some("a"), "DP-2", true), Route::Live);
+        assert_eq!(route(live, &[], Some("a"), "DP-2", true, None), Route::Live);
     }
 
     #[test]
@@ -324,7 +418,10 @@ mod tests {
         let mode = GameMode::default();
         let launcher = SessionView::of(&mode);
         assert!(!launcher.in_use);
-        assert_eq!(route(launcher, &[], Some("a"), "DP-1", true), Route::Live);
+        assert_eq!(
+            route(launcher, &[], Some("a"), "DP-1", true, None),
+            Route::Live
+        );
         let mut sessions = GameSessions::default();
         sessions.parked.push(ParkedSession {
             mode: GameMode::default(),
@@ -342,7 +439,7 @@ mod tests {
         for _ in 0..3 {
             // Each new Play asks to be shown, as playserve does when it connects.
             let view = SessionView::of(&live);
-            match route(view, &[], None, "DP-1", false) {
+            match route(view, &[], None, "DP-1", false, None) {
                 Route::Live => {
                     if live.session_id == 0 {
                         live.session_id = sessions.next_id();

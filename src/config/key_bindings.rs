@@ -19,6 +19,8 @@ pub enum PrivateAction {
         shortcuts::action::ResizeEdge,
         shortcuts::State,
     ),
+    /// A key the desktop overview acts on while it shows.
+    Overview(crate::shell::overview::input::Key),
     /// Capture a UI performance report to `$HOME` (Ctrl+Alt+Super+Shift+F12).
     PerfReport,
     /// Run the cold-start (app-launch) benchmark (Ctrl+Alt+Super+Shift+F11).

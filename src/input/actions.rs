@@ -112,6 +112,10 @@ impl State {
                 }
             }
 
+            Action::Private(PrivateAction::Overview(key)) => {
+                self.overview_key(seat, &key);
+            }
+
             Action::Private(PrivateAction::PerfReport) => {
                 self.capture_perf_report();
             }
@@ -752,6 +756,8 @@ impl State {
                         &active,
                         &mut workspace_state,
                     );
+                    shell.refit_moved_desktops(&[active]);
+                    shell.follow_game_desktops();
                     // Activate workspace on new set, and set that output as active
                     if let Some(new_idx) = shell
                         .workspaces()
