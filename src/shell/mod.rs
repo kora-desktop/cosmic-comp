@@ -1254,6 +1254,48 @@ fn migrate_desktop(
     true
 }
 
+/// Move `desktop` to `to`, after the desktop on screen there, and return its index there.
+/// Where it was on screen, `from` shows `back` instead.
+fn bring_desktop_to(
+    sets: &mut IndexMap<Output, WorkspaceSet>,
+    from: &Output,
+    to: &Output,
+    desktop: &WorkspaceHandle,
+    back: Option<WorkspaceHandle>,
+    workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+) -> Option<usize> {
+    let shown = sets
+        .get(from)?
+        .workspaces
+        .get(sets[from].active)
+        .is_some_and(|w| w.handle == *desktop);
+    if !migrate_desktop(sets, from, to, desktop, workspace_state) {
+        return None;
+    }
+    let set = sets.get_mut(from)?;
+    if shown
+        && let Some(idx) =
+            back.and_then(|back| set.workspaces.iter().position(|w| w.handle == back))
+    {
+        workspace_state.remove_workspace_state(&set.workspaces[set.active].handle, WState::Active);
+        set.active = idx;
+        set.previously_active = None;
+        workspace_state.add_workspace_state(&set.workspaces[idx].handle, WState::Active);
+    }
+    sets[to]
+        .workspaces
+        .iter()
+        .position(|w| w.handle == *desktop)
+}
+
+/// Which desktop shows where a fullscreen window's own desktop at `at` leaves: its home, else
+/// the one before it, else the one after.
+fn desktop_left_behind(at: usize, home: Option<usize>, len: usize) -> Option<usize> {
+    home.filter(|home| *home != at && *home < len)
+        .or_else(|| at.checked_sub(1))
+        .or_else(|| (at + 1 < len).then_some(at + 1))
+}
+
 /// Exchange `a` and `b`, desktops on two outputs: each takes the other's place
 /// and, where it was on screen, shows there. One step, so neither output passes
 /// through another desktop or gains a spare.
@@ -2787,6 +2829,70 @@ impl Workspaces {
                 entry.home = *home;
             }
         }
+    }
+
+    /// Move the desktop `window` holds alone in fullscreen to `to`, after the desktop on
+    /// screen there, which becomes its home; its old screen shows the desktop it opened
+    /// over. Returns the desktop and its index on `to`. `None` for any other window, a
+    /// desktop already on `to`, or desktops that span outputs.
+    pub fn move_own_desktop(
+        &mut self,
+        window: &CosmicSurface,
+        to: &Output,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> Option<(WorkspaceHandle, usize)> {
+        if self.mode == WorkspaceMode::Global {
+            return None;
+        }
+        let (from, at) = self.sets.iter().find_map(|(output, set)| {
+            let at = set
+                .workspaces
+                .iter()
+                .position(|w| w.get_fullscreen_surfaces().any(|f| f.surface == *window))?;
+            Some((output.clone(), at))
+        })?;
+        if from == *to {
+            return None;
+        }
+        let from_set = &self.sets[&from];
+        let desktop = from_set.workspaces[at].handle;
+        let entry = self
+            .fullscreen_desktops
+            .iter()
+            .position(|f| f.desktop == desktop);
+        let own = match entry {
+            Some(i) => self.fullscreen_desktops[i].window == *window,
+            None => moved_fullscreen_owner(&from_set.workspaces[at]).as_ref() == Some(window),
+        };
+        if !own {
+            return None;
+        }
+        let home_at = entry.and_then(|i| {
+            from_set
+                .workspaces
+                .iter()
+                .position(|w| w.handle == self.fullscreen_desktops[i].home)
+        });
+        let back = desktop_left_behind(at, home_at, from_set.workspaces.len())
+            .map(|idx| from_set.workspaces[idx].handle);
+        let to_set = self.sets.get(to)?;
+        let shown = to_set.workspaces.get(to_set.active)?.handle;
+        // Over another window's own desktop, it shares that one's home.
+        let home = self
+            .fullscreen_desktops
+            .iter()
+            .find(|f| f.desktop == shown)
+            .map_or(shown, |f| f.home);
+        let idx = bring_desktop_to(&mut self.sets, &from, to, &desktop, back, workspace_state)?;
+        match entry {
+            Some(i) => self.fullscreen_desktops[i].home = home,
+            None => self.fullscreen_desktops.push(FullscreenDesktop {
+                window: window.clone(),
+                desktop,
+                home,
+            }),
+        }
+        Some((desktop, idx))
     }
 
     /// The group of the set holding `handle`.
@@ -5121,7 +5227,18 @@ impl Shell {
                 }
             }
             game_sessions::Route::Parked(idx) => self.swap_game_session(idx),
-            game_sessions::Route::New => self.start_game_session(workspace, Some(focused)),
+            game_sessions::Route::New => {
+                self.start_game_session(workspace, Some(focused));
+                return true;
+            }
+        }
+        // An idle session reused for a game starts it where the person is working now.
+        if let Some(output) = game_sessions::start_output(
+            starts_game,
+            game_sessions::SessionView::of(&self.game_mode).in_use,
+            &focused,
+        ) {
+            self.game_mode.session_output = Some(output);
         }
         true
     }
@@ -10186,11 +10303,12 @@ impl Shell {
             .pending_app_id
             .is_some_and(|id| crate::dbus::game_mode::app_id_of(&window) == id)
             && self.in_game_mode_workspace(&window);
+        // A pending game opens where its launcher has the keyboard, not under the pointer.
         let game_mode_output = self
             .game_mode_claims(&window)
             .then(|| self.game_mode.output.clone())
             .flatten()
-            .or_else(|| pending_game.then(|| seat.active_output()))
+            .or_else(|| pending_game.then(|| seat.focused_or_active_output()))
             .map(|output| streamed.clone().unwrap_or(output));
         // A desktop launch must stay offscreen until adoption installs its presentation.
         let staging = if pending_game && !self.game_mode.active {
@@ -13361,6 +13479,32 @@ impl Shell {
         } else {
             None
         }
+    }
+
+    /// Bring `window`'s own fullscreen desktop to `to`, the screen that asked for it, as the
+    /// user would move the desktop. Returns its index there for the caller to show. A game
+    /// stays put: its session keeps the screen it runs on.
+    pub fn bring_own_desktop_to(
+        &mut self,
+        window: &CosmicSurface,
+        to: &Output,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> Option<usize> {
+        if self.game_mode_claims(window) {
+            return None;
+        }
+        let (desktop, idx) = self
+            .workspaces_mut()
+            .move_own_desktop(window, to, workspace_state)?;
+        // Sized for the screen it left until configured again.
+        let keep = self.game_mode.spoof_requested.as_ref().map(|r| &r.surface);
+        if let Some(space) = self.workspaces().space_for_handle(&desktop) {
+            space.refit_fullscreen(keep, RefitPass::Output);
+            space.refit_fullscreen(keep, RefitPass::Xwayland { rescaled: &[] });
+        }
+        self.refresh_removable(workspace_state);
+        tracing::debug!(app_id = %window.app_id(), output = to.name(), "own desktop brought to the asking screen");
+        Some(idx)
     }
 
     /// Fullscreen `surface` on a desktop of its own, minted right after the one
