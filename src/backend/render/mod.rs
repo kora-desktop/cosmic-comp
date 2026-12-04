@@ -105,6 +105,7 @@ pub mod gpu_profiler;
 pub mod perf_badge;
 pub mod shadow;
 pub mod shatter;
+mod superw;
 // MERGE: our `blur` + `clipped_surface` modules are replaced by upstream's
 // `wayland::{blur_effect, clipped_surface}` (PR #2179 frosted glass).
 pub mod wayland;
@@ -1743,6 +1744,12 @@ where
                 if capture_exclusion::leaves_out_surface(layer.wl_surface()) {
                     return ControlFlow::Continue(());
                 }
+                // Prototype mode C draws the overview itself.
+                if layer.namespace() == crate::utils::quirks::WORKSPACE_OVERVIEW_NAMESPACE
+                    && crate::utils::superw_proto::mode() == crate::utils::superw_proto::Mode::C
+                {
+                    return ControlFlow::Continue(());
+                }
                 let surface_id = layer.wl_surface().id();
                 let layer_geo = layer.bbox();
 
@@ -2321,6 +2328,15 @@ where
 
         ControlFlow::Continue(())
     })?;
+
+    let superw = superw::overview_elements(
+        renderer,
+        output,
+        crate::utils::quirks::workspace_overview_is_open(output),
+        &set.workspaces,
+        workspace,
+    );
+    elements.splice(0..0, superw);
 
     let ws_elapsed = ws_start.elapsed();
     // Only log at debug level when workspace_elements takes a long time (>2ms)

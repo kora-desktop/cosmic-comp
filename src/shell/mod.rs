@@ -6296,7 +6296,8 @@ impl Shell {
     }
 
     pub fn animations_going(&self) -> bool {
-        self.non_slide_animations_going()
+        crate::utils::superw_proto::animating()
+            || self.non_slide_animations_going()
             || self
                 .layer_slides
                 .iter()

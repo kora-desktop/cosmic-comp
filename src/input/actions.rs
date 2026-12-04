@@ -1302,6 +1302,7 @@ impl State {
     }
 
     pub fn spawn_command(&mut self, command: String) {
+        crate::utils::superw_proto::mark(&format!("spawn {command}"));
         let mut shell = self.common.shell.write();
 
         let (token, data) = self.common.xdg_activation_state.create_external_token(None);

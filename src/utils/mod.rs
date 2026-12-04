@@ -19,6 +19,7 @@ pub mod process;
 pub mod quirks;
 pub mod recording;
 pub mod rlimit;
+pub mod superw_proto;
 pub mod screenshot;
 pub mod timing;
 pub mod tween;

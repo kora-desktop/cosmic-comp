@@ -795,6 +795,16 @@ pub fn render_window_to_buffer(
         return;
     }
 
+    if hint.is_some() {
+        use crate::utils::superw_proto::{self, Mode};
+        if superw_proto::mode() == Mode::A {
+            superw_proto::release_held();
+        } else {
+            superw_proto::hold(frame);
+            return;
+        }
+    }
+
     // A live preview gets at most one picture per tick, however often the window draws.
     let paced = hint.is_some()
         && session

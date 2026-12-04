@@ -326,6 +326,12 @@ impl Timings {
                 self.refresh_interval_ns.map(NonZeroU64::get),
             );
 
+            crate::utils::superw_proto::frame(
+                Duration::from(new_frame.render_start),
+                new_frame.render_duration_elements,
+                new_frame.render_duration_draw,
+                Duration::from(new_frame.presentation_presented),
+            );
             self.previous_frames.push_back(new_frame);
 
             if let Some(overflow) = self.previous_frames.len().checked_sub(Self::CLEANUP * 2) {
