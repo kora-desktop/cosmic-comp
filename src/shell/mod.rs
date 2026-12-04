@@ -1645,6 +1645,17 @@ fn over_game(app: bool, parent: Parent, game: WorkspaceHandle) -> OverGame {
     }
 }
 
+/// Where an app's new window that would open on another app's fullscreen desktop goes: the
+/// desktop that one came from. Its own app's windows and dialogs stay with it.
+fn off_fullscreen_desktop(
+    app: bool,
+    parent: Parent,
+    same_app: bool,
+    home: WorkspaceHandle,
+) -> Option<WorkspaceHandle> {
+    (app && parent == Parent::None && !same_app).then_some(home)
+}
+
 /// The empty desktop of `desktops` (each with whether it is empty) that an app opening over
 /// the game on `game` takes: the nearest after the game's, else the nearest before it.
 fn empty_desktop_beside(
@@ -5485,6 +5496,42 @@ impl Shell {
             "an app opened over the game goes to a desktop beside it"
         );
         Some(desktop)
+    }
+
+    /// Where an app's window goes instead of another app's fullscreen desktop, such as Play's:
+    /// that desktop's home, switched to, so the fullscreen app keeps its desktop to itself.
+    fn desktop_instead_of_fullscreen(
+        &mut self,
+        window: &CosmicSurface,
+        output: &Output,
+        target: Option<WorkspaceHandle>,
+        state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> Option<WorkspaceHandle> {
+        let lands = target.or_else(|| self.active_space(output).map(|ws| ws.handle))?;
+        // A game's desktop is `desktop_instead_of_game`'s.
+        if self.game_mode_shows_game() && self.game_mode.workspace == Some(lands) {
+            return None;
+        }
+        let owner = self
+            .workspaces()
+            .fullscreen_desktops
+            .iter()
+            .find(|f| f.desktop == lands)?;
+        let app_id = window.app_id();
+        let same_app = !app_id.is_empty() && owner.window.app_id() == app_id;
+        let app = window.alive()
+            && !window.is_useless()
+            && !window.is_overlay()
+            && crate::dbus::game_mode::app_id_of(window) == 0
+            && !crate::dbus::game_mode::is_session_quick_access(self, window)
+            && !self.game_mode_claims(window);
+        let home = off_fullscreen_desktop(app, self.parent_of(window), same_app, owner.home)?;
+        let home_output = self.workspaces().space_for_handle(&home)?.output.clone();
+        let idx = self.workspaces().idx_for_handle(&home_output, &home)?;
+        self.activate(&home_output, idx, WorkspaceDelta::new_shortcut(), state)
+            .ok()?;
+        tracing::debug!(app = %app_id, desktop = idx + 1, "an app opened over a fullscreen desktop goes to its home");
+        Some(home)
     }
 
     /// Keeps the session's quick access `window` at the right edge of `output`, the game's,
@@ -10482,13 +10529,27 @@ impl Shell {
                 )
             })
             .flatten();
-        let workspace_handle = off_game.or(workspace_handle).filter(|handle| {
-            streamed.as_ref().is_none_or(|stream| {
-                self.workspaces()
-                    .space_for_handle(handle)
-                    .is_some_and(|ws| &ws.output == stream)
-            })
-        });
+        let off_fullscreen =
+            (off_game.is_none() && !should_be_fullscreen && realm == self.active_realm)
+                .then(|| {
+                    self.desktop_instead_of_fullscreen(
+                        &window,
+                        &output,
+                        workspace_handle,
+                        &mut workspace_state.update(),
+                    )
+                })
+                .flatten();
+        let workspace_handle = off_game
+            .or(off_fullscreen)
+            .or(workspace_handle)
+            .filter(|handle| {
+                streamed.as_ref().is_none_or(|stream| {
+                    self.workspaces()
+                        .space_for_handle(handle)
+                        .is_some_and(|ws| &ws.output == stream)
+                })
+            });
 
         // this is beyond stupid, just to make the borrow checker happy
         let workspace = if let Some(handle) = workspace_handle.filter(|handle| {
