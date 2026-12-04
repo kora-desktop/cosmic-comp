@@ -159,3 +159,56 @@ fn a_game_session_follows_its_desktop_across_a_swap_an_unplug_and_a_replug() {
         assert_eq!(session.output.as_ref(), Some(external), "after the replug");
     });
 }
+
+/// Play open on the external screen, Play clicked in the built-in screen's panel: its own
+/// desktop comes over beside the one on screen there, and the external shows the desktop before.
+#[test]
+fn an_own_desktop_comes_to_the_screen_that_asked() {
+    plugged_in(2, 1, |realm, built_in, external, state, _| {
+        let (before, play) = (
+            realm.sets[external].workspaces[0].handle,
+            realm.sets[external].workspaces[1].handle,
+        );
+        let idx = bring_desktop_to(
+            &mut realm.sets,
+            external,
+            built_in,
+            &play,
+            Some(before),
+            &mut state.update(),
+        );
+        assert_eq!(idx, Some(1));
+        assert_eq!(realm.sets[built_in].workspaces[1].handle, play);
+        assert_eq!(&realm.sets[built_in].workspaces[1].output, built_in);
+        assert_eq!(realm.output_showing(&before), Some(external));
+    });
+}
+
+/// A desktop moved from behind the one on screen leaves that screen as it was.
+#[test]
+fn an_own_desktop_off_screen_leaves_its_screen_showing_what_it_showed() {
+    plugged_in(3, 0, |realm, built_in, external, state, _| {
+        let (shown, play) = (
+            realm.sets[external].workspaces[0].handle,
+            realm.sets[external].workspaces[2].handle,
+        );
+        let back = realm.sets[external].workspaces[1].handle;
+        bring_desktop_to(
+            &mut realm.sets,
+            external,
+            built_in,
+            &play,
+            Some(back),
+            &mut state.update(),
+        );
+        assert_eq!(realm.output_showing(&shown), Some(external));
+    });
+}
+
+#[test]
+fn an_own_desktop_leaves_its_home_on_screen_else_a_neighbour() {
+    assert_eq!(desktop_left_behind(2, Some(0), 3), Some(0));
+    assert_eq!(desktop_left_behind(2, None, 3), Some(1));
+    assert_eq!(desktop_left_behind(0, None, 2), Some(1));
+    assert_eq!(desktop_left_behind(0, Some(0), 1), None);
+}

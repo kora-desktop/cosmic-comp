@@ -177,6 +177,22 @@ fn session_quick_access(shell: &Shell) -> Vec<CosmicSurface> {
         .collect()
 }
 
+/// The output a game is adopted on. A first game goes to the output its session was
+/// started for, the launcher's, even when it mapped under the pointer on another one; the
+/// launcher itself stays where its window is.
+fn adoption_output<O>(
+    active: bool,
+    launcher: bool,
+    game_mode_output: Option<O>,
+    session_output: Option<O>,
+) -> Option<O> {
+    match (active, launcher) {
+        (true, _) => game_mode_output,
+        (false, true) => None,
+        (false, false) => session_output,
+    }
+}
+
 /// Whether a session showing `shown` that now shows `next` has lost its game: quick
 /// access over the game has nothing to stand over once the launcher is back.
 fn game_left_session(active: bool, shown: Option<u32>, next: u32) -> bool {
@@ -2532,7 +2548,7 @@ impl State {
             if shell.game_mode.session_id == 0 {
                 shell.game_mode.session_id = shell.game_sessions.next_id();
             }
-            let focused = shell.seats.last_active().active_output();
+            let focused = shell.seats.last_active().focused_or_active_output();
             let previous = shell.game_mode.session_id;
             if !pick(&mut shell, &focused) {
                 return;
@@ -2544,7 +2560,7 @@ impl State {
         {
             let mut shell = self.common.shell.write();
             shell.game_sessions.busy = was_busy;
-            let focused = shell.seats.last_active().active_output();
+            let focused = shell.seats.last_active().focused_or_active_output();
             if shell.game_mode.session_id != previous
                 && !shell.game_session_shown(&shell.game_mode, &focused)
             {
@@ -2562,7 +2578,7 @@ impl State {
     pub fn follow_focused_game_session(&mut self) {
         {
             let mut shell = self.common.shell.write();
-            let focused = shell.seats.last_active().active_output();
+            let focused = shell.seats.last_active().focused_or_active_output();
             let view = |mode: &GameMode| {
                 (
                     shell.game_session_shown(mode, &focused),
@@ -2835,13 +2851,16 @@ impl State {
         // fullscreen itself on the wrong one.
         let (output, is_fullscreen, relocate_fullscreen) = {
             let shell = self.common.shell.read();
-            match shell.game_mode.output.clone() {
+            let session_output = (shell.game_mode.session_output.as_deref())
+                .and_then(|name| shell.outputs().find(|o| o.name() == name).cloned());
+            match adoption_output(
+                shell.game_mode.active,
+                app_id == LAUNCHER_APP_ID,
+                shell.game_mode.output.clone(),
+                session_output,
+            ) {
                 // A game placed on a stream output stays there; game mode comes to it.
-                Some(current)
-                    if shell.game_mode.active
-                        && current != output
-                        && shell.stream_output_for(&game).is_none() =>
-                {
+                Some(current) if current != output && shell.stream_output_for(&game).is_none() => {
                     info!(
                         target: GAMING_TARGET,
                         app_id,
@@ -4103,6 +4122,28 @@ fn reported_focus(focused: u32, on_screen: bool, shown: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Play on the external screen launched it while the pointer rested on the internal one.
+    #[test]
+    fn a_first_game_is_adopted_on_its_sessions_output() {
+        assert_eq!(
+            adoption_output(false, false, None, Some("HDMI-A-1")),
+            Some("HDMI-A-1")
+        );
+    }
+
+    #[test]
+    fn a_running_session_adopts_on_the_output_it_owns() {
+        assert_eq!(
+            adoption_output(true, false, Some("HDMI-A-1"), Some("eDP-1")),
+            Some("HDMI-A-1")
+        );
+    }
+
+    #[test]
+    fn the_launcher_entering_first_stays_on_its_own_output() {
+        assert_eq!(adoption_output(false, true, None, Some("eDP-1")), None);
+    }
 
     #[test]
     fn only_the_launcher_app_may_draw_over_a_game_from_a_workspace() {
