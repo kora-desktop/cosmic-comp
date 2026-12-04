@@ -185,6 +185,18 @@ impl TexInfo {
             transform: surface.transform(),
         }
     }
+
+    /// An iced header's buffer is drawn whole, at scale 1, from `src`.
+    fn whole(src: Rectangle<f64, Buffer>) -> Self {
+        TexInfo {
+            buf_size: (src.size.w, src.size.h).into(),
+            src: Rectangle::new(
+                (src.loc.x, src.loc.y).into(),
+                (src.size.w, src.size.h).into(),
+            ),
+            transform: Transform::Normal,
+        }
+    }
 }
 
 /// The clipping shader's uniforms for a surface drawn at `dst` and rounded
@@ -246,13 +258,21 @@ fn rounding_uniforms(
     ]
 }
 
+/// What draws a preview, so two of them never share an element id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Owner {
+    Surface(ObjectId),
+    /// The desktop overview on the output of this name.
+    Overview(String),
+}
+
 thread_local! {
     /// Ids handed to preview elements, kept while in use so damage tracking
     /// sees the same element frame after frame.
-    static IDS: RefCell<HashMap<(ObjectId, usize, Id), (Id, Instant)>> = RefCell::new(HashMap::new());
+    static IDS: RefCell<HashMap<(Owner, usize, Id), (Id, Instant)>> = RefCell::new(HashMap::new());
 }
 
-fn stable_id(surface: &ObjectId, slot: usize, inner: &Id) -> Id {
+fn stable_id(owner: &Owner, slot: usize, inner: &Id) -> Id {
     const FORGET: Duration = Duration::from_secs(5);
     let now = Instant::now();
     IDS.with(|ids| {
@@ -261,7 +281,7 @@ fn stable_id(surface: &ObjectId, slot: usize, inner: &Id) -> Id {
             ids.retain(|_, (_, used)| now.duration_since(*used) < FORGET);
         }
         let entry = ids
-            .entry((surface.clone(), slot, inner.clone()))
+            .entry((owner.clone(), slot, inner.clone()))
             .or_insert_with(|| (Id::new(), now));
         entry.1 = now;
         entry.0.clone()
@@ -298,13 +318,14 @@ where
             tex: Some(TexInfo::of(&s)),
             elem: M::Stack(S::Window(SurfaceRenderElement::Wayland(s))),
         }),
+        // A header along the top of a maximized window reaches the card's corners.
         M::Window(W::Header(header)) => Some(Piece {
+            tex: Some(TexInfo::whole(header.src())),
             elem: M::Window(W::Header(header)),
-            tex: None,
         }),
         M::Stack(S::Header(header)) => Some(Piece {
+            tex: Some(TexInfo::whole(header.src())),
             elem: M::Stack(S::Header(header)),
-            tex: None,
         }),
         _ => None,
     }
@@ -352,7 +373,7 @@ where
     R::TextureId: Send + 'static,
 {
     elem: CosmicMappedRenderElement<R>,
-    /// Set for a surface, which can be rounded.
+    /// Set for what can be rounded: a surface or a header.
     tex: Option<TexInfo>,
 }
 
@@ -378,11 +399,11 @@ fn wrap<R>(
     out: &mut Vec<WorkspaceRenderElement<R>>,
     pieces: Vec<Piece<R>>,
     origin: Point<i32, Physical>,
-    scale: f64,
+    scale: Scale<f64>,
     clip: Rectangle<i32, Physical>,
     radius: i32,
     output_scale: f64,
-    key: (&ObjectId, usize),
+    key: (&Owner, usize),
     program: &GlesTexProgram,
 ) where
     R: AsGlowRenderer,
@@ -493,7 +514,7 @@ where
         return Vec::new();
     }
     let program = ClippingShader::get(renderer);
-    let key = surface.id();
+    let key = Owner::Surface(surface.id());
     let mut out = Vec::new();
 
     let above: Vec<RoundedRect> = placements.iter().flat_map(|p| p.above.clone()).collect();
@@ -509,7 +530,7 @@ where
                 &mut out,
                 pieces,
                 zoom.0,
-                zoom.1,
+                Scale::from(zoom.1),
                 frame.rect(kept.rect),
                 frame.length(kept.radius),
                 frame.output_scale,
@@ -545,7 +566,7 @@ where
             &mut out,
             pieces,
             origin,
-            scale,
+            Scale::from(scale),
             clip,
             radius,
             frame.output_scale,
@@ -553,6 +574,40 @@ where
             &program,
         );
     }
+    out
+}
+
+/// A window's `parts`, drawn at full size, shrunk by `scale` about `origin`,
+/// cropped and rounded to `clip`, as a preview draws them.
+#[allow(clippy::too_many_arguments)]
+pub fn clipped<R>(
+    renderer: &mut R,
+    parts: Vec<CosmicMappedRenderElement<R>>,
+    origin: Point<i32, Physical>,
+    scale: Scale<f64>,
+    clip: Rectangle<i32, Physical>,
+    radius: i32,
+    output_scale: f64,
+    key: (&Owner, usize),
+) -> Vec<WorkspaceRenderElement<R>>
+where
+    R: AsGlowRenderer + ImportAll,
+    R::TextureId: Send + Clone + 'static,
+{
+    let program = ClippingShader::get(renderer);
+    let pieces = parts.into_iter().filter_map(window_part).collect();
+    let mut out = Vec::new();
+    wrap(
+        &mut out,
+        pieces,
+        origin,
+        scale,
+        clip,
+        radius,
+        output_scale,
+        key,
+        &program,
+    );
     out
 }
 

@@ -157,6 +157,15 @@ fn border_emphasis(theme: &CompTheme) -> f32 {
     theme.border_width_hairline() * 4.0
 }
 
+/// The width of a card's border: thicker on the desktop a dragged window would land on.
+pub fn card_border(theme: &CompTheme, target: bool) -> f32 {
+    if target {
+        border_default(theme) + border_emphasis(theme)
+    } else {
+        border_default(theme)
+    }
+}
+
 /// `content` at `rect` inside a stack that fills its parent. Rects left of or
 /// above the parent's origin are not drawn.
 fn at<'a>(rect: Rect, content: impl Into<CompElement<'a, Message>>) -> CompElement<'a, Message> {
@@ -275,16 +284,14 @@ fn strip_view<'a>(strip: &'a Strip, theme: &'a CompTheme) -> CompElement<'a, Mes
                 ),
             ));
         }
-        let (color, width) = if card.target {
-            (
-                theme.os_accent(),
-                border_default(theme) + border_emphasis(theme),
-            )
+        let color = if card.target {
+            theme.os_accent()
         } else if card.current {
-            (theme.text_secondary(), border_default(theme))
+            theme.text_secondary()
         } else {
-            (theme.border(), border_default(theme))
+            theme.border()
         };
+        let width = card_border(theme, card.target);
         layers = layers.push(at(card.rect, outline(color, width, radius)));
         if card.focused {
             // The kit's keyboard focus ring: the accent just outside the picture.

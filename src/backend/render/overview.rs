@@ -10,14 +10,20 @@ use iced_core::Color;
 use smithay::{
     backend::renderer::{
         ImportAll, Renderer,
-        element::{RenderElement, utils::RescaleRenderElement},
+        element::{
+            RenderElement,
+            utils::{CropRenderElement, RescaleRenderElement},
+        },
     },
     desktop::space::SpaceElement,
     output::Output,
-    utils::{Logical, Point, Rectangle, Scale, Size},
+    utils::{Logical, Physical, Point, Rectangle, Scale, Size},
 };
 
-use super::{AsGlowRenderer, BackdropShader, CosmicElement};
+use super::{
+    AsGlowRenderer, BackdropShader, CosmicElement,
+    workspace_preview::{self, Owner},
+};
 use crate::{
     comp_theme::CompTheme,
     shell::{
@@ -48,9 +54,47 @@ fn local(rect: Rect) -> Rectangle<i32, Local> {
     )
 }
 
-/// Pushes `window` drawn `size` big with its top-left at `at`, shrunk by `scale` about it.
-#[allow(clippy::too_many_arguments)]
-fn picture<R>(
+/// `rect` shrunk by `by` on every side.
+fn inset(rect: Rect, by: f64) -> Rect {
+    Rect::new(
+        (rect.loc.x + by, rect.loc.y + by).into(),
+        (
+            (rect.size.w - 2.0 * by).max(0.0),
+            (rect.size.h - 2.0 * by).max(0.0),
+        )
+            .into(),
+    )
+}
+
+/// Where a card's pictures may draw: inside its `border`, rounded as the border's
+/// inner edge, in whole output pixels that never reach into the border.
+fn card_clip(
+    card: Rect,
+    border: f64,
+    radius: f64,
+    output_scale: f64,
+) -> (Rectangle<i32, Physical>, i32) {
+    let inner = inset(card, border);
+    let edge = |v: f64, round: fn(f64) -> f64| round(v * output_scale) as i32;
+    let (x0, y0) = (edge(inner.loc.x, f64::ceil), edge(inner.loc.y, f64::ceil));
+    let x1 = edge(inner.loc.x + inner.size.w, f64::floor).max(x0);
+    let y1 = edge(inner.loc.y + inner.size.h, f64::floor).max(y0);
+    let radius = ((radius - border).max(0.0) * output_scale).round() as i32;
+    (
+        Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()),
+        radius,
+    )
+}
+
+/// Where a dragged window shows on the card it would land on: fitted whole
+/// inside the border and centred, as big as the card allows.
+fn landing(window: Size<f64, Logical>, card: Rect, border: f64) -> (Point<f64, Logical>, f64) {
+    layout::fit(window, inset(card, border))
+}
+
+/// `window`'s parts drawn `size` big with its top-left at `at`, and the origin and
+/// scale that shrink them to `scale` about it.
+fn parts<R>(
     renderer: &mut R,
     window: &Shown,
     at: Point<f64, Logical>,
@@ -58,8 +102,12 @@ fn picture<R>(
     scale: f64,
     alpha: f32,
     output_scale: f64,
-    push: &mut dyn FnMut(CosmicElement<R>),
-) where
+) -> (
+    Vec<CosmicMappedRenderElement<R>>,
+    Point<i32, Physical>,
+    Scale<f64>,
+)
+where
     R: AsGlowRenderer + Renderer + ImportAll,
     R::TextureId: Send + Clone + 'static,
     CosmicMappedRenderElement<R>: RenderElement<R>,
@@ -108,10 +156,67 @@ fn picture<R>(
             }
         }
     };
-    for e in above.into_iter().chain(below) {
+    (above.into_iter().chain(below).collect(), origin, scale)
+}
+
+/// Pushes `window` drawn `size` big with its top-left at `at`, shrunk by `scale` about it.
+#[allow(clippy::too_many_arguments)]
+fn picture<R>(
+    renderer: &mut R,
+    window: &Shown,
+    at: Point<f64, Logical>,
+    size: Size<i32, Logical>,
+    scale: f64,
+    alpha: f32,
+    output_scale: f64,
+    push: &mut dyn FnMut(CosmicElement<R>),
+) where
+    R: AsGlowRenderer + Renderer + ImportAll,
+    R::TextureId: Send + Clone + 'static,
+    CosmicMappedRenderElement<R>: RenderElement<R>,
+{
+    let (parts, origin, scale) = parts(renderer, window, at, size, scale, alpha, output_scale);
+    for e in parts {
         push(CosmicElement::MoveGrab(RescaleRenderElement::from_element(
             e, origin, scale,
         )));
+    }
+}
+
+/// As `picture`, cut to a card's `clip` (from `card_clip`) and rounded with it.
+#[allow(clippy::too_many_arguments)]
+fn card_picture<R>(
+    renderer: &mut R,
+    window: &Shown,
+    at: Point<f64, Logical>,
+    size: Size<i32, Logical>,
+    scale: f64,
+    alpha: f32,
+    output_scale: f64,
+    (clip, radius): (Rectangle<i32, Physical>, i32),
+    key: (&Owner, usize),
+    push: &mut dyn FnMut(CosmicElement<R>),
+) where
+    R: AsGlowRenderer + Renderer + ImportAll,
+    R::TextureId: Send + Clone + 'static,
+    CosmicMappedRenderElement<R>: RenderElement<R>,
+{
+    let (parts, origin, scale) = parts(renderer, window, at, size, scale, alpha, output_scale);
+    let clipped = workspace_preview::clipped(
+        renderer,
+        parts,
+        origin,
+        scale,
+        clip,
+        radius,
+        output_scale,
+        key,
+    );
+    for e in clipped {
+        let e = RescaleRenderElement::from_element(e, Point::default(), 1.0);
+        if let Some(e) = CropRenderElement::from_element(e, Scale::from(output_scale), clip) {
+            push(e.into());
+        }
     }
 }
 
@@ -248,11 +353,41 @@ where
         );
     }
     let push = &mut |e| out.push(e);
+    let owner = Owner::Overview(output.name());
+    let radius = f64::from(theme.radii_lg());
+    let card_at = |index: usize| {
+        places.cards.get(index).map(|card| {
+            let mut card = *card;
+            card.loc.y += drop;
+            card
+        })
+    };
 
     // The current desktop's windows, each from where it is to its place in the grid.
     let dragged = interaction.drag.filter(|d| d.moved);
+    let target = interaction.target.filter(|_| dragged.is_some());
     let mut ghost = Vec::new();
+    // Over the desktop it would land on, the dragged window sits inside that card, under its border.
+    let mut landing_ghost = Vec::new();
     if let Some(drag) = dragged
+        && let Some((window, geo)) = windows.get(drag.window)
+        && let Some(card) = target.and_then(card_at)
+    {
+        let border = f64::from(chrome::card_border(theme, true));
+        let (at, scale) = landing(geo.size.as_logical().to_f64(), card, border);
+        card_picture(
+            renderer,
+            window,
+            at,
+            geo.size.as_logical(),
+            scale,
+            0.9,
+            output_scale,
+            card_clip(card, border, radius, output_scale),
+            (&owner, usize::MAX),
+            &mut |e| landing_ghost.push(e),
+        );
+    } else if let Some(drag) = dragged
         && let Some((window, geo)) = windows.get(drag.window)
     {
         // Under the pointer, the size of a desktop's picture.
@@ -297,23 +432,27 @@ where
         );
     }
     out.splice(0..0, ghost);
+    // The border and marks over each card are in the strip's chrome, above its pictures.
     out.append(&mut strip_chrome);
+    out.append(&mut landing_ghost);
     let push = &mut |e| out.push(e);
 
     let alpha = t as f32;
-    let radius = theme.radii_lg();
     let shapes = overview::with(output, |o| {
         let cards: Vec<_> = (0..desktops.len()).map(|i| o.shapes.card(i)).collect();
         (o.shapes.dim.clone(), o.shapes.strip.clone(), cards)
     });
-    for ((desktop, card), id) in desktops.iter().zip(&places.cards).zip(shapes.2) {
-        let mut card = *card;
-        card.loc.y += drop;
+    for (index, (desktop, id)) in desktops.iter().zip(shapes.2).enumerate() {
+        let Some(card) = card_at(index) else {
+            continue;
+        };
+        let border = f64::from(chrome::card_border(theme, target == Some(index)));
+        let clip = card_clip(card, border, radius, output_scale);
         let (at, scale) = layout::fit(size, card);
         for (window, geo) in shown::windows(desktop) {
             let loc = geo.loc.as_logical().to_f64();
             let at = Point::from((at.x + loc.x * scale, at.y + loc.y * scale));
-            picture(
+            card_picture(
                 renderer,
                 &window,
                 at,
@@ -321,6 +460,8 @@ where
                 scale,
                 alpha,
                 output_scale,
+                clip,
+                (&owner, index),
                 push,
             );
         }
@@ -328,7 +469,7 @@ where
             renderer,
             id,
             local(card),
-            [radius; 4],
+            [radius as f32; 4],
             alpha,
             rgb(theme.background()),
         )));
@@ -341,7 +482,7 @@ where
         renderer,
         shapes.1,
         local(strip),
-        [radius; 4],
+        [radius as f32; 4],
         glass.a * alpha,
         rgb(glass),
     )));
@@ -357,3 +498,7 @@ where
     )));
     out
 }
+
+#[cfg(test)]
+#[path = "overview_tests.rs"]
+mod tests;
