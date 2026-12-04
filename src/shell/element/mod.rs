@@ -432,6 +432,25 @@ impl CosmicMapped {
         }
     }
 
+    /// What the overview names and marks this window with.
+    pub fn badge(&self) -> crate::shell::overview::chrome::Badge {
+        match &self.element {
+            CosmicMappedInternal::Window(w) => w.badge(),
+            CosmicMappedInternal::Stack(s) => {
+                let surface = s.active();
+                crate::shell::overview::chrome::Badge {
+                    title: surface.title(),
+                    app: None,
+                    icon: None,
+                    identity: icetron_p::icetron_themes::AppIdentityId::from_app_id(
+                        &surface.app_id(),
+                    ),
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
     pub fn set_resizing(&self, resizing: bool) {
         for window in match &self.element {
             CosmicMappedInternal::Stack(s) => {

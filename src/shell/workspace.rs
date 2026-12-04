@@ -907,6 +907,7 @@ impl Workspace {
         {
             toplevel_leave_output(&f.surface, &self.output);
             toplevel_enter_output(&f.surface, output);
+            carry_fullscreen(&f.surface, &self.output, output);
         }
         if explicit {
             self.output_stack.clear();
@@ -1412,7 +1413,7 @@ impl Workspace {
     }
 
     /// Where a controlled fullscreen surface is drawn, as `render` places it.
-    fn presented_rect(&self, fullscreen: &FullscreenSurface) -> Rectangle<f64, Local> {
+    pub(crate) fn presented_rect(&self, fullscreen: &FullscreenSurface) -> Rectangle<f64, Local> {
         let output_scale = self.output.current_scale().fractional_scale();
         if fullscreen.scale_mode == crate::dbus::game_mode::ScalingMode::Integer {
             crate::backend::render::game::integer_rect(
@@ -3163,6 +3164,8 @@ where
     /// whose client has already exited.
     Texture(TextureRenderElement<GlesTexture>),
     Game(crate::backend::render::game::GameFrameElement),
+    /// A desktop drawn into a client's surface (`kora_workspace_preview_v1`).
+    Preview(crate::backend::render::workspace_preview::PreviewElement<R>),
 }
 
 impl<R> Element for WorkspaceRenderElement<R>
@@ -3177,6 +3180,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.id(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.id(),
             WorkspaceRenderElement::Window(elem) => elem.id(),
+            WorkspaceRenderElement::Preview(elem) => elem.id(),
             WorkspaceRenderElement::Texture(elem) => elem.id(),
             WorkspaceRenderElement::Game(elem) => elem.id(),
         }
@@ -3189,6 +3193,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.current_commit(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.current_commit(),
             WorkspaceRenderElement::Window(elem) => elem.current_commit(),
+            WorkspaceRenderElement::Preview(elem) => elem.current_commit(),
             WorkspaceRenderElement::Texture(elem) => elem.current_commit(),
             WorkspaceRenderElement::Game(elem) => elem.current_commit(),
         }
@@ -3201,6 +3206,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.src(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.src(),
             WorkspaceRenderElement::Window(elem) => elem.src(),
+            WorkspaceRenderElement::Preview(elem) => elem.src(),
             WorkspaceRenderElement::Texture(elem) => elem.src(),
             WorkspaceRenderElement::Game(elem) => elem.src(),
         }
@@ -3213,6 +3219,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.geometry(scale),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.geometry(scale),
             WorkspaceRenderElement::Window(elem) => elem.geometry(scale),
+            WorkspaceRenderElement::Preview(elem) => elem.geometry(scale),
             WorkspaceRenderElement::Texture(elem) => elem.geometry(scale),
             WorkspaceRenderElement::Game(elem) => elem.geometry(scale),
         }
@@ -3225,6 +3232,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.location(scale),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.location(scale),
             WorkspaceRenderElement::Window(elem) => elem.location(scale),
+            WorkspaceRenderElement::Preview(elem) => elem.location(scale),
             WorkspaceRenderElement::Texture(elem) => elem.location(scale),
             WorkspaceRenderElement::Game(elem) => elem.location(scale),
         }
@@ -3237,6 +3245,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.transform(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.transform(),
             WorkspaceRenderElement::Window(elem) => elem.transform(),
+            WorkspaceRenderElement::Preview(elem) => elem.transform(),
             WorkspaceRenderElement::Texture(elem) => elem.transform(),
             WorkspaceRenderElement::Game(elem) => elem.transform(),
         }
@@ -3253,6 +3262,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.damage_since(scale, commit),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.damage_since(scale, commit),
             WorkspaceRenderElement::Window(elem) => elem.damage_since(scale, commit),
+            WorkspaceRenderElement::Preview(elem) => elem.damage_since(scale, commit),
             WorkspaceRenderElement::Texture(elem) => elem.damage_since(scale, commit),
             WorkspaceRenderElement::Game(elem) => elem.damage_since(scale, commit),
         }
@@ -3265,6 +3275,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.opaque_regions(scale),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.opaque_regions(scale),
             WorkspaceRenderElement::Window(elem) => elem.opaque_regions(scale),
+            WorkspaceRenderElement::Preview(elem) => elem.opaque_regions(scale),
             WorkspaceRenderElement::Texture(elem) => elem.opaque_regions(scale),
             WorkspaceRenderElement::Game(elem) => elem.opaque_regions(scale),
         }
@@ -3277,6 +3288,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.alpha(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.alpha(),
             WorkspaceRenderElement::Window(elem) => elem.alpha(),
+            WorkspaceRenderElement::Preview(elem) => elem.alpha(),
             WorkspaceRenderElement::Texture(elem) => elem.alpha(),
             WorkspaceRenderElement::Game(elem) => elem.alpha(),
         }
@@ -3289,6 +3301,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.kind(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.kind(),
             WorkspaceRenderElement::Window(elem) => elem.kind(),
+            WorkspaceRenderElement::Preview(elem) => elem.kind(),
             WorkspaceRenderElement::Texture(elem) => elem.kind(),
             WorkspaceRenderElement::Game(elem) => elem.kind(),
         }
@@ -3301,6 +3314,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.is_framebuffer_effect(),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.is_framebuffer_effect(),
             WorkspaceRenderElement::Window(elem) => elem.is_framebuffer_effect(),
+            WorkspaceRenderElement::Preview(elem) => elem.is_framebuffer_effect(),
             WorkspaceRenderElement::Texture(elem) => elem.is_framebuffer_effect(),
             WorkspaceRenderElement::Game(elem) => elem.is_framebuffer_effect(),
         }
@@ -3337,6 +3351,9 @@ where
             WorkspaceRenderElement::Window(elem) => {
                 elem.draw(frame, src, dst, damage, opaque_regions, cache)
             }
+            WorkspaceRenderElement::Preview(elem) => {
+                elem.draw(frame, src, dst, damage, opaque_regions, cache)
+            }
             WorkspaceRenderElement::Game(elem) => RenderElement::<GlowRenderer>::draw(
                 elem,
                 R::glow_frame_mut(frame),
@@ -3370,6 +3387,7 @@ where
             WorkspaceRenderElement::Fullscreen(elem) => elem.underlying_storage(renderer),
             WorkspaceRenderElement::FullscreenPopup(elem) => elem.underlying_storage(renderer),
             WorkspaceRenderElement::Window(elem) => elem.underlying_storage(renderer),
+            WorkspaceRenderElement::Preview(elem) => elem.underlying_storage(renderer),
             WorkspaceRenderElement::Game(_) => None,
             WorkspaceRenderElement::Texture(elem) => {
                 elem.underlying_storage(renderer.glow_renderer_mut())
@@ -3398,6 +3416,9 @@ where
                 elem.capture_framebuffer(frame, src, dst, cache)
             }
             WorkspaceRenderElement::Window(elem) => {
+                elem.capture_framebuffer(frame, src, dst, cache)
+            }
+            WorkspaceRenderElement::Preview(elem) => {
                 elem.capture_framebuffer(frame, src, dst, cache)
             }
             WorkspaceRenderElement::Game(_) => Ok(()),
@@ -3552,6 +3573,104 @@ fn centered_fixed(
 /// origin: only inside its bbox, whatever its own hit-test claims beyond it.
 fn child_holds(bbox: Rectangle<i32, Logical>, relative: Point<f64, Logical>) -> bool {
     bbox.to_f64().contains(relative)
+}
+
+/// Tells a fullscreen window its desktop took it from `from` to `to`. The layouts do this
+/// for the windows they hold; a client left on the old output places its own surfaces there.
+fn carry_fullscreen(window: &impl SpaceElement, from: &Output, to: &Output) {
+    if from == to {
+        return;
+    }
+    window.output_leave(from);
+    window.output_enter(
+        to,
+        Rectangle::new(Point::new(0, 0), to.geometry().size.as_logical()),
+    );
+}
+
+#[cfg(test)]
+mod carry_fullscreen_tests {
+    use super::*;
+    use smithay::output::{Mode, PhysicalProperties, Subpixel};
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Recorded(RefCell<Vec<String>>);
+
+    impl IsAlive for Recorded {
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+
+    impl SpaceElement for Recorded {
+        fn bbox(&self) -> Rectangle<i32, Logical> {
+            Rectangle::default()
+        }
+        fn is_in_input_region(&self, _: &Point<f64, Logical>) -> bool {
+            false
+        }
+        fn set_activate(&self, _: bool) {}
+        fn output_enter(&self, output: &Output, overlap: Rectangle<i32, Logical>) {
+            self.0.borrow_mut().push(format!(
+                "enter {} {}x{}",
+                output.name(),
+                overlap.size.w,
+                overlap.size.h
+            ));
+        }
+        fn output_leave(&self, output: &Output) {
+            self.0.borrow_mut().push(format!("leave {}", output.name()));
+        }
+    }
+
+    fn output(name: &str, size: (i32, i32)) -> Output {
+        let output = Output::new(
+            name.into(),
+            PhysicalProperties {
+                size: (300, 200).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: String::new(),
+            },
+        );
+        output.change_current_state(
+            Some(Mode {
+                size: size.into(),
+                refresh: 60_000,
+            }),
+            None,
+            None,
+            None,
+        );
+        output
+    }
+
+    /// Play fullscreen on the laptop's screen, its desktop moved to the external one: Play
+    /// reads its screen from these events, and on the old one opened quick settings over the
+    /// game there and drew itself as if over that game.
+    #[test]
+    fn a_moved_desktop_tells_its_fullscreen_window() {
+        let (internal, external) = (
+            output("eDP-1", (1280, 800)),
+            output("HDMI-A-1", (1920, 1080)),
+        );
+        let window = Recorded::default();
+        carry_fullscreen(&window, &internal, &external);
+        assert_eq!(
+            *window.0.borrow(),
+            ["leave eDP-1", "enter HDMI-A-1 1920x1080"]
+        );
+    }
+
+    #[test]
+    fn staying_on_its_output_says_nothing() {
+        let internal = output("eDP-1", (1280, 800));
+        let window = Recorded::default();
+        carry_fullscreen(&window, &internal, &internal);
+        assert!(window.0.borrow().is_empty());
+    }
 }
 
 #[cfg(test)]

@@ -1324,6 +1324,28 @@ fn app_mark<'a, Message: 'a>(
     }
 }
 
+/// A window's app mark as its header draws it, `size` square: a first-party
+/// app's own cut, else its icon, else the generic window glyph.
+pub fn window_mark<'a, Message: 'a>(
+    icon: Option<&AppIcon>,
+    identity: Option<AppIdentityId>,
+    size: f32,
+    theme: &CompTheme,
+) -> Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> {
+    if let Some(identity) = identity.filter(|_| kora::draws(theme)) {
+        return kora::app_mark(identity, size, theme);
+    }
+    let fallback = AppIcon::Svg {
+        bytes: icons::APP_WINDOW.bytes,
+        symbolic: true,
+    };
+    app_mark(
+        icon.unwrap_or(&fallback),
+        size,
+        integrated_mark_tone(identity, theme),
+        Some(theme.icon_stroke()),
+    )
+}
 fn halo_divider<'a, Message: 'a>(
     theme: &'a CompTheme,
 ) -> Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> {

@@ -147,6 +147,11 @@ where
         }
     }
 
+    /// The surface without its rounding, for drawing it rounded some other way.
+    pub fn into_inner(self) -> WaylandSurfaceRenderElement<R> {
+        self.inner
+    }
+
     pub fn will_clip(
         elem: &WaylandSurfaceRenderElement<R>,
         scale: Scale<f64>,

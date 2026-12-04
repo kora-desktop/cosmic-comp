@@ -52,6 +52,7 @@ use crate::{
             toplevel_info::ToplevelInfoState,
             toplevel_management::{ManagementCapabilities, ToplevelManagementState},
             workspace::{WorkspaceState, WorkspaceUpdateGuard},
+            workspace_preview::WorkspacePreviewState,
             workspace_transition::WorkspaceTransitionState,
         },
     },
@@ -409,6 +410,7 @@ pub struct Common {
     pub realm_state: RealmState,
     pub toplevel_identity_state: IdentityState,
     pub capture_size_state: CaptureSizeState,
+    pub workspace_preview_state: WorkspacePreviewState,
     pub capture_clicks_state: CaptureClicksState,
     /// Lets a client leave its own surfaces out of screen captures.
     pub capture_exclusion_state: CaptureExclusionState,
@@ -865,6 +867,8 @@ impl State {
         let realm_state = RealmState::new::<Self>(dh);
         let toplevel_identity_state = IdentityState::new::<Self>(dh);
         let capture_size_state = CaptureSizeState::new::<Self>(dh);
+        let workspace_preview_state =
+            WorkspacePreviewState::new::<Self, _>(dh, client_not_sandboxed);
         let capture_clicks_state = CaptureClicksState::new::<Self, _>(dh, client_not_sandboxed);
         let capture_exclusion_state =
             CaptureExclusionState::new::<Self, _>(dh, client_not_sandboxed);
@@ -958,8 +962,10 @@ impl State {
 
         let shell = Arc::new(parking_lot::RwLock::new(Shell::new(&config)));
 
-        let layer_shell_state =
-            WlrLayerShellState::new_with_filter::<State, _>(dh, client_not_sandboxed);
+        let layer_shell_state = WlrLayerShellState::new_with_filter::<State, _>(
+            dh,
+            display_grants.filter_layer_shell(),
+        );
         let xdg_shell_state = XdgShellState::new_with_capabilities::<State>(
             dh,
             [
@@ -1003,6 +1009,7 @@ impl State {
         crate::dbus::display_grants::init(&handle, &async_executor);
         crate::dbus::runs::init(&handle, &async_executor);
         crate::dbus::window_places::init(&handle, &async_executor);
+        crate::dbus::overview::init(&handle, &async_executor);
         crate::dbus::stream_output::init(&handle, &async_executor);
         let speech_to_text =
             crate::dbus::speech_to_text::SpeechToText::init(&handle, &async_executor);
@@ -1052,6 +1059,7 @@ impl State {
                 realm_state,
                 toplevel_identity_state,
                 capture_size_state,
+                workspace_preview_state,
                 capture_clicks_state,
                 capture_exclusion_state,
                 workspace_transition_state,
@@ -1529,7 +1537,8 @@ impl Common {
         for space in shell.workspaces().spaces() {
             let owner = Some(space.output().clone());
             if let Some(fs) = space.get_fullscreen(shell.seats.last_active()) {
-                fs.surface.with_surfaces(owned_processor(None, owner.clone()));
+                fs.surface
+                    .with_surfaces(owned_processor(None, owner.clone()));
             }
             space.mapped().for_each(|mapped| {
                 for (window, _) in mapped.windows() {
@@ -1843,6 +1852,18 @@ impl Common {
         // `Timings::set_fps_limit`), which sends one callback per (capped)
         // present and keeps the output ticking.
 
+        // At most one frame callback per surface each refresh of this output,
+        // which keeps empty-damage commits from looping.
+        let once_per_refresh = |states: &SurfaceData| {
+            let Some(sequence) = sequence else {
+                return Some(output.clone());
+            };
+            let frame_throttling_state = states
+                .data_map
+                .get_or_insert(SurfaceFrameThrottlingState::default);
+            let mut last_sent_at = frame_throttling_state.last_sent_at.borrow_mut();
+            first_this_refresh(&mut last_sent_at, output, sequence).then(|| output.clone())
+        };
         let should_send = |surface: &WlSurface, states: &SurfaceData| {
             // Do the standard primary scanout output check. For pointer surfaces it deduplicates
             // the frame callbacks across potentially multiple outputs, and for regular windows and
@@ -1851,34 +1872,7 @@ impl Common {
             if current_primary_output.as_ref() != Some(output) {
                 return None;
             }
-
-            let Some(sequence) = sequence else {
-                return Some(output.clone());
-            };
-
-            // Next, check the throttling status.
-            let frame_throttling_state = states
-                .data_map
-                .get_or_insert(SurfaceFrameThrottlingState::default);
-            let mut last_sent_at = frame_throttling_state.last_sent_at.borrow_mut();
-
-            let mut send = true;
-
-            // If we already sent a frame callback to this surface this output refresh
-            // cycle, don't send one again to prevent empty-damage commit busy loops.
-            if let Some((last_output, last_sequence)) = &*last_sent_at
-                && last_output == output
-                && *last_sequence == sequence
-            {
-                send = false;
-            }
-
-            if send {
-                *last_sent_at = Some((output.downgrade(), sequence));
-                Some(output.clone())
-            } else {
-                None
-            }
+            once_per_refresh(states)
         };
         const THROTTLE: Option<Duration> = Some(Duration::from_millis(995));
         const SCREENCOPY_THROTTLE: Option<Duration> = Some(Duration::from_nanos(16_666_666));
@@ -1985,6 +1979,18 @@ impl Common {
                 }
             });
 
+            // The overview pictures the windows of the desktops off screen too:
+            // they draw at this output's rate while it shows.
+            if let Some(set) = shell.workspaces().sets.get(output) {
+                for desktop in crate::shell::overview::shown::other_desktops(output, set) {
+                    for (window, _) in crate::shell::overview::shown::windows(desktop) {
+                        window
+                            .surface()
+                            .send_frame(output, time, None, |_, states| once_per_refresh(states));
+                    }
+                }
+            }
+
             for space in shell
                 .workspaces()
                 .spaces_for_output(output)
@@ -2014,6 +2020,29 @@ impl Common {
             }
         });
 
+        // Windows of desktops previewed here keep drawing, at most 60 times a second.
+        for space in crate::backend::render::workspace_preview::previewed_on(&shell, output) {
+            if shell
+                .active_space(output)
+                .is_some_and(|a| a.handle == space.handle)
+            {
+                continue;
+            }
+            for fs in space.get_fullscreen_surfaces() {
+                fs.surface
+                    .send_frame(output, time, SCREENCOPY_THROTTLE, |_, _| {
+                        Some(output.clone())
+                    });
+            }
+            space.mapped().for_each(|mapped| {
+                for (window, _) in mapped.windows() {
+                    window.send_frame(output, time, SCREENCOPY_THROTTLE, |_, _| {
+                        Some(output.clone())
+                    });
+                }
+            });
+        }
+
         let map = smithay::desktop::layer_map_for_output(output);
         for layer_surface in map.layers() {
             let surface_id = layer_surface.wl_surface().id();
@@ -2041,6 +2070,58 @@ impl Common {
                 layer_surface.send_frame(output, time, THROTTLE, should_send);
             }
         }
+    }
+}
+
+/// Whether a surface last given a frame callback at `last_sent_at` gets one in
+/// refresh `sequence` of `output`, noting it if so.
+fn first_this_refresh(
+    last_sent_at: &mut Option<(WeakOutput, usize)>,
+    output: &Output,
+    sequence: usize,
+) -> bool {
+    if let Some((last_output, last_sequence)) = &*last_sent_at
+        && last_output == output
+        && *last_sequence == sequence
+    {
+        return false;
+    }
+    *last_sent_at = Some((output.downgrade(), sequence));
+    true
+}
+
+#[cfg(test)]
+mod frame_refresh_tests {
+    use super::first_this_refresh;
+    use smithay::output::{Output, PhysicalProperties, Subpixel};
+
+    fn output(name: &str) -> Output {
+        Output::new(
+            name.into(),
+            PhysicalProperties {
+                size: (300, 200).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: String::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_surface_gets_one_frame_callback_per_refresh_of_an_output() {
+        let (a, b) = (output("A"), output("B"));
+        let mut last = None;
+        assert!(first_this_refresh(&mut last, &a, 7));
+        assert!(
+            !first_this_refresh(&mut last, &a, 7),
+            "twice in one refresh"
+        );
+        assert!(first_this_refresh(&mut last, &a, 8), "the next refresh");
+        assert!(
+            first_this_refresh(&mut last, &b, 8),
+            "another output's refresh"
+        );
     }
 }
 

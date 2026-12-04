@@ -24,6 +24,7 @@ use a11y_keyboard_monitor::A11yKeyboardMonitorState;
 pub mod logind;
 mod name_owners;
 pub mod notifications;
+pub mod overview;
 mod power;
 pub mod runs;
 pub mod speech_to_text;
