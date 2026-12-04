@@ -11,6 +11,9 @@ pub const WORKSPACE_OVERVIEW_NAMESPACE: &str = "cosmic-workspace-overview";
 
 /// Check if a workspace overview shell surface is open on the output
 pub fn workspace_overview_is_open(output: &Output) -> bool {
+    if crate::shell::overview::is_shown(output) {
+        return true;
+    }
     layer_map_for_output(output)
         .layers()
         .filter(|s| s.namespace() == WORKSPACE_OVERVIEW_NAMESPACE)

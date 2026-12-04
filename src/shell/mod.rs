@@ -113,6 +113,7 @@ pub mod layer_resize_anim;
 pub mod layer_slide;
 pub mod layout;
 pub mod notification_banners;
+pub mod overview;
 mod seats;
 mod workspace;
 pub mod zoom;
@@ -6083,6 +6084,7 @@ impl Shell {
 
     pub fn animations_going(&self) -> bool {
         self.non_slide_animations_going()
+            || self.outputs().any(overview::is_animating)
             || self
                 .layer_slides
                 .iter()

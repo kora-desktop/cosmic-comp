@@ -102,6 +102,7 @@ pub mod capture_exclusion;
 pub mod cursor;
 pub mod element;
 pub mod gpu_profiler;
+pub mod overview;
 pub mod perf_badge;
 pub mod shadow;
 pub mod shatter;
@@ -2321,6 +2322,10 @@ where
 
         ControlFlow::Continue(())
     })?;
+
+    // Over everything else on the output, the bar included.
+    let shown = overview::elements(renderer, output, &theme, &set.workspaces, workspace);
+    elements.splice(0..0, shown);
 
     let ws_elapsed = ws_start.elapsed();
     // Only log at debug level when workspace_elements takes a long time (>2ms)

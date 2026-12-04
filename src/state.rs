@@ -1005,6 +1005,7 @@ impl State {
         crate::dbus::display_grants::init(&handle, &async_executor);
         crate::dbus::runs::init(&handle, &async_executor);
         crate::dbus::window_places::init(&handle, &async_executor);
+        crate::dbus::overview::init(&handle, &async_executor);
         crate::dbus::stream_output::init(&handle, &async_executor);
         let speech_to_text =
             crate::dbus::speech_to_text::SpeechToText::init(&handle, &async_executor);
@@ -1531,7 +1532,8 @@ impl Common {
         for space in shell.workspaces().spaces() {
             let owner = Some(space.output().clone());
             if let Some(fs) = space.get_fullscreen(shell.seats.last_active()) {
-                fs.surface.with_surfaces(owned_processor(None, owner.clone()));
+                fs.surface
+                    .with_surfaces(owned_processor(None, owner.clone()));
             }
             space.mapped().for_each(|mapped| {
                 for (window, _) in mapped.windows() {
