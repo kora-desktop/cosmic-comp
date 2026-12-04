@@ -100,3 +100,4 @@ overview-move-hint = Move { $title } to another desktop.
 overview-current = Current · { $windows }
 overview-empty = No windows on { $name }
 overview-empty-hint = Choose another desktop above.
+desktop-move-failed = Couldn’t move this desktop to that screen.
