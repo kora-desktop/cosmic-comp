@@ -94,6 +94,14 @@ pub enum Key {
     Next,
     Previous,
     Activate,
+    /// Space: acts, or types a space into a name.
+    Space,
+    /// F2: rename the focused desktop.
+    Rename,
+    /// The Menu key or Shift+F10.
+    Menu,
+    Backspace,
+    Type(char),
 }
 
 impl Key {
@@ -107,8 +115,16 @@ impl Key {
             Keysym::ISO_Left_Tab => Key::Previous,
             Keysym::Tab if shift => Key::Previous,
             Keysym::Tab => Key::Next,
-            Keysym::Return | Keysym::KP_Enter | Keysym::space => Key::Activate,
-            _ => return None,
+            Keysym::Return | Keysym::KP_Enter => Key::Activate,
+            Keysym::space => Key::Space,
+            Keysym::F2 => Key::Rename,
+            Keysym::Menu => Key::Menu,
+            Keysym::F10 if shift => Key::Menu,
+            Keysym::BackSpace => Key::Backspace,
+            _ => match sym.key_char().filter(|c| !c.is_control()) {
+                Some(c) => Key::Type(c),
+                None => return None,
+            },
         })
     }
 }
@@ -121,6 +137,10 @@ pub enum Outcome {
     ShowDesktop(usize),
     /// Focus the window and close, so it lands where it was.
     ActivateWindow(usize),
+    /// Name the desktop; empty gives it its number back.
+    Rename(usize, String),
+    /// Open the menu of what has focus, or the strip's when nothing has.
+    Menu(Option<Focus>),
 }
 
 /// The places keys move between.
@@ -129,6 +149,8 @@ pub struct Nav<'a> {
     pub desktops: usize,
     pub current: usize,
     pub frames: &'a [Rect],
+    /// Each desktop's own name, empty when it has none.
+    pub names: &'a [String],
 }
 
 fn middle(r: &Rect) -> Point<f64, Logical> {
@@ -158,6 +180,37 @@ fn nearest(frames: &[Rect], from: usize, dx: f64, dy: f64) -> Option<usize> {
 impl Interaction {
     /// Moves focus or acts for `key`.
     pub fn key(&mut self, key: &Key, nav: Nav<'_>) -> Outcome {
+        if let Some(rename) = self.renaming.as_mut() {
+            match key {
+                Key::Type(c) => rename.text.push(*c),
+                Key::Space => rename.text.push(' '),
+                Key::Backspace => {
+                    rename.text.pop();
+                }
+                Key::Activate => {
+                    let rename = self.renaming.take().unwrap();
+                    return Outcome::Rename(rename.desktop, rename.text);
+                }
+                Key::Close => self.renaming = None,
+                _ => {}
+            }
+            return Outcome::Nothing;
+        }
+        let key = match key {
+            Key::Space => &Key::Activate,
+            Key::Type(_) | Key::Backspace => return Outcome::Nothing,
+            Key::Menu => return Outcome::Menu(self.focus),
+            Key::Rename => {
+                if let Some(Focus::Desktop(i)) = self.focus {
+                    self.renaming = Some(super::Rename {
+                        desktop: i,
+                        text: nav.names.get(i).cloned().unwrap_or_default(),
+                    });
+                }
+                return Outcome::Nothing;
+            }
+            key => key,
+        };
         let windows = nav.frames.len();
         let first = if windows > 0 {
             Focus::Window(0)
@@ -209,6 +262,8 @@ impl Interaction {
                     None => Focus::Window(i),
                 }
             }
+            // Keys handled before this match.
+            (_, Some(f)) => f,
         };
         self.focus = Some(focus);
         Outcome::Nothing
@@ -240,6 +295,7 @@ pub struct Scene {
     pub desktops: Vec<crate::wayland::protocols::workspace::WorkspaceHandle>,
     pub current: usize,
     pub windows: Vec<CosmicMapped>,
+    pub names: Vec<String>,
 }
 
 impl Scene {
@@ -263,6 +319,10 @@ impl Scene {
             desktops: spaces.iter().map(|s| s.handle).collect(),
             current,
             windows: placed.into_iter().map(|(m, _)| m).collect(),
+            names: spaces
+                .iter()
+                .map(|s| s.name.clone().unwrap_or_default())
+                .collect(),
         })
     }
 
@@ -297,6 +357,7 @@ impl State {
                     desktops,
                     current,
                     frames: &frames,
+                    names: &scene.names,
                 },
             )
         });
@@ -335,6 +396,20 @@ impl State {
                 }
                 self.toggle_overview();
             }
+            Outcome::Rename(i, name) => {
+                if let Some(handle) = scene.desktops.get(i) {
+                    self.rename_desktop(handle, &name);
+                }
+            }
+            Outcome::Menu(focus) => {
+                let target = match focus {
+                    Some(Focus::Desktop(i)) => super::menu::Target::Desktop(i),
+                    Some(Focus::Window(i)) => super::menu::Target::Window(i),
+                    None => super::menu::Target::Header,
+                };
+                let at = super::menu::anchor(scene, target);
+                self.overview_menu(seat, output, scene, target, at, None);
+            }
         }
     }
 
@@ -352,8 +427,31 @@ impl State {
             return false;
         };
         let at = local(&output, pointer.current_location());
-        // Only the primary button acts; the others are kept from the apps underneath.
+        // A press anywhere ends a rename, keeping what was typed.
+        if let Some(rename) = super::with(&output, |o| o.interaction.renaming.take()) {
+            self.overview_apply(
+                seat,
+                &output,
+                &scene,
+                Outcome::Rename(rename.desktop, rename.text),
+            );
+        }
+        // Only the primary button acts, and the secondary opens menus; the
+        // others are kept from the apps underneath.
         const BTN_LEFT: u32 = 0x110;
+        const BTN_RIGHT: u32 = 0x111;
+        if button == BTN_RIGHT {
+            let target = match hit(&scene.layout, &scene.metrics, at) {
+                Hit::Desktop(i) => Some(super::menu::Target::Desktop(i)),
+                Hit::Window(i) => Some(super::menu::Target::Window(i)),
+                Hit::Strip | Hit::Close => Some(super::menu::Target::Header),
+                Hit::Empty => None,
+            };
+            if let Some(target) = target {
+                self.overview_menu(seat, &output, &scene, target, at, Some((button, serial)));
+            }
+            return true;
+        }
         if button != BTN_LEFT {
             return true;
         }

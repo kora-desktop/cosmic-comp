@@ -12,6 +12,7 @@
 pub mod chrome;
 pub mod input;
 pub mod layout;
+pub mod menu;
 
 use std::{
     sync::Mutex,
