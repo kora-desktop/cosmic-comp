@@ -325,6 +325,12 @@ impl CompositorHandler for State {
         // schedule a new render
         if let Some(output) = shell.visible_output_for_surface(surface) {
             self.backend.schedule_render(output);
+            // A stream output shows the commit now, not at its next tick.
+            if let Some(name) = crate::backend::virtual_output::note_commit(output) {
+                self.common
+                    .event_loop_handle
+                    .insert_idle(move |state| state.draw_virtual_output_on_commit(&name));
+            }
         }
         // and on outputs that picture its desktop: a preview, or the overview's strip
         for output in crate::backend::render::workspace_preview::outputs_previewing(&shell, surface)

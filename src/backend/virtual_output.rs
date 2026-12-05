@@ -62,6 +62,8 @@ const NAME_PREFIX: &str = "VIRTUAL-";
 #[derive(Debug, Default)]
 struct VirtualMarker {
     dirty: AtomicBool,
+    /// A client committed a surface that no draw has shown yet.
+    committed: AtomicBool,
 }
 
 pub fn is_virtual(output: &Output) -> bool {
@@ -77,6 +79,24 @@ pub fn schedule_render(output: &Output) -> bool {
         }
         None => false,
     }
+}
+
+/// A surface on `output` was committed: when it is a virtual output, the name to draw at once
+/// rather than at the next tick.
+pub fn note_commit(output: &Output) -> Option<String> {
+    let marker = output.user_data().get::<VirtualMarker>()?;
+    marker.committed.store(true, Ordering::Relaxed);
+    Some(output.name())
+}
+
+/// A capture request arrived on `output`: the name to draw at once when a commit still waits
+/// for one.
+pub fn waiting_commit(output: &Output) -> Option<String> {
+    let marker = output.user_data().get::<VirtualMarker>()?;
+    marker
+        .committed
+        .load(Ordering::Relaxed)
+        .then(|| output.name())
 }
 
 /// The size and rate a stream client asked for.
@@ -138,6 +158,8 @@ struct VirtualOutput {
     timings: Timings,
     damage_tracker: OutputDamageTracker,
     deadline: Duration,
+    /// A commit drew since the last tick, so the tick leaves the capture for the next commit.
+    drew_on_commit: bool,
     sequence: u64,
     feedback: Option<OutputPresentationFeedback>,
     stats: TickStats,
@@ -390,6 +412,7 @@ impl State {
             timings: Timings::fixed(interval),
             damage_tracker: OutputDamageTracker::from_output(&output),
             deadline,
+            drew_on_commit: false,
             sequence: 0,
             feedback: None,
             stats: TickStats::default(),
@@ -471,13 +494,24 @@ impl State {
         self.common
             .send_frames(&output, Some(virt.sequence as usize));
 
-        let frames = output.take_pending_frames();
+        // A commit that drew since the last tick has shown what the game made; a later one
+        // that did not (too soon after) still waits for this tick.
+        let waiting = output
+            .user_data()
+            .get::<VirtualMarker>()
+            .is_some_and(|marker| marker.committed.swap(false, Ordering::Relaxed));
+        let skip = std::mem::take(&mut virt.drew_on_commit) && !waiting;
+        let frames = if skip {
+            Vec::new()
+        } else {
+            output.take_pending_frames()
+        };
         let captures = frames.len();
         let dirty = output
             .user_data()
             .get::<VirtualMarker>()
             .is_some_and(|marker| marker.dirty.swap(false, Ordering::Relaxed));
-        let drawn = !frames.is_empty() || dirty;
+        let drawn = !skip && (!frames.is_empty() || dirty);
         if drawn {
             virt.timings.start_render(&self.common.clock);
             match draw(&mut self.backend, &self.common, &mut virt, frames) {
@@ -504,6 +538,58 @@ impl State {
         let wait = virt.deadline - now;
         self.common.virtual_outputs.outputs.push(virt);
         TimeoutAction::ToDuration(wait)
+    }
+}
+
+impl State {
+    /// A surface was committed on a virtual output and a capture waits: draw it now, so the
+    /// picture does not sit until the next tick (a game paced by frame callbacks commits just
+    /// after one, so that is nearly a whole refresh). At most one commit draw per tick, so a
+    /// game committing faster than the output never costs the encoder more than the output's rate.
+    pub fn draw_virtual_output_on_commit(&mut self, name: &str) {
+        let Some(mut virt) = self.common.virtual_outputs.take(name) else {
+            return;
+        };
+        let output = virt.output.clone();
+        let now = Duration::from(self.common.clock.now());
+        let interval = virt.timings.refresh_interval();
+        if !virt.drew_on_commit {
+            let frames = output.take_pending_frames();
+            if !frames.is_empty() {
+                if let Some(marker) = output.user_data().get::<VirtualMarker>() {
+                    marker.committed.store(false, Ordering::Relaxed);
+                    marker.dirty.store(false, Ordering::Relaxed);
+                }
+                if virt.timings.pending_frame.is_some() {
+                    virt.timings.presented(Time::from(now));
+                    if let Some(mut feedback) = virt.feedback.take() {
+                        feedback.presented::<Time<Monotonic>, Monotonic>(
+                            Time::from(now),
+                            Refresh::Fixed(interval),
+                            virt.sequence,
+                            wp_presentation_feedback::Kind::empty(),
+                        );
+                    }
+                }
+                virt.timings.start_render(&self.common.clock);
+                match draw(&mut self.backend, &self.common, &mut virt, frames) {
+                    Some(states) => {
+                        self.common.update_primary_output(&output, &states);
+                        self.common.send_dmabuf_feedback(&output, &states, |_| None);
+                        virt.feedback = Some(
+                            self.common
+                                .shell
+                                .read()
+                                .take_presentation_feedback(&output, &states),
+                        );
+                        virt.timings.submitted_for_presentation(&self.common.clock);
+                    }
+                    None => virt.timings.discard_current_frame(),
+                }
+                virt.drew_on_commit = true;
+            }
+        }
+        self.common.virtual_outputs.outputs.push(virt);
     }
 }
 

@@ -443,6 +443,12 @@ pub fn capture_frame(state: &mut State, session: &SessionRef, frame: Frame) {
 
             output.add_frame(session.clone(), frame);
             state.backend.schedule_render(&output);
+            if let Some(name) = crate::backend::virtual_output::waiting_commit(&output) {
+                state
+                    .common
+                    .event_loop_handle
+                    .insert_idle(move |state| state.draw_virtual_output_on_commit(&name));
+            }
         }
         ImageCaptureSourceKind::Workspace(handle) => {
             render_workspace_to_buffer(state, session, frame, handle)
