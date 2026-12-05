@@ -160,6 +160,11 @@ struct VirtualOutput {
     deadline: Duration,
     /// A commit drew since the last tick, so the tick leaves the capture for the next commit.
     drew_on_commit: bool,
+    /// Send the game its next frame callback right after a commit drew, at least this fraction of
+    /// a refresh after the last one.
+    early_callback: Option<f64>,
+    last_callback: Duration,
+    early_sequence: usize,
     sequence: u64,
     feedback: Option<OutputPresentationFeedback>,
     stats: TickStats,
@@ -413,6 +418,11 @@ impl State {
             damage_tracker: OutputDamageTracker::from_output(&output),
             deadline,
             drew_on_commit: false,
+            early_callback: std::env::var_os("XDG_RUNTIME_DIR")
+                .and_then(|d| std::fs::read_to_string(std::path::Path::new(&d).join("cosmic-vout-cb")).ok())
+                .and_then(|s| s.trim().parse::<f64>().ok()),
+            last_callback: Duration::ZERO,
+            early_sequence: 0,
             sequence: 0,
             feedback: None,
             stats: TickStats::default(),
@@ -493,6 +503,7 @@ impl State {
         virt.sequence += 1;
         self.common
             .send_frames(&output, Some(virt.sequence as usize));
+        virt.last_callback = Duration::from(self.common.clock.now());
 
         // A commit that drew since the last tick has shown what the game made; a later one
         // that did not (too soon after) still waits for this tick.
@@ -587,6 +598,14 @@ impl State {
                     None => virt.timings.discard_current_frame(),
                 }
                 virt.drew_on_commit = true;
+                if let Some(fraction) = virt.early_callback {
+                    if now.saturating_sub(virt.last_callback) >= interval.mul_f64(fraction) {
+                        virt.early_sequence += 1;
+                        self.common
+                            .send_frames(&output, Some(usize::MAX - virt.early_sequence));
+                        virt.last_callback = now;
+                    }
+                }
             }
         }
         self.common.virtual_outputs.outputs.push(virt);
