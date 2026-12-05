@@ -158,8 +158,6 @@ struct VirtualOutput {
     timings: Timings,
     damage_tracker: OutputDamageTracker,
     deadline: Duration,
-    /// When the last draw ran, at a tick or on a commit.
-    last_draw: Duration,
     /// A commit drew since the last tick, so the tick leaves the capture for the next commit.
     drew_on_commit: bool,
     sequence: u64,
@@ -414,7 +412,6 @@ impl State {
             timings: Timings::fixed(interval),
             damage_tracker: OutputDamageTracker::from_output(&output),
             deadline,
-            last_draw: Duration::ZERO,
             drew_on_commit: false,
             sequence: 0,
             feedback: None,
@@ -533,9 +530,6 @@ impl State {
             }
         }
         let now = Duration::from(self.common.clock.now());
-        if drawn {
-            virt.last_draw = now;
-        }
         virt.stats.note(late, captures, drawn);
         if let Some(stats) = virt.stats.take_if_due(now) {
             debug!(%name, %stats, "virtual output rate");
@@ -549,9 +543,9 @@ impl State {
 
 impl State {
     /// A surface was committed on a virtual output and a capture waits: draw it now, so the
-    /// picture does not sit until the next tick (half a refresh on average). At most one commit
-    /// draw per half refresh, so a game committing faster than the output never costs the
-    /// encoder more than twice the output's rate.
+    /// picture does not sit until the next tick (a game paced by frame callbacks commits just
+    /// after one, so that is nearly a whole refresh). At most one commit draw per tick, so a
+    /// game committing faster than the output never costs the encoder more than the output's rate.
     pub fn draw_virtual_output_on_commit(&mut self, name: &str) {
         let Some(mut virt) = self.common.virtual_outputs.take(name) else {
             return;
@@ -559,7 +553,7 @@ impl State {
         let output = virt.output.clone();
         let now = Duration::from(self.common.clock.now());
         let interval = virt.timings.refresh_interval();
-        if now.saturating_sub(virt.last_draw) >= interval / 2 {
+        if !virt.drew_on_commit {
             let frames = output.take_pending_frames();
             if !frames.is_empty() {
                 if let Some(marker) = output.user_data().get::<VirtualMarker>() {
@@ -592,7 +586,6 @@ impl State {
                     }
                     None => virt.timings.discard_current_frame(),
                 }
-                virt.last_draw = now;
                 virt.drew_on_commit = true;
             }
         }
