@@ -1614,7 +1614,7 @@ impl XwmHandler for State {
         let mut shell = self.common.shell.write();
         // An exclusive-fullscreen game minimizes itself when an overlay takes its focus. Game mode
         // would restore it at once, and the two fight until the overlay closes, leaving it black.
-        if shell.game_mode_controls(&window) {
+        if shell.game_mode_controls(&window) || shell.on_its_stream(&window) {
             return;
         }
         shell.minimize_request(&window);
@@ -1665,7 +1665,7 @@ impl XwmHandler for State {
         crate::dbus::game_mode::note_client_fullscreen(&window, false);
         let mut shell = self.common.shell.write();
         // A client resize must not undo the controller's fullscreen placement.
-        if shell.game_mode_controls(&window) {
+        if shell.game_mode_controls(&window) || shell.on_its_stream(&window) {
             return;
         }
         let seat = shell.seats.last_active().clone();

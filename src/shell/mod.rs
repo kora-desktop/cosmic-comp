@@ -6072,6 +6072,55 @@ impl Shell {
         self.outputs().find(|output| output.name() == name).cloned()
     }
 
+    /// Whether `surface` is a placed game's window on its stream output. Its own requests
+    /// never take it off there: to leave fullscreen or minimize would hide it from the
+    /// remote player.
+    pub fn on_its_stream<S>(&self, surface: &S) -> bool
+    where
+        CosmicSurface: PartialEq<S>,
+    {
+        if self.stream_places.is_empty() {
+            return false;
+        }
+        self.realms
+            .values()
+            .flat_map(|realm| realm.spaces())
+            .any(|space| {
+                let fullscreen = space.get_fullscreen_surfaces().map(|f| f.surface.clone());
+                let mapped = space
+                    .mapped()
+                    .flat_map(|m| m.windows().map(|(w, _)| w).collect::<Vec<_>>());
+                fullscreen
+                    .chain(mapped)
+                    .find(|window| window == surface)
+                    .and_then(|window| self.stream_output_for(&window))
+                    .is_some_and(|stream| stream == space.output)
+            })
+    }
+
+    /// Whether leaving fullscreen with restore `state` lands on `stream`.
+    fn restores_on(&self, state: Option<&FullscreenRestoreState>, stream: &Output) -> bool {
+        let output_of = |handle: &WorkspaceHandle| {
+            self.workspaces()
+                .space_for_handle(handle)
+                .map(|ws| ws.output.clone())
+        };
+        let output = match state {
+            None => return true,
+            Some(
+                FullscreenRestoreState::Floating { workspace, .. }
+                | FullscreenRestoreState::Tiling { workspace, .. },
+            ) => output_of(workspace),
+            Some(FullscreenRestoreState::Stack { state }) => self
+                .mapped()
+                .find(|m| **m == state.stack)
+                .and_then(|m| self.space_for(m))
+                .map(|ws| ws.output.clone()),
+            Some(FullscreenRestoreState::Sticky { output, .. }) => output.upgrade(),
+        };
+        output.as_ref() == Some(stream)
+    }
+
     /// Placing `unit` on `stream` again moves its open windows there, fullscreen, and its
     /// game-mode session with them; later windows open there by themselves.
     pub fn move_unit_to_stream(
@@ -10038,12 +10087,21 @@ impl Shell {
         mut state: Option<FullscreenRestoreState>,
         loop_handle: &LoopHandle<'static, State>,
     ) -> CosmicMapped {
+        // A placed game's window stays on its stream output, windowed there: anywhere else
+        // the remote player cannot see it.
+        let stream = self.stream_output_for(&surface);
+        if let Some(stream) = &stream
+            && !self.restores_on(state.as_ref(), stream)
+        {
+            state = None;
+        }
         let realm = self.workspaces();
         let home = realm
             .fullscreen_desktops
             .iter()
             .find(|f| f.window == surface)
-            .and_then(|f| own_desktop_return(&realm.sets, &f.desktop, &f.home));
+            .and_then(|f| own_desktop_return(&realm.sets, &f.desktop, &f.home))
+            .filter(|_| stream.is_none());
         if let Some(FullscreenRestoreState::Stack { state: stack_state }) = &state {
             if let Some(mapped) = self.mapped().find(|m| **m == stack_state.stack)
                 && let Some(stack) = mapped.stack_ref()
@@ -10120,7 +10178,9 @@ impl Shell {
                 let realm = Shell::realm_mut(&mut self.realms, &self.active_realm);
                 match home.filter(|home| realm.space_for_handle(home).is_some()) {
                     Some(home) => realm.space_for_handle_mut(&home).unwrap(),
-                    None => realm.active_mut(&seat.active_output()).unwrap(),
+                    None => realm
+                        .active_mut(stream.as_ref().unwrap_or(&seat.active_output()))
+                        .unwrap(),
                 }
             }
             Some(FullscreenRestoreState::Sticky { .. } | FullscreenRestoreState::Stack { .. }) => {
