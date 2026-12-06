@@ -446,6 +446,9 @@ impl State {
             virt.global,
         );
         self.keep_pointers_on_outputs();
+        let seat = self.common.shell.read().seats.last_active().clone();
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        crate::shell::focus::stream_hold::release_unstreamed(self, &seat, None, serial);
         let outputs = self
             .common
             .shell
