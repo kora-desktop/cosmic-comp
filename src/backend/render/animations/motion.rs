@@ -21,13 +21,6 @@ use icetron_p::icetron_themes::{LayerMotion, ThemeInterface};
 
 pub use super::spring::{Spring, SpringParams};
 
-/// The design's window opening spring from its launcher (`springs.smooth`); no theme
-/// token carries it yet.
-pub const SUMMON_SPRING: [f32; 3] = [200.0, 28.0, 1.0];
-
-/// The design's window exit spring (`springs.responsive`); no theme token carries it yet.
-pub const CLOSE_SPRING: [f32; 3] = [350.0, 30.0, 1.0];
-
 /// Convert `f32` milliseconds (icetron `duration_*` tokens) to a [`Duration`].
 pub fn ms(millis: f32) -> Duration {
     Duration::from_millis(millis.max(0.0).round() as u64)
@@ -162,8 +155,8 @@ impl Motion {
             screenshot_flash: ms(theme.duration_slower()),
             ease_standard_cp: theme.ease_default(),
             window_spring: spring_params(theme.spring_window()),
-            summon_spring: spring_params(SUMMON_SPRING),
-            close_spring: spring_params(CLOSE_SPRING),
+            summon_spring: spring_params(theme.spring_summon()),
+            close_spring: spring_params(theme.spring_window_close()),
             surfaces: SurfaceMotions::from_theme(theme),
         }
     }
