@@ -3051,7 +3051,7 @@ source = "git+https://github.com/playtron-os/icetron-paths.git#2bf1ea9a7533f0776
 [[package]]
 name = "icetron-themes"
 version = "1.26.0"
-source = "git+ssh://git@github.com/playtron-os/icetron-themes.git#9bb952abd9f47a8c9c7730711233a1fbc6ff45a9"
+source = "git+ssh://git@github.com/playtron-os/icetron-themes.git#143b2a4657eb1f0b5183cae06a6c4456aab2188a"
 dependencies = [
  "dirs 6.0.0",
  "iced_core 0.15.0-dev",
