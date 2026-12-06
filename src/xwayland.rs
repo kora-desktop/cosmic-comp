@@ -525,7 +525,8 @@ impl Common {
                     // A release goes where its press went, wherever focus is now.
                     xstate.pressed_keys.contains(&code)
                 };
-                (listens && !self.has_x_keyboard_focus(id)).then_some(id)
+                (listens && !self.has_x_keyboard_focus(id) && !self.stream_focus_held_in(id))
+                    .then_some(id)
             })
             .collect::<Vec<_>>();
 
