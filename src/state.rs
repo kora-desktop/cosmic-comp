@@ -493,6 +493,8 @@ pub struct Common {
     pub workspace_state: WorkspaceState<State>,
     pub xwayland_scale: Option<f64>,
     pub xwayland_state: Option<XWaylandState>,
+    /// Streamed games that keep the keyboard focus the seat moved away (`stream_hold`).
+    pub stream_focus_held: Vec<CosmicSurface>,
     /// Each running workspace's X server, by workspace id.
     pub realm_xwayland: std::collections::HashMap<String, crate::xwayland::RealmXwayland>,
     pub xwayland_shell_state: XWaylandShellState,
@@ -1126,6 +1128,7 @@ impl State {
                 launcher_key: Default::default(),
                 xwayland_scale: None,
                 xwayland_state: None,
+                stream_focus_held: Vec::new(),
                 realm_xwayland: std::collections::HashMap::new(),
                 xwayland_shell_state,
                 pointer_focus_state: None,

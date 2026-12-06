@@ -736,11 +736,17 @@ impl KeyboardTarget<State> for KeyboardFocusTarget {
         keys: Vec<KeysymHandle<'_>>,
         serial: Serial,
     ) {
+        if super::stream_hold::take(data, self) {
+            return;
+        }
         if let Some(inner) = self.inner_keyboard_target() {
             inner.enter(seat, data, keys, serial);
         }
     }
     fn leave(&self, seat: &Seat<State>, data: &mut State, serial: Serial) {
+        if super::stream_hold::is_held(data, self) {
+            return;
+        }
         if let Some(inner) = self.inner_keyboard_target() {
             inner.leave(seat, data, serial);
         }
