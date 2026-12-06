@@ -115,6 +115,7 @@ pub mod layout;
 pub mod notification_banners;
 pub mod overview;
 mod seats;
+pub mod summon;
 mod workspace;
 pub mod zoom;
 pub use self::element::{CosmicMapped, CosmicMappedRenderElement, CosmicSurface, X11Key};
@@ -6546,6 +6547,17 @@ impl Shell {
                     .iter()
                     .any(|m| m.mapped() == Some(mapped))
         })
+    }
+
+    /// An activation from a desktop widget that lands just after its window mapped still
+    /// grows the window out of the widget.
+    pub fn summon_if_just_mapped(&mut self, surface: &WlSurface) {
+        let Some(mapped) = self.element_for_surface(surface).cloned() else {
+            return;
+        };
+        if let Some(workspace) = self.space_for_mut(&mapped) {
+            workspace.floating_layer.summon_late(&mapped, surface);
+        }
     }
 
     pub fn space_for_mut(&mut self, mapped: &CosmicMapped) -> Option<&mut Workspace> {
