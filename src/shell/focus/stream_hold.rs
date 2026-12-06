@@ -48,7 +48,7 @@ pub fn before_focus_change(
     target: Option<&KeyboardFocusTarget>,
     serial: Serial,
 ) {
-    release_unstreamed(state, seat, serial);
+    release_unstreamed(state, seat, target, serial);
     let Some(keyboard) = seat.get_keyboard() else {
         return;
     };
@@ -109,24 +109,26 @@ impl Common {
 }
 
 /// Lets go of held windows that are gone or no longer streamed, with the leave they missed.
-pub fn release_unstreamed(state: &mut State, seat: &Seat<State>, serial: Serial) {
+/// One about to be focused stays held, so it gets neither that leave nor a second enter.
+pub fn release_unstreamed(
+    state: &mut State,
+    seat: &Seat<State>,
+    target: Option<&KeyboardFocusTarget>,
+    serial: Serial,
+) {
     if state.common.stream_focus_held.is_empty() {
         return;
     }
+    let next = target.and_then(window_of);
     let held = std::mem::take(&mut state.common.stream_focus_held);
     let (keep, release): (Vec<_>, Vec<_>) = {
         let shell = state.common.shell.read();
         (held.into_iter())
             .filter(|w| w.alive())
-            .partition(|w| shell.stream_output_for(w).is_some())
+            .partition(|w| next.as_ref() == Some(w) || shell.stream_output_for(w).is_some())
     };
     state.common.stream_focus_held = keep;
-    let focused = (seat.get_keyboard())
-        .and_then(|k| k.current_focus())
-        .and_then(|t| window_of(&t));
     for window in release {
-        if focused.as_ref() != Some(&window) {
-            KeyboardTarget::leave(&window, seat, state, serial);
-        }
+        KeyboardTarget::leave(&window, seat, state, serial);
     }
 }
