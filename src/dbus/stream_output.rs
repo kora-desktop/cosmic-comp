@@ -268,9 +268,9 @@ impl Interface {
     /// The game draws twice as often, and one that advances a fixed step per frame runs twice
     /// as fast: turn it on per game, and off when the game on the output changes. Any client
     /// that commits within 1 ms of the callback is taken for such a game. One that draws on
-    /// the callback that fast is held for a few frames until its draw time shows it, and a
-    /// game whose two draws do not fit in a frame for three; both are tried again after 10 s,
-    /// then less and less often. Setting what is already set changes nothing.
+    /// the callback that fast, or whose two draws do not fit in a frame, is held for a few
+    /// frames until that shows; it is tried again after 10 s, then less and less often.
+    /// Setting what is already set changes nothing.
     async fn set_stream_output_late_frame(
         &self,
         name: String,

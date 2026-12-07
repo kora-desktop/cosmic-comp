@@ -297,9 +297,11 @@ impl LateFrame {
         }
     }
 
-    /// The latest a second frame may come and leave time to draw the frame the game will hold.
+    /// The latest a second frame may come: its picture is drawn a margin later, and past three
+    /// quarters of a frame little of the gain is left. Whether the frame the game will hold is
+    /// drawn in time shows in how soon that one comes.
     fn latest(interval: Duration) -> Duration {
-        (interval / 2).saturating_sub(Self::MARGIN)
+        (interval * 3 / 4).saturating_sub(Self::MARGIN)
     }
 
     /// The grid's callbacks went out at `now`: decide how the frame they start is paced.
@@ -327,8 +329,9 @@ impl LateFrame {
                 self.active = true;
                 self.active_since = now;
                 self.took.clear();
-                // As late as two draws allow, until second frames say how long they take.
-                self.capture_after = interval / 2;
+                // Second frames say where it belongs. Until then held frames are the picture,
+                // about when they were drawn before.
+                self.capture_after = Self::IN_SWAP + Self::MARGIN;
             }
             return self.active.then_some(self.capture_after);
         }
