@@ -28,11 +28,11 @@ impl Window for CosmicSurface {
     }
 
     fn app_id(&self) -> String {
-        let app_id = CosmicSurface::app_id(self);
-        if !app_id.is_empty() {
-            return app_id;
-        }
-        self.launched_app().unwrap_or_default()
+        reported_app_id(
+            CosmicSurface::app_id(self),
+            crate::dbus::game_mode::is_registered_game(self),
+            || self.launched_app(),
+        )
     }
 
     fn is_activated(&self) -> bool {
@@ -80,9 +80,32 @@ fn listed_active(activated: bool, minimized: bool, off_screen: bool) -> bool {
     activated && !minimized && !off_screen
 }
 
+/// A window's own app id, else the app its client was launched as. A game borrows its
+/// launcher's socket, not its identity: counted as the launcher, it hid that app's banners.
+fn reported_app_id(
+    own: String,
+    registered_game: bool,
+    launched: impl FnOnce() -> Option<String>,
+) -> String {
+    if !own.is_empty() || registered_game {
+        return own;
+    }
+    launched().unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::listed_active;
+    use super::{listed_active, reported_app_id};
+
+    /// A game without an app id ran on Play's socket and was listed as Play, so Play's
+    /// question was held back as if Play were focused while the game was in front.
+    #[test]
+    fn a_game_without_an_app_id_is_not_listed_as_its_launcher() {
+        let play = || Some("inc.kora.grid".to_string());
+        assert_eq!(reported_app_id(String::new(), true, play), "");
+        assert_eq!(reported_app_id(String::new(), false, play), "inc.kora.grid");
+        assert_eq!(reported_app_id("vkcube".into(), true, play), "vkcube");
+    }
 
     /// Alt+Tab orders windows by when each was last listed active. A game kept activated on
     /// its hidden desktop never stopped being listed active, so Alt+Tab never went back to it.

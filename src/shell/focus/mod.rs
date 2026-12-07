@@ -771,8 +771,9 @@ impl Common {
             } else {
                 let workspace = shell.active_space(&output).unwrap();
                 let focus_stack = workspace.focus_stack.get(seat);
+                let window_waiting = focus_stack.last().is_some();
 
-                if focus_stack.last().is_none() {
+                if !unfocused_needs_fixup(shell.session_lock.is_some(), window_waiting) {
                     continue; // Focus is valid
                 } else {
                     trace!("No previous window, focus fixup");
@@ -1143,6 +1144,13 @@ enum KeyboardHeld {
     Free,
 }
 
+/// With nothing focused, the keyboard goes to the lock surface while the session is
+/// locked, else to the window waiting in the focus stack, if any. Typing on a lock
+/// screen raised over an empty desktop reached nothing.
+fn unfocused_needs_fixup(locked: bool, window_waiting: bool) -> bool {
+    locked || window_waiting
+}
+
 fn keyboard_held(
     locked: bool,
     game_overlay: bool,
@@ -1200,7 +1208,7 @@ fn layer_sandboxed(layer: &LayerSurface) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyboardHeld, keyboard_held};
+    use super::{KeyboardHeld, keyboard_held, unfocused_needs_fixup};
     use smithay::wayland::shell::wlr_layer::Layer;
 
     #[test]
@@ -1221,6 +1229,14 @@ mod tests {
             keyboard_held(true, true, Some((Layer::Overlay, false))),
             KeyboardHeld::Locked
         );
+    }
+
+    #[test]
+    fn a_lock_screen_over_an_empty_desktop_takes_the_keyboard() {
+        assert!(unfocused_needs_fixup(true, false), "nothing was focused");
+        assert!(unfocused_needs_fixup(true, true));
+        assert!(unfocused_needs_fixup(false, true), "a window waits");
+        assert!(!unfocused_needs_fixup(false, false), "nothing to focus");
     }
 
     #[test]
