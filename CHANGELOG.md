@@ -1,3 +1,37 @@
+# [2.10.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.9.0...v2.10.0) (2026-12-07)
+
+
+### Bug Fixes
+
+* **deps:** move icetron to main ([52d942a](https://github.com/kora-desktop/cosmic-comp/commit/52d942a553c3cf0c41e3a8993f78cce83ab0b452))
+* **game-mode:** keep the stream host allowed after an update ([0553d05](https://github.com/kora-desktop/cosmic-comp/commit/0553d05a5ccfb28777e424b4e936933128a9dae0))
+* **session-lock:** give the lock screen the keyboard when nothing had it ([c98afcb](https://github.com/kora-desktop/cosmic-comp/commit/c98afcbd5644cebd0a9b544cb86b3b9c7dea1e46))
+* **stream:** capture the late frame at a set moment after the callbacks ([c83a8bc](https://github.com/kora-desktop/cosmic-comp/commit/c83a8bcd6a18b34284911836999d285fa290f7e0))
+* **stream:** count the commits of one loop turn as one frame ([ab9c940](https://github.com/kora-desktop/cosmic-comp/commit/ab9c9406db06c01bd31b1eadd9b680672f0c01ee))
+* **stream:** draw on commit once per tick, not once per half refresh ([456e48c](https://github.com/kora-desktop/cosmic-comp/commit/456e48cb24ecc1697a4a7266991b91fac5296d46))
+* **stream:** hold a capture's picture until the output changes ([50eb5a8](https://github.com/kora-desktop/cosmic-comp/commit/50eb5a88cf4dbe4b5a5b34eb7bc4fe3240e95414))
+* **stream:** hold a capture's picture until the output changes ([714db45](https://github.com/kora-desktop/cosmic-comp/commit/714db45eaeb63f037825473332ab10447ad9eec4))
+* **stream:** hold a game whose draw time varies ([f05b41e](https://github.com/kora-desktop/cosmic-comp/commit/f05b41e14db9a622f9b239f25c539a364eda17d4))
+* **stream:** keep a streamed game's keyboard focus on local clicks ([79f7ee6](https://github.com/kora-desktop/cosmic-comp/commit/79f7ee6f127e23289c176ffcb6e65aaef6137319))
+* **stream:** keep a streamed game's windows on its stream output ([103d3df](https://github.com/kora-desktop/cosmic-comp/commit/103d3df3a4deccd3fdcccc6e4997fb8df5452fd1))
+* **stream:** keep an output-less layer surface when only a stream output exists ([fe41ca6](https://github.com/kora-desktop/cosmic-comp/commit/fe41ca60f74290464962e14f89f4c85afc2cdc14))
+* **stream:** keep shell layer surfaces off stream outputs ([9d6724e](https://github.com/kora-desktop/cosmic-comp/commit/9d6724e5044f9000cb16cdbba9a3abf124502571))
+* **stream:** send the held leave when the stream output goes ([38dc48e](https://github.com/kora-desktop/cosmic-comp/commit/38dc48e5d0162816d408eef7120f4c4e3a1fb0a6))
+* **toplevel-info:** stop listing a game without an app id as Play ([5c80f29](https://github.com/kora-desktop/cosmic-comp/commit/5c80f29de63ac73cc44b0fe2ea279ae994dab94f))
+
+
+### Features
+
+* **floating:** grow a window out of the desktop widget that opened it ([0f5dfcf](https://github.com/kora-desktop/cosmic-comp/commit/0f5dfcf1a070dc8f236460e63c91caacc36e9ad7))
+* **stream:** let a game that waits in its swap draw a second frame ([398da8f](https://github.com/kora-desktop/cosmic-comp/commit/398da8ff0220f1ab8aab3c519b462331a4fd07c1))
+* **stream:** let the stream host slew an output's frame clock ([0fd240e](https://github.com/kora-desktop/cosmic-comp/commit/0fd240e16cf849082dcfca6505a8a390118df13e))
+* **stream:** send a stream output's frame callbacks ahead of its grid ([65ad985](https://github.com/kora-desktop/cosmic-comp/commit/65ad9856c5e559155711e7b6dfb9a01b45292cdb))
+
+
+### Performance Improvements
+
+* **stream:** draw a stream output's capture on the game's commit ([80327d5](https://github.com/kora-desktop/cosmic-comp/commit/80327d5dd58856d58d693c78980a0a0c4df5a891))
+
 # [2.9.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.8.0...v2.9.0) (2026-12-04)
 
 
