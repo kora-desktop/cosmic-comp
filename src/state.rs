@@ -659,35 +659,29 @@ impl LockedBackend<'_> {
         }
     }
 
-    pub fn enable_internal_output(
+    /// Turn the laptop's screen on or off for its lid. False when it already was, and then
+    /// there is no configuration to apply.
+    pub fn set_internal_output_for_lid(
         &self,
+        closed: bool,
         output_configuration_state: &mut OutputConfigurationState<State>,
-    ) {
+    ) -> bool {
         let outputs = self.all_outputs();
-        if let Some(internal) = outputs.iter().find(|o| o.is_internal()) {
-            let mut config = internal.config_mut();
-            if config.enabled == OutputState::Disabled {
-                // If it was previously mirrored, `read_outputs` will restore that correctly.
-                // But if we don't have a config for *some* reason or reading it fails,
-                // we don't want to write out `Disabled` accidentally.
-                config.enabled = OutputState::Enabled;
-                output_configuration_state.add_heads(std::iter::once(internal));
-            }
+        let Some(internal) = outputs.iter().find(|o| o.is_internal()) else {
+            return false;
+        };
+        let mut config = internal.config_mut();
+        let Some(enabled) = lid_changes(&config.enabled, closed) else {
+            return false;
+        };
+        config.enabled = enabled;
+        drop(config);
+        if closed {
+            output_configuration_state.remove_heads(std::iter::once(internal));
+        } else {
+            output_configuration_state.add_heads(std::iter::once(internal));
         }
-    }
-
-    pub fn disable_internal_output(
-        &self,
-        output_configuration_state: &mut OutputConfigurationState<State>,
-    ) {
-        let outputs = self.all_outputs();
-        if let Some(internal) = outputs.iter().find(|o| o.is_internal()) {
-            let mut config = internal.config_mut();
-            if config.enabled != OutputState::Disabled {
-                config.enabled = OutputState::Disabled;
-                output_configuration_state.remove_heads(std::iter::once(internal));
-            }
-        }
+        true
     }
 
     pub fn apply_config_for_outputs(
@@ -1382,10 +1376,11 @@ impl State {
             .find(|output| output.is_internal())
             .cloned();
 
-        if closed {
-            backend.disable_internal_output(&mut self.common.output_configuration_state);
-        } else {
-            backend.enable_internal_output(&mut self.common.output_configuration_state);
+        // A stream starts and stops with the lid where it was: nothing to apply, and applying
+        // the configuration holds the event loop.
+        if !backend.set_internal_output_for_lid(closed, &mut self.common.output_configuration_state)
+        {
+            return;
         }
         std::mem::drop(backend);
 
@@ -2197,9 +2192,32 @@ fn handles_lid(session_active: bool, internal: bool, screens: usize, streams: bo
     session_active && internal && (screens >= 2 || streams)
 }
 
+/// What the laptop screen's state becomes with the lid `closed` or open; `None` when it stays.
+/// Opening the lid enables it whatever it was before: `read_outputs` restores a mirroring one,
+/// and without a saved configuration it must not be written out as disabled.
+fn lid_changes(enabled: &OutputState, closed: bool) -> Option<OutputState> {
+    match (closed, *enabled == OutputState::Disabled) {
+        (true, false) => Some(OutputState::Disabled),
+        (false, true) => Some(OutputState::Enabled),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod lid_tests {
-    use super::handles_lid;
+    use super::{OutputState, handles_lid, lid_changes};
+
+    #[test]
+    fn a_lid_that_stays_where_it_was_changes_no_screen() {
+        use OutputState::*;
+        let mirroring = Mirroring("HDMI-A-1".into());
+        assert_eq!(lid_changes(&Enabled, false), None);
+        assert_eq!(lid_changes(&mirroring, false), None);
+        assert_eq!(lid_changes(&Disabled, true), None);
+        assert_eq!(lid_changes(&Enabled, true), Some(Disabled));
+        assert_eq!(lid_changes(&mirroring, true), Some(Disabled));
+        assert_eq!(lid_changes(&Disabled, false), Some(Enabled));
+    }
 
     #[test]
     fn a_stream_output_keeps_the_laptop_awake_with_the_lid_closed() {
