@@ -139,6 +139,32 @@ impl StreamMode {
     }
 }
 
+/// The frame interval a stream output may be asked to run at: within 2% of its mode's, so a
+/// streamer can follow a display whose real rate is a little off the mode's. Zero asks for the
+/// mode's own interval again.
+fn allowed_interval(nominal: Duration, asked_ns: u64) -> Result<Duration, String> {
+    if asked_ns == 0 {
+        return Ok(nominal);
+    }
+    let asked = Duration::from_nanos(asked_ns);
+    let slack = nominal / 50;
+    if asked < nominal - slack || asked > nominal + slack {
+        return Err(format!(
+            "frame interval {asked_ns} ns is more than 2% from the mode's {} ns",
+            nominal.as_nanos()
+        ));
+    }
+    Ok(asked)
+}
+
+/// A picture goes to a capture that has the last change at least this often, so a still game
+/// keeps its stream alive.
+const STILL_PICTURE_EVERY: Duration = Duration::from_millis(100);
+
+/// Kept in a capture session's user data: the last change of the output it has a picture of.
+#[derive(Debug, Default)]
+struct SeenChange(std::sync::atomic::AtomicU64);
+
 /// The deadline after `deadline` on its grid of `interval`s that is still ahead of `now`.
 fn next_deadline(deadline: Duration, interval: Duration, now: Duration) -> Duration {
     let next = deadline + interval;
@@ -157,6 +183,13 @@ struct VirtualOutput {
     timer: RegistrationToken,
     timings: Timings,
     damage_tracker: OutputDamageTracker,
+    /// The mode's frame interval, and the one the ticks run at now.
+    nominal: Duration,
+    interval: Duration,
+    /// Counts the draws that found the output changed.
+    change: u64,
+    /// When a capture last got a picture.
+    last_sent: Duration,
     deadline: Duration,
     /// A commit drew since the last tick, so the tick leaves the capture for the next commit.
     drew_on_commit: bool,
@@ -411,6 +444,10 @@ impl State {
             timer,
             timings: Timings::fixed(interval),
             damage_tracker: OutputDamageTracker::from_output(&output),
+            nominal: interval,
+            interval,
+            change: 0,
+            last_sent: Duration::ZERO,
             deadline,
             drew_on_commit: false,
             sequence: 0,
@@ -468,6 +505,25 @@ impl State {
         }
     }
 
+    /// Run the ticks of `owner`'s stream output `name` every `interval_ns` from the next one on.
+    /// The mode stays as it is, so the game sees no change.
+    pub fn set_virtual_output_frame_interval(
+        &mut self,
+        name: &str,
+        owner: &str,
+        interval_ns: u64,
+    ) -> Result<(), String> {
+        let virt = self
+            .common
+            .virtual_outputs
+            .outputs
+            .iter_mut()
+            .find(|virt| virt.output.name() == name && virt.owner == owner)
+            .ok_or_else(|| format!("no stream output {name} of this connection"))?;
+        virt.interval = allowed_interval(virt.nominal, interval_ns)?;
+        Ok(())
+    }
+
     /// One refresh of a virtual output: what was drawn last tick counts as shown now,
     /// as at a vblank, then frame callbacks go out and pending captures are drawn.
     fn tick_virtual_output(&mut self, name: &str) -> TimeoutAction {
@@ -477,7 +533,7 @@ impl State {
         let output = virt.output.clone();
         let deadline = virt.deadline;
         let late = Duration::from(self.common.clock.now()).saturating_sub(deadline);
-        let interval = virt.timings.refresh_interval();
+        let interval = virt.interval;
 
         if virt.timings.pending_frame.is_some() {
             virt.timings.presented(Time::from(deadline));
@@ -515,7 +571,7 @@ impl State {
         if drawn {
             virt.timings.start_render(&self.common.clock);
             match draw(&mut self.backend, &self.common, &mut virt, frames) {
-                Some(states) => {
+                Some((states, _)) => {
                     self.common.update_primary_output(&output, &states);
                     self.common.send_dmabuf_feedback(&output, &states, |_| None);
                     virt.feedback = Some(
@@ -552,7 +608,7 @@ impl State {
         };
         let output = virt.output.clone();
         let now = Duration::from(self.common.clock.now());
-        let interval = virt.timings.refresh_interval();
+        let interval = virt.interval;
         if !virt.drew_on_commit {
             let frames = output.take_pending_frames();
             if !frames.is_empty() {
@@ -572,8 +628,10 @@ impl State {
                     }
                 }
                 virt.timings.start_render(&self.common.clock);
+                let mut sent = false;
                 match draw(&mut self.backend, &self.common, &mut virt, frames) {
-                    Some(states) => {
+                    Some((states, sent_one)) => {
+                        sent = sent_one;
                         self.common.update_primary_output(&output, &states);
                         self.common.send_dmabuf_feedback(&output, &states, |_| None);
                         virt.feedback = Some(
@@ -586,7 +644,8 @@ impl State {
                     }
                     None => virt.timings.discard_current_frame(),
                 }
-                virt.drew_on_commit = true;
+                // A commit that changed nothing leaves this tick's draw for one that does.
+                virt.drew_on_commit = sent;
             }
         }
         self.common.virtual_outputs.outputs.push(virt);
@@ -600,7 +659,7 @@ fn draw(
     common: &Common,
     virt: &mut VirtualOutput,
     frames: Vec<(SessionRef, Frame)>,
-) -> Option<RenderElementStates> {
+) -> Option<(RenderElementStates, bool)> {
     let target = frames
         .first()
         .and_then(|(_, frame)| get_dmabuf(&frame.buffer()).ok().cloned());
@@ -638,7 +697,7 @@ fn draw_with<R>(
     common: &Common,
     virt: &mut VirtualOutput,
     frames: Vec<(SessionRef, Frame)>,
-) -> Option<RenderElementStates>
+) -> Option<(RenderElementStates, bool)>
 where
     R: AsGlowRenderer,
     R::TextureId: Send + Clone + 'static,
@@ -672,8 +731,8 @@ where
         }
     };
     virt.timings.elements_done(&common.clock);
-    let states = match virt.damage_tracker.damage_output(1, &elements) {
-        Ok((_, states)) => states,
+    let (changed, states) = match virt.damage_tracker.damage_output(1, &elements) {
+        Ok((damage, states)) => (damage.is_some(), states),
         Err(err) => {
             warn!(?err, "A virtual output lost its mode");
             for (_, frame) in frames {
@@ -683,8 +742,26 @@ where
         }
     };
 
+    if changed {
+        virt.change += 1;
+    }
+    let now = Duration::from(common.clock.now());
+    let still_due = now.saturating_sub(virt.last_sent) >= STILL_PICTURE_EVERY;
     let transform = output.current_transform();
+    let mut sent = false;
     for (session, frame) in frames {
+        // A capture that has the last change waits for the next one: a picture of nothing new
+        // would cost an encode and, drawn on a commit, the tick's one draw.
+        session
+            .user_data()
+            .insert_if_missing_threadsafe(SeenChange::default);
+        let seen = session.user_data().get::<SeenChange>().unwrap();
+        if seen.0.load(Ordering::Relaxed) == virt.change + 1 && !still_due {
+            output.clone().add_frame(session, frame);
+            continue;
+        }
+        seen.0.store(virt.change + 1, Ordering::Relaxed);
+        sent = true;
         match render_output_capture(renderer, &session, frame, transform, &elements) {
             Ok(Some(pending)) => pending.send_success_when_ready(
                 transform,
@@ -695,8 +772,11 @@ where
             Err(err) => warn!(?err, "Failed to draw a virtual output's capture"),
         }
     }
+    if sent {
+        virt.last_sent = now;
+    }
     virt.timings.draw_done(&common.clock);
-    Some(states)
+    Some((states, sent))
 }
 
 #[cfg(test)]
@@ -710,6 +790,21 @@ mod tests {
         assert!(StreamMode::new(2400, 9000, 120_000).is_err());
         assert!(StreamMode::new(2400, 1080, 1_000).is_err());
         assert!(StreamMode::new(2400, 1080, 600_000).is_err());
+    }
+
+    #[test]
+    fn a_frame_interval_stays_within_two_percent_of_the_mode() {
+        let nominal = StreamMode::new(1280, 720, 90_000).unwrap().interval();
+        assert_eq!(allowed_interval(nominal, 0), Ok(nominal));
+        // A phone's 89.73 Hz, and a slew of half a percent around it.
+        for asked in [11_144_545, 11_200_000, 11_090_000] {
+            assert_eq!(
+                allowed_interval(nominal, asked),
+                Ok(Duration::from_nanos(asked))
+            );
+        }
+        assert!(allowed_interval(nominal, 16_666_666).is_err());
+        assert!(allowed_interval(nominal, 10_000_000).is_err());
     }
 
     #[test]
