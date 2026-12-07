@@ -679,6 +679,13 @@ impl State {
             .send_frames(&output, Some(virt.sequence as usize));
         virt.lead
             .on_callbacks(Duration::from(self.common.clock.now()));
+        debug!(
+            target: "vout_trace",
+            "tick name={name} seq={} at={} late_us={}",
+            virt.sequence,
+            Duration::from(self.common.clock.now()).as_nanos(),
+            late.as_micros(),
+        );
 
         // A commit that drew since the last tick has shown what the game made; a later one
         // that did not (too soon after) still waits for this tick.
@@ -750,6 +757,7 @@ impl State {
         let now = Duration::from(self.common.clock.now());
         let interval = virt.interval;
         virt.lead.on_commit(now, interval);
+        let mut drew = false;
         if !virt.drew_on_commit {
             let frames = output.take_pending_frames();
             if !frames.is_empty() {
@@ -787,8 +795,16 @@ impl State {
                 }
                 // A commit that changed nothing leaves this tick's draw for one that does.
                 virt.drew_on_commit = sent;
+                drew = sent;
             }
         }
+        debug!(
+            target: "vout_trace",
+            "commit name={name} seq={} at={} drew={}",
+            virt.sequence,
+            now.as_nanos(),
+            u8::from(drew),
+        );
         self.common.virtual_outputs.outputs.push(virt);
     }
 }
