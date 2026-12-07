@@ -500,6 +500,8 @@ struct VirtualOutput {
     /// Counts the times frame callbacks went out; a surface gets them once each time.
     callbacks: usize,
     changes: Changes,
+    /// The unit of the game placed here, until a picture shows it.
+    awaited_game: Option<String>,
     deadline: Duration,
     /// A commit drew since the last tick, so the tick leaves the capture for the next commit.
     drew_on_commit: bool,
@@ -582,6 +584,13 @@ impl VirtualOutputs {
 
     pub fn is_empty(&self) -> bool {
         self.outputs.is_empty()
+    }
+
+    /// Tell the owner of output `name` when a picture first shows a window of `unit`.
+    pub fn await_game(&mut self, name: &str, unit: &str) {
+        if let Some(virt) = self.outputs.iter_mut().find(|v| v.output.name() == name) {
+            virt.awaited_game = Some(unit.to_owned());
+        }
     }
 
     pub fn owner_of(&self, name: &str) -> Option<&str> {
@@ -768,6 +777,7 @@ impl State {
             late: LateFrame::default(),
             callbacks: 0,
             changes: Changes::default(),
+            awaited_game: None,
             deadline,
             drew_on_commit: false,
             sequence: 0,
@@ -1179,6 +1189,7 @@ where
     let now = Duration::from(common.clock.now());
     let transform = output.current_transform();
     let mut sent = false;
+    let mut first_presented = None;
     for (session, frame) in frames {
         // A capture that has the last change waits for the next one: a picture of nothing new
         // would cost an encode and, drawn on a commit, the tick's one draw.
@@ -1192,11 +1203,11 @@ where
         }
         sent = true;
         match render_output_capture(renderer, &session, frame, transform, &elements) {
-            Ok(Some(pending)) => pending.send_success_when_ready(
-                transform,
-                &common.event_loop_handle,
-                common.clock.now(),
-            ),
+            Ok(Some(pending)) => {
+                let presented = Duration::from(common.clock.now());
+                first_presented.get_or_insert(presented);
+                pending.send_success_when_ready(transform, &common.event_loop_handle, presented);
+            }
             Ok(None) => {}
             Err(err) => warn!(?err, "Failed to draw a virtual output's capture"),
         }
@@ -1205,6 +1216,14 @@ where
         virt.changes.on_sent(now);
     }
     virt.timings.draw_done(&common.clock);
+    if let Some(presented) = first_presented
+        && let Some(unit) = virt.awaited_game.as_deref()
+        && common.shell.read().unit_shows_on(unit, output)
+    {
+        info!(name = %output.name(), %unit, "the game is in the stream output's picture");
+        crate::dbus::stream_output::game_drawn(&virt.owner, &output.name(), presented);
+        virt.awaited_game = None;
+    }
     Some((states, sent))
 }
 
