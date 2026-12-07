@@ -16,6 +16,7 @@ use std::{
 };
 use wayland_backend::server::{ClientId, ObjectId};
 
+use crate::backend::virtual_output::is_virtual;
 use crate::wayland::protocols::layer_size_transition;
 use crate::{
     shell::{
@@ -340,19 +341,35 @@ fn agnostic_layer_output<'a>(
     follows: LayerFollows,
     pointer: Option<Point<f64, Global>>,
     window_output: Option<Output>,
-    mut outputs: impl Iterator<Item = &'a Output>,
+    outputs: impl Iterator<Item = &'a Output>,
     active: Output,
 ) -> Output {
-    if follows == LayerFollows::Focus {
-        return window_output.unwrap_or(active);
-    }
-    let Some(pointer) = pointer.filter(|_| follows == LayerFollows::Pointer) else {
-        return active;
+    let outputs = outputs.collect::<Vec<_>>();
+    let picked = match pointer {
+        _ if follows == LayerFollows::Focus => window_output.unwrap_or_else(|| active.clone()),
+        Some(pointer) if follows == LayerFollows::Pointer => outputs
+            .iter()
+            .find(|output| output.geometry().to_f64().contains(pointer))
+            .map_or_else(|| active.clone(), |output| (*output).clone()),
+        _ => active.clone(),
     };
-    outputs
-        .find(|output| output.geometry().to_f64().contains(pointer))
-        .cloned()
-        .unwrap_or(active)
+    // The streamed game's focus and touch put it on its stream output: prefer the screen.
+    if !is_virtual(&picked) {
+        return picked;
+    }
+    layer_screen(active, outputs.into_iter()).unwrap_or(picked)
+}
+
+/// `chosen` unless it is a stream output, which shows its game or nothing; then a screen,
+/// none when there is no screen.
+pub fn layer_screen<'a>(
+    chosen: Output,
+    mut outputs: impl Iterator<Item = &'a Output>,
+) -> Option<Output> {
+    if !is_virtual(&chosen) {
+        return Some(chosen);
+    }
+    outputs.find(|output| !is_virtual(output)).cloned()
 }
 
 /// The screen the launcher answers Super on: the focused one when Super goes to it there,
@@ -9184,10 +9201,11 @@ impl Shell {
                 .find(|layer| layer.wl_surface().id() == *surface_id)
                 .and_then(|layer| layer.wl_surface().client())
         });
-        if let Some(output) = self.launcher_layer_output(client.as_ref(), takes_keyboard, seat) {
-            return output;
-        }
-        self.keep_off_game(output, seat, takes_keyboard)
+        let output = match self.launcher_layer_output(client.as_ref(), takes_keyboard, seat) {
+            Some(output) => output,
+            None => self.keep_off_game(output, seat, takes_keyboard),
+        };
+        layer_screen(output.clone(), self.outputs()).unwrap_or(output)
     }
 
     /// Where the launcher's own surface taking the keyboard, as quick access, opens: the
@@ -11269,13 +11287,15 @@ impl Shell {
             let takes_keyboard = pending.surface.cached_state().keyboard_interactivity
                 != KeyboardInteractivity::None;
             let client = pending.surface.wl_surface().client();
-            pending.output =
+            let output =
                 match self.launcher_layer_output(client.as_ref(), takes_keyboard, &pending.seat) {
                     Some(output) => output,
                     None => {
                         self.keep_off_game(pending.output.clone(), &pending.seat, takes_keyboard)
                     }
                 };
+            // The streamed game's keyboard focus is on its stream output.
+            pending.output = layer_screen(output.clone(), self.outputs()).unwrap_or(output);
         }
         // A workspace client's layer surfaces belong to its workspace, no
         // request needed and none honoured; an assignment made before the

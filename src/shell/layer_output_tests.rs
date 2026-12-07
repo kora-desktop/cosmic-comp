@@ -127,3 +127,40 @@ fn without_a_focused_window_a_focus_follower_takes_the_active_output() {
         second
     );
 }
+
+fn stream(x: i32) -> Output {
+    crate::backend::virtual_output::stream_output_for_tests("VIRTUAL-1", x)
+}
+
+/// The streamed game holds the keyboard on its stream output, and the stream shows the game
+/// or nothing: dictation feedback or a dialog opens on the screen instead.
+#[test]
+fn a_surface_that_follows_focus_never_shows_on_a_stream_output() {
+    let (screen, stream) = (display("A", 0), stream(1920));
+    let outputs = [screen.clone(), stream.clone()];
+    assert_eq!(
+        agnostic_layer_output(
+            LayerFollows::Focus,
+            None,
+            Some(stream.clone()),
+            outputs.iter(),
+            screen.clone()
+        ),
+        screen
+    );
+}
+
+/// Touch and the pointer of a streamed game land on its stream output, which makes it the
+/// active output; a notification or the launcher still opens on the screen.
+#[test]
+fn a_surface_never_follows_the_pointer_or_the_active_output_onto_a_stream_output() {
+    let (screen, stream) = (display("A", 0), stream(1920));
+    let outputs = [screen.clone(), stream.clone()];
+    let pointer = Some((2500., 300.).into());
+    for follows in [LayerFollows::Active, LayerFollows::Pointer] {
+        assert_eq!(
+            agnostic_layer_output(follows, pointer, None, outputs.iter(), stream.clone()),
+            screen
+        );
+    }
+}
