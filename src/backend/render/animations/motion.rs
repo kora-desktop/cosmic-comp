@@ -97,6 +97,10 @@ pub struct Motion {
     pub ease_standard_cp: [f32; 4],
     /// Window/workspace spring (`spring_window`), macOS-smooth.
     pub window_spring: SpringParams,
+    /// A window growing out of the desktop widget it was launched from.
+    pub summon_spring: SpringParams,
+    /// A floating window the user closes fading out where it was.
+    pub close_spring: SpringParams,
     pub surfaces: SurfaceMotions,
 }
 
@@ -151,6 +155,8 @@ impl Motion {
             screenshot_flash: ms(theme.duration_slower()),
             ease_standard_cp: theme.ease_default(),
             window_spring: spring_params(theme.spring_window()),
+            summon_spring: spring_params(theme.spring_summon()),
+            close_spring: spring_params(theme.spring_window_close()),
             surfaces: SurfaceMotions::from_theme(theme),
         }
     }

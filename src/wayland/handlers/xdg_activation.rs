@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 
 use crate::shell::WorkspaceDelta;
 use crate::shell::focus::target::KeyboardFocusTarget;
+use crate::shell::summon::{self, SummonFrom};
 use crate::{shell::ActivationKey, state::ClientState, utils::prelude::*};
 use crate::{
     state::State,
@@ -13,6 +14,8 @@ use smithay::{
     input::Seat,
     output::Output,
     reexports::wayland_server::{Resource, backend::ClientId, protocol::wl_surface::WlSurface},
+    utils::Rectangle,
+    wayland::shell::wlr_layer::Layer,
     wayland::xdg_activation::{
         XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
     },
@@ -65,12 +68,31 @@ fn is_trusted_activator(
 // In these cases we won't be able to determine workspaces for windows and thus
 // need to handle the corresponding code paths defensively.
 
+impl State {
+    /// Where `surface` sits when it is a desktop widget: a layer surface under the windows.
+    fn desktop_widget(&self, surface: &WlSurface) -> Option<Rectangle<i32, Global>> {
+        let shell = self.common.shell.read();
+        shell.outputs().find_map(|output| {
+            let map = layer_map_for_output(output);
+            let layer = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)?;
+            if !matches!(layer.layer(), Layer::Bottom | Layer::Background) {
+                return None;
+            }
+            Some(map.layer_geometry(layer)?.as_local().to_global(output))
+        })
+    }
+}
+
 impl XdgActivationHandler for State {
     fn activation_state(&mut self) -> &mut XdgActivationState {
         &mut self.common.xdg_activation_state
     }
 
     fn token_created(&mut self, token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        if let Some(from) = data.surface.as_ref().and_then(|s| self.desktop_widget(s)) {
+            data.user_data.insert_if_missing(move || SummonFrom(from));
+        }
+
         // Privileged clients always get valid tokens
         if data
             .client_id
@@ -177,6 +199,10 @@ impl XdgActivationHandler for State {
         let Some(context) = token_data.user_data.get::<ActivationContext>() else {
             return;
         };
+        if let Some(SummonFrom(from)) = token_data.user_data.get::<SummonFrom>().copied() {
+            summon::remember(&surface, from);
+            self.common.shell.write().summon_if_just_mapped(&surface);
+        }
 
         // Layer surfaces are shell chrome, not workspace contents: there is no
         // workspace to switch to and no element to raise, so none of the
