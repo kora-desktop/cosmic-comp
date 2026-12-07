@@ -157,13 +157,41 @@ fn allowed_interval(nominal: Duration, asked_ns: u64) -> Result<Duration, String
     Ok(asked)
 }
 
-/// A picture goes to a capture that has the last change at least this often, so a still game
-/// keeps its stream alive.
-const STILL_PICTURE_EVERY: Duration = Duration::from_millis(100);
-
 /// Kept in a capture session's user data: the last change of the output it has a picture of.
 #[derive(Debug, Default)]
 struct SeenChange(std::sync::atomic::AtomicU64);
+
+/// Which captures of a stream output are owed a picture. One that has the last change waits
+/// for the next: a picture of nothing new costs an encode and, drawn on a commit, the tick's draw.
+#[derive(Debug, Default)]
+struct Changes {
+    /// Counts the draws that found the output changed.
+    count: u64,
+    /// When a capture last got a picture.
+    last_sent: Duration,
+}
+
+impl Changes {
+    /// A still output sends a picture this often, which keeps its stream alive.
+    const STILL_EVERY: Duration = Duration::from_millis(100);
+
+    fn on_draw(&mut self, changed: bool) {
+        if changed {
+            self.count += 1;
+        }
+    }
+
+    /// Whether the capture gets a picture at `now`; it then counts as having the last change.
+    fn owed(&self, seen: &SeenChange, now: Duration) -> bool {
+        let last = self.count + 1;
+        let has_last = seen.0.swap(last, Ordering::Relaxed) == last;
+        !has_last || now.saturating_sub(self.last_sent) >= Self::STILL_EVERY
+    }
+
+    fn on_sent(&mut self, now: Duration) {
+        self.last_sent = now;
+    }
+}
 
 /// The deadline after `deadline` on its grid of `interval`s that is still ahead of `now`.
 fn next_deadline(deadline: Duration, interval: Duration, now: Duration) -> Duration {
@@ -186,10 +214,7 @@ struct VirtualOutput {
     /// The mode's frame interval, and the one the ticks run at now.
     nominal: Duration,
     interval: Duration,
-    /// Counts the draws that found the output changed.
-    change: u64,
-    /// When a capture last got a picture.
-    last_sent: Duration,
+    changes: Changes,
     deadline: Duration,
     /// A commit drew since the last tick, so the tick leaves the capture for the next commit.
     drew_on_commit: bool,
@@ -446,8 +471,7 @@ impl State {
             damage_tracker: OutputDamageTracker::from_output(&output),
             nominal: interval,
             interval,
-            change: 0,
-            last_sent: Duration::ZERO,
+            changes: Changes::default(),
             deadline,
             drew_on_commit: false,
             sequence: 0,
@@ -742,11 +766,8 @@ where
         }
     };
 
-    if changed {
-        virt.change += 1;
-    }
+    virt.changes.on_draw(changed);
     let now = Duration::from(common.clock.now());
-    let still_due = now.saturating_sub(virt.last_sent) >= STILL_PICTURE_EVERY;
     let transform = output.current_transform();
     let mut sent = false;
     for (session, frame) in frames {
@@ -756,11 +777,10 @@ where
             .user_data()
             .insert_if_missing_threadsafe(SeenChange::default);
         let seen = session.user_data().get::<SeenChange>().unwrap();
-        if seen.0.load(Ordering::Relaxed) == virt.change + 1 && !still_due {
+        if !virt.changes.owed(seen, now) {
             output.clone().add_frame(session, frame);
             continue;
         }
-        seen.0.store(virt.change + 1, Ordering::Relaxed);
         sent = true;
         match render_output_capture(renderer, &session, frame, transform, &elements) {
             Ok(Some(pending)) => pending.send_success_when_ready(
@@ -773,7 +793,7 @@ where
         }
     }
     if sent {
-        virt.last_sent = now;
+        virt.changes.on_sent(now);
     }
     virt.timings.draw_done(&common.clock);
     Some((states, sent))
@@ -805,6 +825,33 @@ mod tests {
         }
         assert!(allowed_interval(nominal, 16_666_666).is_err());
         assert!(allowed_interval(nominal, 10_000_000).is_err());
+    }
+
+    #[test]
+    fn a_capture_gets_a_picture_of_a_change_or_of_a_still_output_only() {
+        let ms = Duration::from_millis;
+        let mut changes = Changes::default();
+        let seen = SeenChange::default();
+        // A new capture's first picture, whatever the output did.
+        changes.on_draw(false);
+        assert!(changes.owed(&seen, ms(1000)));
+        changes.on_sent(ms(1000));
+        // The tick's draw 3 ms after a commit's finds nothing new.
+        changes.on_draw(false);
+        assert!(!changes.owed(&seen, ms(1003)));
+        changes.on_draw(true);
+        assert!(changes.owed(&seen, ms(1015)));
+        changes.on_sent(ms(1015));
+        // A second capture has not had that change yet; the first has.
+        let other = SeenChange::default();
+        changes.on_draw(false);
+        assert!(changes.owed(&other, ms(1016)));
+        changes.on_sent(ms(1016));
+        assert!(!changes.owed(&seen, ms(1017)));
+        // Nothing changes any more: one picture every 100 ms.
+        changes.on_draw(false);
+        assert!(!changes.owed(&seen, ms(1100)));
+        assert!(changes.owed(&seen, ms(1116)));
     }
 
     #[test]
