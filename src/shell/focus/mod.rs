@@ -30,6 +30,7 @@ use super::{SeatExt, grabs::SeatMoveGrabState, layout::floating::FloatingLayout}
 pub(crate) mod letterbox;
 pub(crate) mod order;
 mod pointer_sync;
+pub(crate) mod stream_hold;
 pub mod target;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -376,6 +377,8 @@ impl Shell {
         };
 
         for output in self.outputs().cloned().collect::<Vec<_>>().into_iter() {
+            // A streamed game stays activated whatever the box's user focuses (`stream_hold`).
+            let streamed = self.stream_places.has_output(&output.name());
             let set = Shell::realm_mut(&mut self.realms, &self.active_realm)
                 .sets
                 .get_mut(&output)
@@ -401,7 +404,8 @@ impl Shell {
 
             let workspace = &mut set.workspaces[set.active];
             for fs in workspace.get_fullscreen_surfaces() {
-                let is_focused = game_fullscreen.as_ref() == Some(&fs.surface)
+                let is_focused = streamed
+                    || game_fullscreen.as_ref() == Some(&fs.surface)
                     || self.seats.iter().any(|seat| {
                         if let Some(KeyboardFocusTarget::Fullscreen(s)) =
                             seat.get_keyboard().unwrap().current_focus()
@@ -421,7 +425,7 @@ impl Shell {
                 }
             }
             for window in workspace.mapped() {
-                window.set_activated(looks_active(window));
+                window.set_activated(streamed || looks_active(window));
                 window.configure();
                 on_screen(window);
             }
@@ -538,6 +542,7 @@ fn update_focus_state(
             keyboard.unset_grab(state);
         }
         let serial = serial.unwrap_or_else(|| SERIAL_COUNTER.next_serial());
+        stream_hold::before_focus_change(state, seat, target, serial);
         state
             .common
             .xwayland_notify_focus_change(target.cloned(), serial);

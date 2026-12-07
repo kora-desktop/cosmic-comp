@@ -33,6 +33,10 @@ impl StreamPlaces {
         self.units.is_empty()
     }
 
+    pub fn has_output(&self, output: &str) -> bool {
+        self.units.iter().any(|(_, o)| o == output)
+    }
+
     /// The placement of a process in the cgroup file `cgroup`, as (unit, output).
     pub fn for_cgroup(&self, cgroup: &str) -> Option<(&str, &str)> {
         self.units
