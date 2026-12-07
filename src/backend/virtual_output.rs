@@ -807,6 +807,13 @@ impl State {
             frame.fail(CaptureFailureReason::Stopped);
         }
         self.common.remove_output(&virt.output);
+        {
+            // The game stays fullscreen, on an output of another size and place.
+            let shell = self.common.shell.read();
+            shell.refit_fullscreen(RefitPass::Output);
+            // Same scale, so only the X position and size change.
+            shell.refit_fullscreen(RefitPass::Xwayland { rescaled: &[] });
+        }
         remove_global_with_timer::<State>(
             &self.common.display_handle,
             &self.common.event_loop_handle,
