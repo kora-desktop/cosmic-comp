@@ -139,6 +139,42 @@ impl StreamMode {
     }
 }
 
+/// Kept in a capture session's user data: the last change of the output it has a picture of.
+#[derive(Debug, Default)]
+struct SeenChange(std::sync::atomic::AtomicU64);
+
+/// Which captures of a stream output are owed a picture. One that has the last change waits
+/// for the next: a picture of nothing new costs an encode and, drawn on a commit, the tick's draw.
+#[derive(Debug, Default)]
+struct Changes {
+    /// Counts the draws that found the output changed.
+    count: u64,
+    /// When a capture last got a picture.
+    last_sent: Duration,
+}
+
+impl Changes {
+    /// A still output sends a picture this often, which keeps its stream alive.
+    const STILL_EVERY: Duration = Duration::from_millis(100);
+
+    fn on_draw(&mut self, changed: bool) {
+        if changed {
+            self.count += 1;
+        }
+    }
+
+    /// Whether the capture gets a picture at `now`; it then counts as having the last change.
+    fn owed(&self, seen: &SeenChange, now: Duration) -> bool {
+        let last = self.count + 1;
+        let has_last = seen.0.swap(last, Ordering::Relaxed) == last;
+        !has_last || now.saturating_sub(self.last_sent) >= Self::STILL_EVERY
+    }
+
+    fn on_sent(&mut self, now: Duration) {
+        self.last_sent = now;
+    }
+}
+
 /// The deadline after `deadline` on its grid of `interval`s that is still ahead of `now`.
 fn next_deadline(deadline: Duration, interval: Duration, now: Duration) -> Duration {
     let next = deadline + interval;
@@ -157,6 +193,7 @@ struct VirtualOutput {
     timer: RegistrationToken,
     timings: Timings,
     damage_tracker: OutputDamageTracker,
+    changes: Changes,
     deadline: Duration,
     /// A commit drew since the last tick, so the tick leaves the capture for the next commit.
     drew_on_commit: bool,
@@ -411,6 +448,7 @@ impl State {
             timer,
             timings: Timings::fixed(interval),
             damage_tracker: OutputDamageTracker::from_output(&output),
+            changes: Changes::default(),
             deadline,
             drew_on_commit: false,
             sequence: 0,
@@ -515,7 +553,7 @@ impl State {
         if drawn {
             virt.timings.start_render(&self.common.clock);
             match draw(&mut self.backend, &self.common, &mut virt, frames) {
-                Some(states) => {
+                Some((states, _)) => {
                     self.common.update_primary_output(&output, &states);
                     self.common.send_dmabuf_feedback(&output, &states, |_| None);
                     virt.feedback = Some(
@@ -572,8 +610,10 @@ impl State {
                     }
                 }
                 virt.timings.start_render(&self.common.clock);
+                let mut sent = false;
                 match draw(&mut self.backend, &self.common, &mut virt, frames) {
-                    Some(states) => {
+                    Some((states, sent_one)) => {
+                        sent = sent_one;
                         self.common.update_primary_output(&output, &states);
                         self.common.send_dmabuf_feedback(&output, &states, |_| None);
                         virt.feedback = Some(
@@ -586,7 +626,8 @@ impl State {
                     }
                     None => virt.timings.discard_current_frame(),
                 }
-                virt.drew_on_commit = true;
+                // A commit that changed nothing leaves this tick's draw for one that does.
+                virt.drew_on_commit = sent;
             }
         }
         self.common.virtual_outputs.outputs.push(virt);
@@ -600,7 +641,7 @@ fn draw(
     common: &Common,
     virt: &mut VirtualOutput,
     frames: Vec<(SessionRef, Frame)>,
-) -> Option<RenderElementStates> {
+) -> Option<(RenderElementStates, bool)> {
     let target = frames
         .first()
         .and_then(|(_, frame)| get_dmabuf(&frame.buffer()).ok().cloned());
@@ -638,7 +679,7 @@ fn draw_with<R>(
     common: &Common,
     virt: &mut VirtualOutput,
     frames: Vec<(SessionRef, Frame)>,
-) -> Option<RenderElementStates>
+) -> Option<(RenderElementStates, bool)>
 where
     R: AsGlowRenderer,
     R::TextureId: Send + Clone + 'static,
@@ -672,8 +713,8 @@ where
         }
     };
     virt.timings.elements_done(&common.clock);
-    let states = match virt.damage_tracker.damage_output(1, &elements) {
-        Ok((_, states)) => states,
+    let (changed, states) = match virt.damage_tracker.damage_output(1, &elements) {
+        Ok((damage, states)) => (damage.is_some(), states),
         Err(err) => {
             warn!(?err, "A virtual output lost its mode");
             for (_, frame) in frames {
@@ -683,8 +724,22 @@ where
         }
     };
 
+    virt.changes.on_draw(changed);
+    let now = Duration::from(common.clock.now());
     let transform = output.current_transform();
+    let mut sent = false;
     for (session, frame) in frames {
+        // A capture that has the last change waits for the next one: a picture of nothing new
+        // would cost an encode and, drawn on a commit, the tick's one draw.
+        session
+            .user_data()
+            .insert_if_missing_threadsafe(SeenChange::default);
+        let seen = session.user_data().get::<SeenChange>().unwrap();
+        if !virt.changes.owed(seen, now) {
+            output.clone().add_frame(session, frame);
+            continue;
+        }
+        sent = true;
         match render_output_capture(renderer, &session, frame, transform, &elements) {
             Ok(Some(pending)) => pending.send_success_when_ready(
                 transform,
@@ -695,8 +750,11 @@ where
             Err(err) => warn!(?err, "Failed to draw a virtual output's capture"),
         }
     }
+    if sent {
+        virt.changes.on_sent(now);
+    }
     virt.timings.draw_done(&common.clock);
-    Some(states)
+    Some((states, sent))
 }
 
 #[cfg(test)]
@@ -710,6 +768,33 @@ mod tests {
         assert!(StreamMode::new(2400, 9000, 120_000).is_err());
         assert!(StreamMode::new(2400, 1080, 1_000).is_err());
         assert!(StreamMode::new(2400, 1080, 600_000).is_err());
+    }
+
+    #[test]
+    fn a_capture_gets_a_picture_of_a_change_or_of_a_still_output_only() {
+        let ms = Duration::from_millis;
+        let mut changes = Changes::default();
+        let seen = SeenChange::default();
+        // A new capture's first picture, whatever the output did.
+        changes.on_draw(false);
+        assert!(changes.owed(&seen, ms(1000)));
+        changes.on_sent(ms(1000));
+        // The tick's draw 3 ms after a commit's finds nothing new.
+        changes.on_draw(false);
+        assert!(!changes.owed(&seen, ms(1003)));
+        changes.on_draw(true);
+        assert!(changes.owed(&seen, ms(1015)));
+        changes.on_sent(ms(1015));
+        // A second capture has not had that change yet; the first has.
+        let other = SeenChange::default();
+        changes.on_draw(false);
+        assert!(changes.owed(&other, ms(1016)));
+        changes.on_sent(ms(1016));
+        assert!(!changes.owed(&seen, ms(1017)));
+        // Nothing changes any more: one picture every 100 ms.
+        changes.on_draw(false);
+        assert!(!changes.owed(&seen, ms(1100)));
+        assert!(changes.owed(&seen, ms(1116)));
     }
 
     #[test]
