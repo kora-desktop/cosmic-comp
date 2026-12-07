@@ -64,6 +64,8 @@ struct VirtualMarker {
     dirty: AtomicBool,
     /// A client committed a surface that no draw has shown yet.
     committed: AtomicBool,
+    /// A commit already asked for its draw in this turn of the loop.
+    asked: AtomicBool,
 }
 
 pub fn is_virtual(output: &Output) -> bool {
@@ -82,11 +84,19 @@ pub fn schedule_render(output: &Output) -> bool {
 }
 
 /// A surface on `output` was committed: when it is a virtual output, the name to draw at once
-/// rather than at the next tick.
+/// rather than at the next tick. None when this turn of the loop already asked for that draw.
 pub fn note_commit(output: &Output) -> Option<String> {
     let marker = output.user_data().get::<VirtualMarker>()?;
     marker.committed.store(true, Ordering::Relaxed);
-    Some(output.name())
+    // One frame of a game can reach the commit handler more than once in a turn of the loop.
+    (!marker.asked.swap(true, Ordering::Relaxed)).then(|| output.name())
+}
+
+/// The draw `note_commit` asked for runs: the next commit asks again.
+fn commit_draw_started(output: &Output) {
+    if let Some(marker) = output.user_data().get::<VirtualMarker>() {
+        marker.asked.store(false, Ordering::Relaxed);
+    }
 }
 
 /// A capture request arrived on `output`: the name to draw at once when a commit still waits
@@ -915,6 +925,9 @@ impl State {
         let output = virt.output.clone();
         let now = Duration::from(self.common.clock.now());
         let interval = virt.interval;
+        if committed {
+            commit_draw_started(&output);
+        }
         if committed && virt.late.on_commit(now) {
             debug!(target: "vout_trace", "held name={name} at={}", now.as_nanos());
             virt.callbacks += 1;
@@ -1259,32 +1272,34 @@ mod tests {
         let mut late = LateFrame::default();
         let mut now = Duration::ZERO;
         late.set(true);
-        let mut gap = |late: &mut LateFrame, second: u64| {
+        fn gap(late: &mut LateFrame, now: &mut Duration, second: u64) -> usize {
             let mut frames = 0;
-            while late_frames(late, &mut now, Some(200), second, 1) == 0 {
+            while late_frames(late, now, Some(200), second, 1) == 0 {
                 frames += 1;
                 assert!(frames < 100_000);
             }
             frames
-        };
-        // 8.2 ms to the second frame leaves no time to draw the held one in an 11.1 ms frame.
-        assert_eq!(gap(&mut late, 8_200), LateFrame::WINDOW);
-        let tries = |late: &mut LateFrame, now: &mut Duration| {
+        }
+        // Held frames until it stops, the one that ended `gap` included.
+        fn tries(late: &mut LateFrame, now: &mut Duration) -> usize {
             1 + late_frames(late, now, Some(200), 8_200, 20)
-        };
+        }
+        // 8.2 ms to the second frame leaves no time to draw the held one in an 11.1 ms frame.
+        assert_eq!(gap(&mut late, &mut now, 8_200), LateFrame::WINDOW);
         assert_eq!(tries(&mut late, &mut now), LateFrame::ENOUGH);
-        let first = gap(&mut late, 8_200);
+        let first = gap(&mut late, &mut now, 8_200);
         assert!((860..=900).contains(&first), "{first}");
         assert_eq!(tries(&mut late, &mut now), LateFrame::ENOUGH);
-        let second = gap(&mut late, 8_200);
+        let second = gap(&mut late, &mut now, 8_200);
         assert!((1_760..=1_800).contains(&second), "{second}");
-        // A lighter scene holds, and after a while a new miss waits the short time again.
+        // A lighter scene holds. When it gets heavy again that shows once half the window
+        // says so, and the wait is the short one again.
         assert_eq!(
             late_frames(&mut late, &mut now, Some(200), 4_200, 1_000),
             1_000
         );
-        assert_eq!(tries(&mut late, &mut now), LateFrame::ENOUGH + 1);
-        let again = gap(&mut late, 8_200);
+        assert_eq!(tries(&mut late, &mut now), LateFrame::WINDOW / 2 + 1);
+        let again = gap(&mut late, &mut now, 8_200);
         assert!((860..=900).contains(&again), "{again}");
     }
 
@@ -1358,6 +1373,17 @@ mod tests {
         assert_eq!((due.late_max, due.late_sum), (ms(3), ms(4)));
         assert_eq!(stats.ticks, 0);
         assert_eq!(stats.take_if_due(ms(9_999)), None);
+    }
+
+    #[test]
+    fn commits_in_one_turn_of_the_loop_ask_for_one_draw() {
+        let mode = StreamMode::new(640, 480, 60_000).unwrap();
+        let virt = new_output("VIRTUAL-1", mode, (1920, 0), 1.0);
+        assert_eq!(note_commit(&virt).as_deref(), Some("VIRTUAL-1"));
+        assert_eq!(note_commit(&virt), None);
+        assert_eq!(waiting_commit(&virt).as_deref(), Some("VIRTUAL-1"));
+        commit_draw_started(&virt);
+        assert_eq!(note_commit(&virt).as_deref(), Some("VIRTUAL-1"));
     }
 
     #[test]
