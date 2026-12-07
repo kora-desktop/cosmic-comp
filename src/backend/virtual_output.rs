@@ -949,6 +949,9 @@ mod tests {
         let interval = us(11_111);
         let mut lead = FrameLead::default();
         let mut now = us(0);
+        // Within the dead band counts as there.
+        let near =
+            |lead: &FrameLead, want: Duration| lead.lead.abs_diff(want) <= FrameLead::DEAD_BAND;
         let mut frames = |lead: &mut FrameLead, took: u64, count: usize| {
             for _ in 0..count {
                 now += interval;
@@ -963,15 +966,17 @@ mod tests {
         assert_eq!(lead.lead, us(0));
         lead.set(-1, interval);
         frames(&mut lead, 3_000, 20);
-        assert_eq!(lead.lead, us(3_000));
+        assert!(near(&lead, us(3_000)), "{:?}", lead.lead);
+        let settled = lead.lead;
         // One slow frame moves nothing; a heavier scene does, within a few frames.
         frames(&mut lead, 30_000, 1);
-        assert_eq!(lead.lead, us(3_000));
+        assert_eq!(lead.lead, settled);
         frames(&mut lead, 7_000, 30);
-        assert_eq!(lead.lead, us(7_000));
+        assert!(near(&lead, us(7_000)), "{:?}", lead.lead);
         // A game slower than the output keeps a quarter of a frame after the grid.
         frames(&mut lead, 10_500, 40);
-        assert_eq!(lead.lead, interval * 3 / 4);
+        assert!(near(&lead, interval * 3 / 4), "{:?}", lead.lead);
+        assert!(lead.lead <= interval * 3 / 4);
         lead.set(2_000_000, interval);
         frames(&mut lead, 7_000, 20);
         assert_eq!(lead.lead, us(2_000));
