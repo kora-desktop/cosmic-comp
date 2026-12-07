@@ -43,6 +43,12 @@ pub enum Command {
         owner: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    FrameLead {
+        name: String,
+        lead_ns: i64,
+        owner: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// The connection left the bus, so its outputs go too.
     Gone { owner: String },
 }
@@ -223,6 +229,32 @@ impl Interface {
             .map_err(zbus::fdo::Error::InvalidArgs)
     }
 
+    /// Send the frame callbacks of this connection's stream output `name` `lead_ns` before its
+    /// frame grid, so a game that draws on them commits about on it: 0 for on the grid, negative
+    /// to follow the running game's own callback to commit time. At most 3/4 of the interval.
+    async fn set_stream_output_frame_lead(
+        &self,
+        name: String,
+        lead_ns: i64,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let owner = header
+            .sender()
+            .map(ToString::to_string)
+            .ok_or_else(|| zbus::fdo::Error::AuthFailed("no sender".into()))?;
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::FrameLead {
+            name,
+            lead_ns,
+            owner,
+            reply,
+        })?;
+        answer
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))?
+            .map_err(zbus::fdo::Error::InvalidArgs)
+    }
+
     /// Remove an output this connection added.
     async fn remove_stream_output(
         &self,
@@ -343,6 +375,14 @@ impl State {
             } => {
                 let _ =
                     reply.send(self.set_virtual_output_frame_interval(&name, &owner, interval_ns));
+            }
+            Command::FrameLead {
+                name,
+                lead_ns,
+                owner,
+                reply,
+            } => {
+                let _ = reply.send(self.set_virtual_output_frame_lead(&name, &owner, lead_ns));
             }
             Command::Gone { owner } => self.remove_virtual_outputs_of(&owner),
         }

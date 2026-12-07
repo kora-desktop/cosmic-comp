@@ -157,6 +157,73 @@ fn allowed_interval(nominal: Duration, asked_ns: u64) -> Result<Duration, String
     Ok(asked)
 }
 
+/// How long before its frame grid a stream output sends frame callbacks. A game that draws on
+/// them then commits about on the grid, having read input as late as its own draw time allows.
+#[derive(Debug, Default)]
+struct FrameLead {
+    /// Follow what the game takes, rather than keep a lead that was set.
+    follow: bool,
+    lead: Duration,
+    /// When the last callbacks went out, until a commit answers them.
+    asked_at: Option<Duration>,
+    /// Callback to commit times of the last frames.
+    took: std::collections::VecDeque<Duration>,
+}
+
+impl FrameLead {
+    const WINDOW: usize = 16;
+    const ENOUGH: usize = 8;
+    /// Changes under this are noise, and moving the callbacks for them would add jitter.
+    const DEAD_BAND: Duration = Duration::from_micros(250);
+
+    /// The longest lead: past it a game has less than a quarter of a frame after the grid.
+    fn longest(interval: Duration) -> Duration {
+        interval * 3 / 4
+    }
+
+    /// `lead_ns` before the grid; 0 for on it, negative to follow the game.
+    fn set(&mut self, lead_ns: i64, interval: Duration) {
+        self.follow = lead_ns < 0;
+        if !self.follow {
+            self.lead = Duration::from_nanos(lead_ns as u64).min(Self::longest(interval));
+        }
+    }
+
+    fn on_callbacks(&mut self, now: Duration) {
+        self.asked_at = Some(now);
+    }
+
+    /// A commit at `now`: the first one after callbacks says how long the game took.
+    fn on_commit(&mut self, now: Duration, interval: Duration) {
+        let Some(asked_at) = self.asked_at.take() else {
+            return;
+        };
+        if self.took.len() == Self::WINDOW {
+            self.took.pop_front();
+        }
+        self.took.push_back(now.saturating_sub(asked_at));
+        if !self.follow || self.took.len() < Self::ENOUGH {
+            return;
+        }
+        let mut sorted: Vec<_> = self.took.iter().copied().collect();
+        sorted.sort_unstable();
+        let typical = sorted[sorted.len() / 2].min(Self::longest(interval));
+        // A step at a time, so a grid moment is never skipped.
+        let step = interval / 16;
+        if typical > self.lead + Self::DEAD_BAND {
+            self.lead = typical.min(self.lead + step);
+        } else if typical + Self::DEAD_BAND < self.lead {
+            self.lead = typical.max(self.lead.saturating_sub(step));
+        }
+    }
+}
+
+/// When to send the next frame callbacks: `lead` before the first moment of the grid (`grid`
+/// and every `interval` after) that is still that far ahead of `now`.
+fn next_callbacks(grid: Duration, interval: Duration, lead: Duration, now: Duration) -> Duration {
+    next_deadline(grid, interval, now + lead) - lead
+}
+
 /// Kept in a capture session's user data: the last change of the output it has a picture of.
 #[derive(Debug, Default)]
 struct SeenChange(std::sync::atomic::AtomicU64);
@@ -214,6 +281,9 @@ struct VirtualOutput {
     /// The mode's frame interval, and the one the ticks run at now.
     nominal: Duration,
     interval: Duration,
+    /// How long before the grid frame callbacks go out, and the lead `deadline` was set with.
+    lead: FrameLead,
+    lead_applied: Duration,
     changes: Changes,
     deadline: Duration,
     /// A commit drew since the last tick, so the tick leaves the capture for the next commit.
@@ -471,6 +541,8 @@ impl State {
             damage_tracker: OutputDamageTracker::from_output(&output),
             nominal: interval,
             interval,
+            lead: FrameLead::default(),
+            lead_applied: Duration::ZERO,
             changes: Changes::default(),
             deadline,
             drew_on_commit: false,
@@ -548,6 +620,25 @@ impl State {
         Ok(())
     }
 
+    /// Send the frame callbacks of `owner`'s stream output `name` `lead_ns` before its frame
+    /// grid; 0 for on the grid, negative to follow the running game's callback to commit time.
+    pub fn set_virtual_output_frame_lead(
+        &mut self,
+        name: &str,
+        owner: &str,
+        lead_ns: i64,
+    ) -> Result<(), String> {
+        let virt = self
+            .common
+            .virtual_outputs
+            .outputs
+            .iter_mut()
+            .find(|virt| virt.output.name() == name && virt.owner == owner)
+            .ok_or_else(|| format!("no stream output {name} of this connection"))?;
+        virt.lead.set(lead_ns, virt.interval);
+        Ok(())
+    }
+
     /// One refresh of a virtual output: what was drawn last tick counts as shown now,
     /// as at a vblank, then frame callbacks go out and pending captures are drawn.
     fn tick_virtual_output(&mut self, name: &str) -> TimeoutAction {
@@ -573,6 +664,8 @@ impl State {
         virt.sequence += 1;
         self.common
             .send_frames(&output, Some(virt.sequence as usize));
+        virt.lead
+            .on_callbacks(Duration::from(self.common.clock.now()));
 
         // A commit that drew since the last tick has shown what the game made; a later one
         // that did not (too soon after) still waits for this tick.
@@ -614,7 +707,10 @@ impl State {
         if let Some(stats) = virt.stats.take_if_due(now) {
             debug!(%name, %stats, "virtual output rate");
         }
-        virt.deadline = next_deadline(deadline, interval, now);
+        // `deadline` is when callbacks go out; the grid they aim at is a lead after it.
+        let lead = virt.lead.lead;
+        virt.deadline = next_callbacks(deadline + virt.lead_applied, interval, lead, now);
+        virt.lead_applied = lead;
         let wait = virt.deadline - now;
         self.common.virtual_outputs.outputs.push(virt);
         TimeoutAction::ToDuration(wait)
@@ -633,6 +729,7 @@ impl State {
         let output = virt.output.clone();
         let now = Duration::from(self.common.clock.now());
         let interval = virt.interval;
+        virt.lead.on_commit(now, interval);
         if !virt.drew_on_commit {
             let frames = output.take_pending_frames();
             if !frames.is_empty() {
@@ -825,6 +922,61 @@ mod tests {
         }
         assert!(allowed_interval(nominal, 16_666_666).is_err());
         assert!(allowed_interval(nominal, 10_000_000).is_err());
+    }
+
+    #[test]
+    fn callbacks_go_out_a_lead_before_the_grid() {
+        let us = Duration::from_micros;
+        let (grid, interval) = (us(100_000), us(10_000));
+        assert_eq!(
+            next_callbacks(grid, interval, us(0), us(100_100)),
+            us(110_000)
+        );
+        assert_eq!(
+            next_callbacks(grid, interval, us(3_000), us(100_100)),
+            us(107_000)
+        );
+        // A lead that grew past the time left aims at the grid moment after.
+        assert_eq!(
+            next_callbacks(grid, interval, us(9_950), us(100_100)),
+            us(110_050)
+        );
+    }
+
+    #[test]
+    fn the_lead_follows_what_the_game_takes_to_draw() {
+        let us = Duration::from_micros;
+        let interval = us(11_111);
+        let mut lead = FrameLead::default();
+        let mut now = us(0);
+        let mut frames = |lead: &mut FrameLead, took: u64, count: usize| {
+            for _ in 0..count {
+                now += interval;
+                lead.on_callbacks(now);
+                lead.on_commit(now + us(took), interval);
+                // A second commit in the same frame says nothing.
+                lead.on_commit(now + us(took + 500), interval);
+            }
+        };
+        // Not asked to follow: callbacks stay on the grid.
+        frames(&mut lead, 3_000, 20);
+        assert_eq!(lead.lead, us(0));
+        lead.set(-1, interval);
+        frames(&mut lead, 3_000, 20);
+        assert_eq!(lead.lead, us(3_000));
+        // One slow frame moves nothing; a heavier scene does, within a few frames.
+        frames(&mut lead, 30_000, 1);
+        assert_eq!(lead.lead, us(3_000));
+        frames(&mut lead, 7_000, 30);
+        assert_eq!(lead.lead, us(7_000));
+        // A game slower than the output keeps a quarter of a frame after the grid.
+        frames(&mut lead, 10_500, 40);
+        assert_eq!(lead.lead, interval * 3 / 4);
+        lead.set(2_000_000, interval);
+        frames(&mut lead, 7_000, 20);
+        assert_eq!(lead.lead, us(2_000));
+        lead.set(0, interval);
+        assert_eq!(lead.lead, us(0));
     }
 
     #[test]
