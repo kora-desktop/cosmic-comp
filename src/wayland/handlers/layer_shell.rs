@@ -41,6 +41,23 @@ fn place_layer(
     }
 }
 
+/// The output a new layer surface opens on, none when it is to be closed. One that named no
+/// output stays on the active output even when no screen is left (a laptop streaming with
+/// its lid closed): closing it makes a client that asks again, as the launcher does, ask
+/// every 50 ms for as long as the stream runs.
+fn layer_output<'a>(
+    requested: Option<Option<Output>>,
+    shown: impl Fn(&Output) -> bool,
+    active: Output,
+    outputs: impl Iterator<Item = &'a Output>,
+) -> Option<Output> {
+    match place_layer(requested, shown) {
+        LayerPlacement::Active => Some(layer_screen(active.clone(), outputs).unwrap_or(active)),
+        LayerPlacement::On(output) => Some(output),
+        LayerPlacement::Gone => None,
+    }
+}
+
 impl WlrLayerShellHandler for State {
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
         &mut self.common.layer_shell_state
@@ -57,11 +74,12 @@ impl WlrLayerShellHandler for State {
         let seat = shell.seats.last_active().clone();
         let no_output = wl_output.is_none();
         let requested = wl_output.as_ref().map(Output::from_resource);
-        let output = match place_layer(requested, |output| shell.outputs().any(|o| o == output)) {
-            LayerPlacement::Active => layer_screen(seat.active_output(), shell.outputs()),
-            LayerPlacement::On(output) => Some(output),
-            LayerPlacement::Gone => None,
-        };
+        let output = layer_output(
+            requested,
+            |output| shell.outputs().any(|o| o == output),
+            seat.active_output(),
+            shell.outputs(),
+        );
         let Some(output) = output else {
             // Placed elsewhere, a surface for a gone output would never be closed, and a
             // client with a surface per output shows two.
@@ -335,7 +353,7 @@ mod tests {
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{LayerPlacement, place_layer};
+    use super::{LayerPlacement, layer_output, place_layer};
     use smithay::output::{Output, PhysicalProperties, Subpixel};
 
     fn output(name: &str) -> Output {
@@ -388,6 +406,41 @@ mod placement_tests {
         assert_eq!(
             place_layer(Some(Some(stream.clone())), |o| *o == stream),
             LayerPlacement::Gone
+        );
+    }
+
+    /// A laptop streaming with its lid closed has only the stream output. A surface that
+    /// names none is kept on it: closing it makes the launcher ask again 20 times a second.
+    #[test]
+    fn a_surface_naming_no_output_is_kept_when_only_a_stream_output_exists() {
+        let stream = crate::backend::virtual_output::stream_output_for_tests("VIRTUAL-1", 0);
+        let outputs = [stream.clone()];
+        assert_eq!(
+            layer_output(None, |o| *o == stream, stream.clone(), outputs.iter()),
+            Some(stream.clone())
+        );
+        // One that names the stream output is still closed: the bar stays out.
+        assert_eq!(
+            layer_output(
+                Some(Some(stream.clone())),
+                |o| *o == stream,
+                stream.clone(),
+                outputs.iter()
+            ),
+            None
+        );
+    }
+
+    /// With a screen beside the stream output, a surface that names none goes to the screen
+    /// even when the stream output is the active one.
+    #[test]
+    fn a_surface_naming_no_output_moves_off_a_stream_output_to_a_screen() {
+        let stream = crate::backend::virtual_output::stream_output_for_tests("VIRTUAL-1", 1920);
+        let screen = output("DP-1");
+        let outputs = [stream.clone(), screen.clone()];
+        assert_eq!(
+            layer_output(None, |_| true, stream, outputs.iter()),
+            Some(screen)
         );
     }
 }

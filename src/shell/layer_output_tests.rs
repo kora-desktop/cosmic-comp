@@ -164,18 +164,3 @@ fn a_surface_never_follows_the_pointer_or_the_active_output_onto_a_stream_output
         );
     }
 }
-
-/// With only stream outputs left there is no screen for a surface, and it is closed.
-#[test]
-fn a_stream_output_alone_takes_no_layer_surface() {
-    let (screen, stream) = (display("A", 0), stream(1920));
-    assert_eq!(
-        layer_screen(stream.clone(), [stream.clone(), screen.clone()].iter()),
-        Some(screen.clone())
-    );
-    assert_eq!(
-        layer_screen(screen.clone(), [screen.clone()].iter()),
-        Some(screen)
-    );
-    assert_eq!(layer_screen(stream.clone(), [stream].iter()), None);
-}
