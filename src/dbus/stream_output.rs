@@ -37,6 +37,12 @@ pub enum Command {
         owner: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    FrameInterval {
+        name: String,
+        interval_ns: u64,
+        owner: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// The connection left the bus, so its outputs go too.
     Gone { owner: String },
 }
@@ -191,6 +197,32 @@ impl Interface {
             .map_err(zbus::fdo::Error::InvalidArgs)
     }
 
+    /// Run the frame clock of this connection's stream output `name` at one frame every
+    /// `interval_ns`, from its next frame on; 0 for the mode's own interval. The mode and what
+    /// the game is told stay the same. Refused beyond 2% from the mode's interval.
+    async fn set_stream_output_frame_interval(
+        &self,
+        name: String,
+        interval_ns: u64,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let owner = header
+            .sender()
+            .map(ToString::to_string)
+            .ok_or_else(|| zbus::fdo::Error::AuthFailed("no sender".into()))?;
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::FrameInterval {
+            name,
+            interval_ns,
+            owner,
+            reply,
+        })?;
+        answer
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))?
+            .map_err(zbus::fdo::Error::InvalidArgs)
+    }
+
     /// Remove an output this connection added.
     async fn remove_stream_output(
         &self,
@@ -302,6 +334,15 @@ impl State {
                     _ => Err(format!("no stream output {name} of this connection")),
                 };
                 let _ = reply.send(result);
+            }
+            Command::FrameInterval {
+                name,
+                interval_ns,
+                owner,
+                reply,
+            } => {
+                let _ =
+                    reply.send(self.set_virtual_output_frame_interval(&name, &owner, interval_ns));
             }
             Command::Gone { owner } => self.remove_virtual_outputs_of(&owner),
         }
