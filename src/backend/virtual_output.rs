@@ -228,10 +228,26 @@ impl FrameLead {
     }
 }
 
+/// What a stream output does with a commit, or with a capture that asks for a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnCommit {
+    /// The frame the game held in its swap: it gets its frame callbacks at once and is not
+    /// drawn.
+    Answer,
+    /// The picture is drawn at the late frame's capture moment.
+    Wait,
+    Draw,
+}
+
 /// A game that waits in its buffer swap for the frame callback commits, when it comes, a frame
 /// drawn from input it read a whole frame earlier. Answering that commit at once lets the game
-/// draw a second frame from input read now, and that one is captured. The game draws twice a
-/// frame for it, so it runs only while the game answers callbacks at once and both draws fit.
+/// draw a second frame from input read now, and that one is captured: at a set moment after
+/// the callbacks, so captures stay evenly spaced whatever each draw takes.
+///
+/// The game draws twice a frame for it, so one that advances a fixed step per frame runs twice
+/// as fast: the stream host turns this on per game. It runs only while the first commit comes
+/// within 1 ms of the callbacks and sooner than the game draws a frame, and both draws fit.
+/// A client that draws on the callback is held for a few frames before that shows.
 #[derive(Debug, Default)]
 struct LateFrame {
     /// The stream host asked for it.
@@ -243,11 +259,15 @@ struct LateFrame {
     commits: u32,
     /// The first of them was a held frame: answered, not drawn.
     held: bool,
-    /// Callback to first commit of the last frames: short when the game sat in its swap.
+    /// Callback to first commit of the last frames; `Duration::MAX` for a frame with none.
     waited: std::collections::VecDeque<Duration>,
-    /// Callback to second commit of the last frames with a held one.
+    /// Callback to second commit of the last frames with a held one; `Duration::MAX` when
+    /// it did not come.
     took: std::collections::VecDeque<Duration>,
-    /// After two draws did not fit it is not tried again before `retry_at`, longer each time.
+    /// How long after the callbacks the picture is drawn.
+    capture_after: Duration,
+    /// After it ended for the game's doing it is not tried again before `retry_at`, longer
+    /// each time.
     retry_at: Duration,
     retry_after: Duration,
 }
@@ -258,25 +278,40 @@ impl LateFrame {
     const IN_SWAP: Duration = Duration::from_millis(1);
     /// Frames of a window that may say otherwise: a hitch, another surface's commit.
     const ODD: usize = 2;
-    /// Second frames it takes to say whether two draws fit.
+    /// Second frames it takes to say how long the game draws.
     const ENOUGH: usize = 4;
+    /// The picture is drawn this long after the slowest second frame of the window.
+    const MARGIN: Duration = Duration::from_micros(300);
+    /// The capture moment comes sooner only for more than this, so it does not wander.
+    const DEAD_BAND: Duration = Duration::from_micros(250);
     const RETRY: Duration = Duration::from_secs(10);
     const LONGEST_RETRY: Duration = Duration::from_secs(320);
 
+    /// Asking again for what is already set keeps what was learned about the game.
     fn set(&mut self, wanted: bool) {
-        *self = LateFrame {
-            wanted,
-            ..LateFrame::default()
-        };
+        if self.wanted != wanted {
+            *self = LateFrame {
+                wanted,
+                ..LateFrame::default()
+            };
+        }
+    }
+
+    /// The latest a second frame may come and leave time to draw the frame the game will hold.
+    fn latest(interval: Duration) -> Duration {
+        (interval / 2).saturating_sub(Self::MARGIN)
     }
 
     /// The grid's callbacks went out at `now`: decide how the frame they start is paced.
-    fn on_callbacks(&mut self, now: Duration, interval: Duration) {
+    /// `Some` when its picture is drawn that long after `now`, not on a commit or by the tick.
+    fn on_callbacks(&mut self, now: Duration, interval: Duration) -> Option<Duration> {
         if !self.wanted {
-            return;
+            return None;
         }
-        if self.asked_at.is_some() && self.commits == 0 {
-            Self::push(&mut self.waited, Duration::MAX);
+        match (self.asked_at, self.commits) {
+            (Some(_), 0) => Self::push(&mut self.waited, Duration::MAX),
+            (Some(_), 1) if self.held => Self::push(&mut self.took, Duration::MAX),
+            _ => {}
         }
         self.asked_at = Some(now);
         self.commits = 0;
@@ -292,35 +327,76 @@ impl LateFrame {
                 self.active = true;
                 self.active_since = now;
                 self.took.clear();
+                // As late as two draws allow, until second frames say how long they take.
+                self.capture_after = interval / 2;
             }
-            return;
+            return self.active.then_some(self.capture_after);
         }
-        if !self.fits(interval) || late > Self::ODD {
+        let slow = self
+            .took
+            .iter()
+            .filter(|took| **took > Self::latest(interval))
+            .count();
+        if slow > Self::ODD || late > Self::ODD || !self.drawn_before_callbacks() {
             self.active = false;
             self.retry_after = (self.retry_after * 2).clamp(Self::RETRY, Self::LONGEST_RETRY);
             self.retry_at = now + self.retry_after;
         } else if !in_swap {
             self.active = false;
-        } else if now.saturating_sub(self.active_since) >= Self::RETRY {
-            self.retry_after = Duration::ZERO;
+        } else {
+            if now.saturating_sub(self.active_since) >= Self::RETRY {
+                self.retry_after = Duration::ZERO;
+            }
+            self.settle(interval);
+        }
+        self.active.then_some(self.capture_after)
+    }
+
+    /// Whether the first commits come sooner than the game draws a frame, so that they were
+    /// drawn before the callbacks. A client that draws on the callback takes as long for both.
+    fn drawn_before_callbacks(&self) -> bool {
+        match (Self::typical(&self.took), Self::typical(&self.waited)) {
+            (Some(took), Some(waited)) => took >= waited * 3,
+            _ => true,
         }
     }
 
-    /// Whether the game has time left, after its second frame, to draw the one it will hold.
-    fn fits(&self, interval: Duration) -> bool {
-        if self.took.len() < Self::ENOUGH {
-            return true;
-        }
-        let mut sorted: Vec<_> = self.took.iter().copied().collect();
+    /// The median of the frames that had a commit, once there are enough of them.
+    fn typical(window: &std::collections::VecDeque<Duration>) -> Option<Duration> {
+        let mut sorted: Vec<_> = window
+            .iter()
+            .copied()
+            .filter(|time| *time != Duration::MAX)
+            .collect();
         sorted.sort_unstable();
-        sorted[sorted.len() / 2] * 2 <= interval
+        (sorted.len() >= Self::ENOUGH).then(|| sorted[sorted.len() / 2])
     }
 
-    /// A commit at `now`. True for the frame the game held in its swap: it gets its frame
-    /// callbacks at once and is not drawn.
-    fn on_commit(&mut self, now: Duration) -> bool {
-        let Some(asked_at) = self.asked_at else {
-            return false;
+    /// Move the capture moment to just after the slowest second frame of the window: later at
+    /// once, since a second frame that misses it is not shown, and sooner a little at a time.
+    fn settle(&mut self, interval: Duration) {
+        let fits = |took: &&Duration| **took <= Self::latest(interval);
+        let Some(slowest) = self.took.iter().filter(fits).max() else {
+            return;
+        };
+        let wanted = *slowest + Self::MARGIN;
+        if wanted > self.capture_after {
+            self.capture_after = wanted;
+        } else if wanted + Self::DEAD_BAND < self.capture_after {
+            // By a small part of what is left: fast from far, and nearly still when close.
+            self.capture_after -= (self.capture_after - wanted) / 128;
+        }
+    }
+
+    /// A commit at `now`, or with `committed` false a capture that asks for a picture.
+    fn on_commit(&mut self, now: Duration, committed: bool) -> OnCommit {
+        let other = if self.active {
+            OnCommit::Wait
+        } else {
+            OnCommit::Draw
+        };
+        let (true, Some(asked_at)) = (committed, self.asked_at) else {
+            return other;
         };
         self.commits += 1;
         let since = now.saturating_sub(asked_at);
@@ -328,14 +404,14 @@ impl LateFrame {
             1 => {
                 Self::push(&mut self.waited, since);
                 self.held = self.active && since <= Self::IN_SWAP;
-                self.held
+                if self.held {
+                    return OnCommit::Answer;
+                }
             }
-            2 if self.held => {
-                Self::push(&mut self.took, since);
-                false
-            }
-            _ => false,
+            2 if self.held => Self::push(&mut self.took, since),
+            _ => {}
         }
+        other
     }
 
     /// A held frame was answered and the one drawn after it has not come.
@@ -823,7 +899,19 @@ impl State {
         self.common.send_frames(&output, Some(virt.callbacks));
         let asked_at = Duration::from(self.common.clock.now());
         virt.lead.on_callbacks(asked_at);
-        virt.late.on_callbacks(asked_at, interval);
+        // With a held frame the picture is drawn once, at its own moment after the callbacks.
+        let capture_after = virt.late.on_callbacks(asked_at, interval);
+        if let Some(after) = capture_after {
+            let name = name.to_string();
+            let wait = (asked_at + after).saturating_sub(self.common.clock.now().into());
+            let _ = self.common.event_loop_handle.insert_source(
+                Timer::from_duration(wait),
+                move |_, _, state| {
+                    state.draw_virtual_output_late(&name);
+                    TimeoutAction::Drop
+                },
+            );
+        }
 
         // A commit that drew since the last tick has shown what the game made; a later one
         // that did not (too soon after) still waits for this tick.
@@ -831,17 +919,19 @@ impl State {
             .user_data()
             .get::<VirtualMarker>()
             .is_some_and(|marker| marker.committed.swap(false, Ordering::Relaxed));
-        let skip = std::mem::take(&mut virt.drew_on_commit) && !waiting;
+        let skip =
+            (std::mem::take(&mut virt.drew_on_commit) && !waiting) || capture_after.is_some();
         let frames = if skip {
             Vec::new()
         } else {
             output.take_pending_frames()
         };
         let captures = frames.len();
-        let dirty = output
-            .user_data()
-            .get::<VirtualMarker>()
-            .is_some_and(|marker| marker.dirty.swap(false, Ordering::Relaxed));
+        let dirty = capture_after.is_none()
+            && output
+                .user_data()
+                .get::<VirtualMarker>()
+                .is_some_and(|marker| marker.dirty.swap(false, Ordering::Relaxed));
         let drawn = !skip && (!frames.is_empty() || dirty);
         if drawn {
             virt.timings.start_render(&self.common.clock);
@@ -891,19 +981,15 @@ impl State {
         if committed {
             commit_draw_started(&output);
         }
-        if committed && virt.late.on_commit(now) {
+        let decision = virt.late.on_commit(now, committed);
+        if decision == OnCommit::Answer {
             virt.callbacks += 1;
             self.common.send_frames(&output, Some(virt.callbacks));
-            self.common.virtual_outputs.outputs.push(virt);
-            return;
+        } else if !virt.late.waits_for_fresh() {
+            // After a held frame, the one drawn after it says how long the game took.
+            virt.lead.on_commit(now, interval);
         }
-        // The frame drawn after a held one is the picture; until it comes, or the next tick.
-        if virt.late.waits_for_fresh() {
-            self.common.virtual_outputs.outputs.push(virt);
-            return;
-        }
-        virt.lead.on_commit(now, interval);
-        if !virt.drew_on_commit {
+        if decision == OnCommit::Draw && !virt.drew_on_commit {
             let frames = output.take_pending_frames();
             if !frames.is_empty() {
                 if let Some(marker) = output.user_data().get::<VirtualMarker>() {
@@ -940,6 +1026,46 @@ impl State {
                 }
                 // A commit that changed nothing leaves this tick's draw for one that does.
                 virt.drew_on_commit = sent;
+            }
+        }
+        self.common.virtual_outputs.outputs.push(virt);
+    }
+
+    /// The capture moment of a frame whose first commit was held: draw what the game has
+    /// committed since, as the tick does for other frames.
+    fn draw_virtual_output_late(&mut self, name: &str) {
+        let Some(mut virt) = self.common.virtual_outputs.take(name) else {
+            return;
+        };
+        let output = virt.output.clone();
+        // Turned off since the tick: the next tick draws.
+        if !virt.late.active {
+            self.common.virtual_outputs.outputs.push(virt);
+            return;
+        }
+        let frames = output.take_pending_frames();
+        let dirty = output
+            .user_data()
+            .get::<VirtualMarker>()
+            .is_some_and(|marker| {
+                marker.committed.store(false, Ordering::Relaxed);
+                marker.dirty.swap(false, Ordering::Relaxed)
+            });
+        if !frames.is_empty() || dirty {
+            virt.timings.start_render(&self.common.clock);
+            match draw(&mut self.backend, &self.common, &mut virt, frames) {
+                Some((states, _)) => {
+                    self.common.update_primary_output(&output, &states);
+                    self.common.send_dmabuf_feedback(&output, &states, |_| None);
+                    virt.feedback = Some(
+                        self.common
+                            .shell
+                            .read()
+                            .take_presentation_feedback(&output, &states),
+                    );
+                    virt.timings.submitted_for_presentation(&self.common.clock);
+                }
+                None => virt.timings.discard_current_frame(),
             }
         }
         self.common.virtual_outputs.outputs.push(virt);
@@ -1157,8 +1283,59 @@ mod tests {
         assert_eq!(lead.lead, us(0));
     }
 
-    /// Frames of a game that commits `first` after the callbacks and, when that frame is held,
-    /// again `second` after them. Says how many frames were held.
+    /// What one frame of a stream output came to.
+    #[derive(Debug, Clone, Copy)]
+    struct Shown {
+        /// The first commit was answered and not drawn.
+        held: bool,
+        /// When the picture was drawn, after the callbacks; `None` when the tick draws it.
+        at: Option<Duration>,
+        /// The picture was of the second frame.
+        fresh: bool,
+    }
+
+    /// One frame of an output, wired as `tick_virtual_output` and
+    /// `draw_virtual_output_on_commit` are, around a game that commits `first` after the
+    /// callbacks and, when that frame is held, again `second` after them.
+    fn late_frame(
+        late: &mut LateFrame,
+        now: &mut Duration,
+        first: Option<u64>,
+        second: u64,
+    ) -> Shown {
+        let us = Duration::from_micros;
+        let interval = us(11_111);
+        *now += interval;
+        let capture = late.on_callbacks(*now, interval);
+        let mut shown = Shown {
+            held: false,
+            at: capture,
+            fresh: false,
+        };
+        let Some(first) = first else {
+            return shown;
+        };
+        match late.on_commit(*now + us(first), true) {
+            OnCommit::Answer => {
+                shown.held = true;
+                assert!(late.waits_for_fresh());
+                // A capture that asks for a picture gets none of the held frame.
+                assert_eq!(late.on_commit(*now + us(first), false), OnCommit::Wait);
+                assert!(late.waits_for_fresh());
+                assert_eq!(late.on_commit(*now + us(second), true), OnCommit::Wait);
+                shown.fresh = capture.is_some_and(|at| us(second) <= at);
+            }
+            OnCommit::Wait => assert!(capture.is_some()),
+            OnCommit::Draw => {
+                assert!(capture.is_none());
+                shown.at = Some(us(first));
+            }
+        }
+        assert!(!late.waits_for_fresh());
+        shown
+    }
+
+    /// `count` such frames. Says how many were held.
     fn late_frames(
         late: &mut LateFrame,
         now: &mut Duration,
@@ -1166,31 +1343,18 @@ mod tests {
         second: u64,
         count: usize,
     ) -> usize {
-        let us = Duration::from_micros;
-        let interval = us(11_111);
-        let mut held = 0;
-        for _ in 0..count {
-            *now += interval;
-            late.on_callbacks(*now, interval);
-            let Some(first) = first else {
-                continue;
-            };
-            if late.on_commit(*now + us(first)) {
-                held += 1;
-                assert!(late.waits_for_fresh());
-                assert!(!late.on_commit(*now + us(second)));
-            }
-            assert!(!late.waits_for_fresh());
-        }
-        held
+        (0..count)
+            .filter(|_| late_frame(late, now, first, second).held)
+            .count()
     }
 
     #[test]
     fn a_game_that_waits_in_its_swap_draws_a_second_frame() {
         let mut late = LateFrame::default();
         let mut now = Duration::ZERO;
-        // Not asked for: every commit is drawn.
+        // Not asked for: every commit is drawn, and so is a capture that asks.
         assert_eq!(late_frames(&mut late, &mut now, Some(200), 4_200, 40), 0);
+        assert_eq!(late.on_commit(now, false), OnCommit::Draw);
         late.set(true);
         // A window of frames shows the game answers callbacks at once.
         assert_eq!(
@@ -1218,6 +1382,14 @@ mod tests {
             held += late_frames(&mut late, &mut now, first, 0, 1);
         }
         assert_eq!(held, 0);
+        // One that draws on the callback in 0.6 ms commits as soon as a game in its swap
+        // would. Its second frame takes as long as the first, and that ends it.
+        let mut late = LateFrame::default();
+        late.set(true);
+        assert_eq!(
+            late_frames(&mut late, &mut now, Some(600), 1_200, 800),
+            LateFrame::ENOUGH
+        );
     }
 
     #[test]
@@ -1239,37 +1411,105 @@ mod tests {
         }
         // 8.2 ms to the second frame leaves no time to draw the held one in an 11.1 ms frame.
         assert_eq!(gap(&mut late, &mut now, 8_200), LateFrame::WINDOW);
-        assert_eq!(tries(&mut late, &mut now), LateFrame::ENOUGH);
+        assert_eq!(tries(&mut late, &mut now), LateFrame::ODD + 1);
         let first = gap(&mut late, &mut now, 8_200);
         assert!((860..=900).contains(&first), "{first}");
-        assert_eq!(tries(&mut late, &mut now), LateFrame::ENOUGH);
+        assert_eq!(tries(&mut late, &mut now), LateFrame::ODD + 1);
         let second = gap(&mut late, &mut now, 8_200);
         assert!((1_760..=1_800).contains(&second), "{second}");
-        // A lighter scene holds. When it gets heavy again that shows once half the window
-        // says so, and the wait is the short one again.
+        // The wait doubles up to 320 s and no further.
+        let mut longest = 0;
+        for _ in 0..7 {
+            tries(&mut late, &mut now);
+            longest = gap(&mut late, &mut now, 8_200);
+        }
+        assert!((28_700..=28_810).contains(&longest), "{longest}");
+        // A lighter scene holds. When it gets heavy again that shows after a few frames, and
+        // the wait is the short one again.
         assert_eq!(
             late_frames(&mut late, &mut now, Some(200), 4_200, 1_000),
             1_000
         );
-        assert_eq!(tries(&mut late, &mut now), LateFrame::WINDOW / 2 + 1);
+        assert_eq!(
+            late_frames(&mut late, &mut now, Some(200), 8_200, 20),
+            LateFrame::ODD + 1
+        );
         let again = gap(&mut late, &mut now, 8_200);
         assert!((860..=900).contains(&again), "{again}");
     }
 
     #[test]
-    fn a_game_still_drawing_at_the_callbacks_has_that_frame_drawn() {
+    fn a_game_still_drawing_at_the_callbacks_ends_it() {
         let mut late = LateFrame::default();
         let mut now = Duration::ZERO;
         late.set(true);
         late_frames(&mut late, &mut now, Some(200), 4_200, 100);
-        // Commits that were not waiting are drawn as they come, and a few of them end it.
+        // Commits that were not waiting are not held, and a few of them end it.
         assert_eq!(late_frames(&mut late, &mut now, Some(5_300), 0, 3), 0);
         assert_eq!(late_frames(&mut late, &mut now, Some(200), 4_200, 500), 0);
-        // A game that stopped drawing for a while is not held back when it draws again.
+        // A game that stops drawing ends it too: the tick draws again.
         late_frames(&mut late, &mut now, Some(200), 4_200, 1_000);
-        assert_eq!(late_frames(&mut late, &mut now, None, 0, 5), 0);
+        assert!(
+            late_frame(&mut late, &mut now, Some(200), 4_200)
+                .at
+                .is_some()
+        );
+        assert_eq!(late_frames(&mut late, &mut now, None, 0, 4), 0);
+        assert!(late_frame(&mut late, &mut now, None, 0).at.is_none());
+        // It is not held back for that when it draws again.
         let resumed = late_frames(&mut late, &mut now, Some(200), 4_200, 60);
-        assert!(resumed >= 40, "{resumed}");
+        assert!((40..60).contains(&resumed), "{resumed}");
+    }
+
+    #[test]
+    fn captures_stay_evenly_spaced_when_the_draw_time_varies() {
+        let us = Duration::from_micros;
+        let mut late = LateFrame::default();
+        let mut now = Duration::ZERO;
+        late.set(true);
+        // Draws of 2 to 5 ms, a different one each frame.
+        let mut seed = 7u64;
+        let mut second = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            2_200 + (seed >> 33) % 3_000
+        };
+        for _ in 0..400 {
+            late_frame(&mut late, &mut now, Some(200), second());
+        }
+        let shown: Vec<_> = (0..2_000)
+            .map(|_| late_frame(&mut late, &mut now, Some(200), second()))
+            .collect();
+        assert!(shown.iter().all(|frame| frame.held));
+        let at = shown.iter().filter_map(|frame| frame.at);
+        let (soonest, latest) = (at.clone().min().unwrap(), at.max().unwrap());
+        // On a commit they would come anywhere in those 3 ms.
+        assert!(latest - soonest <= us(250), "{soonest:?} to {latest:?}");
+        assert!(latest <= us(5_200) + LateFrame::MARGIN);
+        let stale = shown.iter().filter(|frame| !frame.fresh).count();
+        assert_eq!(stale, 0);
+    }
+
+    #[test]
+    fn asking_again_keeps_what_was_learned() {
+        let mut late = LateFrame::default();
+        let mut now = Duration::ZERO;
+        late.set(true);
+        assert_eq!(
+            late_frames(&mut late, &mut now, Some(200), 8_200, 40),
+            LateFrame::ODD + 1
+        );
+        // The host says it again: the wait before the next try stays.
+        late.set(true);
+        assert_eq!(late_frames(&mut late, &mut now, Some(200), 8_200, 400), 0);
+        // Off and on is a new start, as for another game.
+        late.set(false);
+        late.set(true);
+        assert_eq!(
+            late_frames(&mut late, &mut now, Some(200), 8_200, 40),
+            LateFrame::ODD + 1
+        );
     }
 
     #[test]
