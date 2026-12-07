@@ -447,7 +447,7 @@ pub fn capture_frame(state: &mut State, session: &SessionRef, frame: Frame) {
                 state
                     .common
                     .event_loop_handle
-                    .insert_idle(move |state| state.draw_virtual_output_on_commit(&name));
+                    .insert_idle(move |state| state.draw_virtual_output_on_commit(&name, false));
             }
         }
         ImageCaptureSourceKind::Workspace(handle) => {

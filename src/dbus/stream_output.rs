@@ -49,6 +49,12 @@ pub enum Command {
         owner: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    LateFrame {
+        name: String,
+        on: bool,
+        owner: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// The connection left the bus, so its outputs go too.
     Gone { owner: String },
 }
@@ -255,6 +261,33 @@ impl Interface {
             .map_err(zbus::fdo::Error::InvalidArgs)
     }
 
+    /// Let a game on this connection's stream output `name` that waits in its buffer swap for
+    /// the frame callback draw a second frame each frame, from input read after the callback,
+    /// and capture that one. The game draws twice as often, so it is off unless asked, and
+    /// stops by itself while the game does not wait in its swap or two draws do not fit.
+    async fn set_stream_output_late_frame(
+        &self,
+        name: String,
+        on: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let owner = header
+            .sender()
+            .map(ToString::to_string)
+            .ok_or_else(|| zbus::fdo::Error::AuthFailed("no sender".into()))?;
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::LateFrame {
+            name,
+            on,
+            owner,
+            reply,
+        })?;
+        answer
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))?
+            .map_err(zbus::fdo::Error::InvalidArgs)
+    }
+
     /// Remove an output this connection added.
     async fn remove_stream_output(
         &self,
@@ -383,6 +416,14 @@ impl State {
                 reply,
             } => {
                 let _ = reply.send(self.set_virtual_output_frame_lead(&name, &owner, lead_ns));
+            }
+            Command::LateFrame {
+                name,
+                on,
+                owner,
+                reply,
+            } => {
+                let _ = reply.send(self.set_virtual_output_late_frame(&name, &owner, on));
             }
             Command::Gone { owner } => self.remove_virtual_outputs_of(&owner),
         }
