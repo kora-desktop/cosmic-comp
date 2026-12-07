@@ -37,6 +37,24 @@ pub enum Command {
         owner: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    FrameInterval {
+        name: String,
+        interval_ns: u64,
+        owner: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    FrameLead {
+        name: String,
+        lead_ns: i64,
+        owner: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    LateFrame {
+        name: String,
+        on: bool,
+        owner: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// The connection left the bus, so its outputs go too.
     Gone { owner: String },
 }
@@ -191,6 +209,91 @@ impl Interface {
             .map_err(zbus::fdo::Error::InvalidArgs)
     }
 
+    /// Run the frame clock of this connection's stream output `name` at one frame every
+    /// `interval_ns`, from its next frame on; 0 for the mode's own interval. The mode and what
+    /// the game is told stay the same. Refused beyond 2% from the mode's interval.
+    async fn set_stream_output_frame_interval(
+        &self,
+        name: String,
+        interval_ns: u64,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let owner = header
+            .sender()
+            .map(ToString::to_string)
+            .ok_or_else(|| zbus::fdo::Error::AuthFailed("no sender".into()))?;
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::FrameInterval {
+            name,
+            interval_ns,
+            owner,
+            reply,
+        })?;
+        answer
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))?
+            .map_err(zbus::fdo::Error::InvalidArgs)
+    }
+
+    /// Send the frame callbacks of this connection's stream output `name` `lead_ns` before its
+    /// frame grid, so a game that draws on them commits about on it: 0 for on the grid, negative
+    /// to follow the running game's own callback to commit time. At most 3/4 of the interval.
+    async fn set_stream_output_frame_lead(
+        &self,
+        name: String,
+        lead_ns: i64,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let owner = header
+            .sender()
+            .map(ToString::to_string)
+            .ok_or_else(|| zbus::fdo::Error::AuthFailed("no sender".into()))?;
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::FrameLead {
+            name,
+            lead_ns,
+            owner,
+            reply,
+        })?;
+        answer
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))?
+            .map_err(zbus::fdo::Error::InvalidArgs)
+    }
+
+    /// Let a game on this connection's stream output `name` that waits in its buffer swap for
+    /// the frame callback draw a second frame each frame, from input read after the callback,
+    /// and capture that one, at a set moment after the callback.
+    ///
+    /// The game draws twice as often, and one that advances a fixed step per frame runs twice
+    /// as fast: turn it on per game, and off when the game on the output changes. Any client
+    /// that commits within 1 ms of the callback is taken for such a game. One that draws on
+    /// the callback that fast, or whose two draws do not fit in a frame, is held for a few
+    /// frames until that shows; it is tried again after 10 s, then less and less often.
+    /// Setting what is already set changes nothing.
+    async fn set_stream_output_late_frame(
+        &self,
+        name: String,
+        on: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let owner = header
+            .sender()
+            .map(ToString::to_string)
+            .ok_or_else(|| zbus::fdo::Error::AuthFailed("no sender".into()))?;
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::LateFrame {
+            name,
+            on,
+            owner,
+            reply,
+        })?;
+        answer
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))?
+            .map_err(zbus::fdo::Error::InvalidArgs)
+    }
+
     /// Remove an output this connection added.
     async fn remove_stream_output(
         &self,
@@ -302,6 +405,31 @@ impl State {
                     _ => Err(format!("no stream output {name} of this connection")),
                 };
                 let _ = reply.send(result);
+            }
+            Command::FrameInterval {
+                name,
+                interval_ns,
+                owner,
+                reply,
+            } => {
+                let _ =
+                    reply.send(self.set_virtual_output_frame_interval(&name, &owner, interval_ns));
+            }
+            Command::FrameLead {
+                name,
+                lead_ns,
+                owner,
+                reply,
+            } => {
+                let _ = reply.send(self.set_virtual_output_frame_lead(&name, &owner, lead_ns));
+            }
+            Command::LateFrame {
+                name,
+                on,
+                owner,
+                reply,
+            } => {
+                let _ = reply.send(self.set_virtual_output_late_frame(&name, &owner, on));
             }
             Command::Gone { owner } => self.remove_virtual_outputs_of(&owner),
         }
