@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{shell::PendingLayer, utils::prelude::*};
+use crate::{
+    backend::virtual_output::is_virtual,
+    shell::{PendingLayer, layer_screen},
+    utils::prelude::*,
+};
 use smithay::{
     desktop::{LayerSurface, PopupKind, WindowSurfaceType, layer_map_for_output},
     output::Output,
@@ -19,7 +23,8 @@ enum LayerPlacement {
     /// No output asked for: the active one.
     Active,
     On(Output),
-    /// The output asked for is gone or no longer shown.
+    /// The output asked for is gone, no longer shown, or a stream output, which shows its
+    /// game or nothing: a panel there was in the stream until the game covered it.
     Gone,
 }
 
@@ -31,7 +36,7 @@ fn place_layer(
 ) -> LayerPlacement {
     match requested {
         None => LayerPlacement::Active,
-        Some(Some(output)) if shown(&output) => LayerPlacement::On(output),
+        Some(Some(output)) if shown(&output) && !is_virtual(&output) => LayerPlacement::On(output),
         Some(_) => LayerPlacement::Gone,
     }
 }
@@ -53,15 +58,16 @@ impl WlrLayerShellHandler for State {
         let no_output = wl_output.is_none();
         let requested = wl_output.as_ref().map(Output::from_resource);
         let output = match place_layer(requested, |output| shell.outputs().any(|o| o == output)) {
-            LayerPlacement::Active => seat.active_output(),
-            LayerPlacement::On(output) => output,
-            LayerPlacement::Gone => {
-                // Its output went away before the surface was made: placed elsewhere, it
-                // would never be closed, and a client with a surface per output shows two.
-                std::mem::drop(shell);
-                surface.send_close();
-                return;
-            }
+            LayerPlacement::Active => layer_screen(seat.active_output(), shell.outputs()),
+            LayerPlacement::On(output) => Some(output),
+            LayerPlacement::Gone => None,
+        };
+        let Some(output) = output else {
+            // Placed elsewhere, a surface for a gone output would never be closed, and a
+            // client with a surface per output shows two.
+            std::mem::drop(shell);
+            surface.send_close();
+            return;
         };
         let layer_surface = LayerSurface::new(surface, namespace);
         crate::shell::notification_banners::mark(&layer_surface);
@@ -370,6 +376,17 @@ mod placement_tests {
         let shown = output("DP-1");
         assert_eq!(
             place_layer(Some(Some(unplugged)), |o| *o == shown),
+            LayerPlacement::Gone
+        );
+    }
+
+    /// A panel on every output asks for the stream output too; there it would be in the
+    /// game's stream until the game covers it.
+    #[test]
+    fn a_surface_for_a_stream_output_is_closed() {
+        let stream = crate::backend::virtual_output::stream_output_for_tests("VIRTUAL-1", 1920);
+        assert_eq!(
+            place_layer(Some(Some(stream.clone())), |o| *o == stream),
             LayerPlacement::Gone
         );
     }

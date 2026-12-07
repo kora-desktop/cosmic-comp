@@ -273,6 +273,13 @@ fn new_output(name: &str, mode: StreamMode, position: (i32, i32), scale: f64) ->
     output
 }
 
+/// A stream output as the shell sees one, for other modules' tests.
+#[cfg(test)]
+pub fn stream_output_for_tests(name: &str, x: i32) -> Output {
+    let mode = StreamMode::new(1600, 720, 60_000).unwrap();
+    new_output(name, mode, (x, 0), 1.0)
+}
+
 impl Common {
     /// Gives the virtual outputs Xwayland's scale: X has one for every output, and only
     /// at that scale does an X client see a virtual output at its pixel size.
