@@ -22,6 +22,37 @@ pub(super) fn fullscreen_hit(
             && pill
                 .is_some_and(|pill| over_pill(pill) && point.y < f64::from(pill.y + pill.height)))
 }
+
+/// How close to the top edge the pointer reveals the integrated header.
+pub(super) const FULLSCREEN_HOT_ZONE: f64 = 16.0;
+
+/// [`fullscreen_hit`] for the integrated header, which spans the output's top edge.
+pub(super) fn fullscreen_integrated_hit(
+    point: Point<f64, Logical>,
+    width: f64,
+    height: f64,
+    revealed: bool,
+    top_edge_shared: bool,
+) -> bool {
+    if point.x < 0.0 || point.x >= width || point.y < 0.0 {
+        return false;
+    }
+    if revealed {
+        return point.y < height;
+    }
+    let (from, to) = integrated_reveal_span(width, false);
+    point.y < FULLSCREEN_HOT_ZONE && (!top_edge_shared || (point.x >= from && point.x < to))
+}
+
+/// The stretch of a top edge the integrated header keeps from a bar that auto-hides
+/// there: the middle third, so one push never reveals both, then all of it once out.
+pub(super) fn integrated_reveal_span(width: f64, revealed: bool) -> (f64, f64) {
+    if revealed {
+        (0.0, width)
+    } else {
+        (width / 3.0, width * 2.0 / 3.0)
+    }
+}
 use crate::{
     fl,
     shell::{
@@ -747,6 +778,40 @@ mod tests {
             hit(100.0, None),
             "no measured pill: the whole edge, as before"
         );
+    }
+
+    /// The whole top edge reveals the integrated header, 16px deep; once out it takes its 40px.
+    #[test]
+    fn the_integrated_header_reveals_along_the_top_edge_then_stays_under_the_pointer() {
+        let hit = |x, y, revealed| {
+            fullscreen_integrated_hit((x, y).into(), 1920.0, 40.0, revealed, false)
+        };
+        for x in [0.0, 960.0, 1919.9] {
+            assert!(hit(x, 0.0, false));
+            assert!(hit(x, 15.9, false));
+            assert!(!hit(x, 16.0, false), "the app's");
+            assert!(hit(x, 16.0, true));
+            assert!(hit(x, 39.9, true));
+            assert!(!hit(x, 40.0, true), "back in the app");
+        }
+        for revealed in [false, true] {
+            assert!(!hit(-1.0, 0.0, revealed));
+            assert!(!hit(1920.0, 0.0, revealed));
+            assert!(!hit(960.0, -1.0, revealed));
+        }
+    }
+
+    /// A top bar that auto-hides takes the sides; a header already out keeps the whole edge.
+    #[test]
+    fn a_shared_top_edge_reveals_the_integrated_header_in_its_middle_third() {
+        let hit = |x, revealed| {
+            fullscreen_integrated_hit((x, 0.0).into(), 1920.0, 40.0, revealed, true)
+        };
+        assert_eq!(integrated_reveal_span(1920.0, false), (640.0, 1280.0));
+        assert_eq!(integrated_reveal_span(1920.0, true), (0.0, 1920.0));
+        assert!(hit(640.0, false) && hit(1279.9, false));
+        assert!(!hit(639.9, false) && !hit(1280.0, false), "the bar's");
+        assert!(hit(0.0, true) && hit(1919.9, true), "its controls");
     }
 
     #[test]

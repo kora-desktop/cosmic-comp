@@ -701,6 +701,23 @@ impl CosmicWindowInternal {
         super::header_bar::uses_halo_header(&self.theme.lock().unwrap())
     }
 
+    fn uses_integrated_header(&self) -> bool {
+        super::header_bar::uses_integrated_header(&self.theme.lock().unwrap())
+    }
+
+    fn reveals_over_fullscreen(&self) -> bool {
+        super::header_bar::reveals_over_fullscreen(&self.theme.lock().unwrap())
+    }
+
+    fn header_shown(&self) -> bool {
+        super::header_bar::halo_is_visible(
+            self.fullscreen_output.is_some(),
+            self.halo_revealed(),
+            self.activated.load(Ordering::SeqCst),
+            self.menu_open.load(Ordering::SeqCst) || self.commands_open.load(Ordering::SeqCst),
+        )
+    }
+
     fn uses_shell_palette(&self) -> bool {
         super::header_bar::uses_shell_palette(&self.theme.lock().unwrap())
     }
@@ -1053,12 +1070,7 @@ impl CosmicWindow {
         let (halo, shown) = self.0.with_program(|p| {
             (
                 p.uses_halo_header() && p.has_ssd(false) && !is_surface_embedded(&p.window),
-                super::header_bar::halo_is_visible(
-                    p.fullscreen_output.is_some(),
-                    p.halo_revealed(),
-                    p.activated.load(Ordering::SeqCst),
-                    p.menu_open.load(Ordering::SeqCst) || p.commands_open.load(Ordering::SeqCst),
-                ),
+                p.header_shown(),
             )
         });
         if !halo {
@@ -1119,7 +1131,7 @@ impl CosmicWindow {
         let result = self.0.with_program(|p| {
             if let Some(output) = &p.fullscreen_output {
                 let output = output.lock().unwrap();
-                let enabled = p.uses_halo_header()
+                let enabled = p.reveals_over_fullscreen()
                     && !is_surface_embedded(&p.window)
                     && !crate::shell::edge_reveal::reveals_held_back(
                         game_mode_game,
@@ -1127,10 +1139,19 @@ impl CosmicWindow {
                     );
                 let pill = fullscreen_pill
                     .map(|rect| rect + iced_core::Vector::new(0.0, p.header_origin().y as f32));
-                return (enabled
-                    && halo::fullscreen_hit(
+                let width = output.geometry().size.w as f64;
+                let hit = if p.uses_integrated_header() {
+                    halo::fullscreen_integrated_hit(
                         relative_pos,
-                        output.geometry().size.w as f64,
+                        width,
+                        p.ssd_height() as f64,
+                        p.header_shown(),
+                        p.top_edge_shared.load(Ordering::SeqCst),
+                    )
+                } else {
+                    halo::fullscreen_hit(
+                        relative_pos,
+                        width,
                         output.current_scale().fractional_scale(),
                         pill,
                         p.pointer_over_window.load(Ordering::SeqCst)
@@ -1139,8 +1160,9 @@ impl CosmicWindow {
                             || p.commands_open.load(Ordering::SeqCst),
                         p.top_edge_shared.load(Ordering::SeqCst),
                     )
-                    && surface_type.contains(WindowSurfaceType::TOPLEVEL))
-                .then(|| {
+                };
+                return (enabled && hit && surface_type.contains(WindowSurfaceType::TOPLEVEL)).then(
+                || {
                     (
                         PointerFocusTarget::WindowUI(self.clone()),
                         Point::from((0.0, 0.0)),
@@ -1202,17 +1224,26 @@ impl CosmicWindow {
         result
     }
 
-    /// Whether this fullscreen window has a Halo the top edge can reveal.
+    /// Whether this fullscreen window has a header the top edge can reveal.
     pub fn fullscreen_halo_can_reveal(&self) -> bool {
         self.0.with_program(|p| {
-            p.fullscreen_output.is_some() && p.uses_halo_header() && !is_surface_embedded(&p.window)
+            p.fullscreen_output.is_some()
+                && p.reveals_over_fullscreen()
+                && !is_surface_embedded(&p.window)
         })
     }
 
-    /// The fullscreen Halo pill's `[left, right)` in output-local x.
+    /// Where along the top edge the fullscreen header reveals, `[left, right)` in output-local x.
     pub fn fullscreen_halo_span(&self) -> Option<(f64, f64)> {
-        if !self.0.with_program(|p| p.fullscreen_output.is_some()) {
-            return None;
+        let integrated = self.0.with_program(|p| {
+            let width = p.fullscreen_output.as_ref()?.lock().unwrap().geometry().size.w;
+            Some(
+                p.uses_integrated_header()
+                    .then(|| halo::integrated_reveal_span(f64::from(width), p.header_shown())),
+            )
+        })?;
+        if integrated.is_some() {
+            return integrated;
         }
         self.0
             .backdrop_bounds()
@@ -1364,7 +1395,7 @@ impl CosmicWindow {
     {
         let origin = self
             .0
-            .with_program(|p| p.uses_halo_header().then(|| p.header_origin()));
+            .with_program(|p| p.reveals_over_fullscreen().then(|| p.header_origin()));
         if let Some(origin) = origin {
             self.0.push_render_elements(
                 renderer,
@@ -1430,7 +1461,15 @@ impl CosmicWindow {
                     .map(|fullscreen| fullscreen.halo.clone())
             });
         let Some(window) = window else { return };
-        if !window.0.with_program(|p| p.uses_halo_header()) {
+        let (halo, integrated_on) = window.0.with_program(|p| {
+            let output = p.fullscreen_output.as_ref().map(|o| o.lock().unwrap().clone());
+            (
+                p.uses_halo_header(),
+                output.filter(|_| p.uses_integrated_header()),
+            )
+        });
+        // Outside `with_program`: it asks this window whether it holds the pointer.
+        if !halo && integrated_on.is_none_or(|output| shell.reveals_held_back_on(&output)) {
             return;
         }
         let hold = window.0.with_program(|p| {
@@ -2205,17 +2244,13 @@ impl Program for CosmicWindowInternal {
         &self,
         theme: &crate::comp_theme::CompTheme,
     ) -> Option<crate::utils::iced::Visibility> {
+        if super::header_bar::uses_integrated_header(theme) {
+            return self.fullscreen_output.is_some().then(|| {
+                super::header_bar::fullscreen_integrated_visibility(theme, self.header_shown())
+            });
+        }
         super::header_bar::uses_halo_header(theme).then(|| {
-            let mut visibility = super::header_bar::halo_visibility(
-                theme,
-                super::header_bar::halo_is_visible(
-                    self.fullscreen_output.is_some(),
-                    self.halo_revealed(),
-                    self.activated.load(Ordering::SeqCst),
-                    self.menu_open.load(Ordering::SeqCst)
-                        || self.commands_open.load(Ordering::SeqCst),
-                ),
-            );
+            let mut visibility = super::header_bar::halo_visibility(theme, self.header_shown());
             let intro_hold = super::header_bar::halo_intro_hold(theme);
             let intro_fade = super::header_bar::halo_intro_fade(theme);
             if !visibility.visible
@@ -2367,6 +2402,13 @@ impl CosmicWindowInternal {
         let hovered = win.pointer_over_window.load(Ordering::SeqCst);
         let focused = win.activated.load(Ordering::SeqCst);
 
+        // A fullscreen client may be smaller than the output its integrated header spans.
+        let fullscreen_width = win
+            .fullscreen_output
+            .as_ref()
+            .filter(|_| win.uses_integrated_header())
+            .map(|output| output.lock().unwrap().geometry().size.w);
+
         let mut header = super::header_bar::header_bar()
             .compositor_outline(!is_surface_embedded(&win.window))
             .title(title)
@@ -2391,8 +2433,8 @@ impl CosmicWindowInternal {
             // The buttons follow `maximized`; the corners follow whether the
             // window actually reaches the top of the screen. With a reserved
             // margin those differ, and only the second decides the radius.
-            .square_top(win.squares_top_corners())
-            .window_width(win.window.geometry().size.w as f32)
+            .square_top(win.squares_top_corners() || fullscreen_width.is_some())
+            .window_width(fullscreen_width.unwrap_or(win.window.geometry().size.w) as f32)
             .panel(win.window.has_parent())
             .run(runs::halo_run(&win.window), Message::RunChip)
             .app_identity(icetron_p::icetron_themes::AppIdentityId::from_app_id(
