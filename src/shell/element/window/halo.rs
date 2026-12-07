@@ -103,6 +103,20 @@ pub(super) fn palette_origin(
     Point::from((x, y))
 }
 
+/// The part of `output` a fullscreen window's palette may cover: it opens right
+/// under the integrated header, which stays out while the palette is up.
+fn fullscreen_palette_area(
+    theme: &crate::comp_theme::CompTheme,
+    mut output: Rectangle<i32, Global>,
+) -> Rectangle<i32, Global> {
+    if header_bar::uses_integrated_header(theme) {
+        let rows = header_bar::fullscreen_pill_bottom(theme) - PALETTE_EDGE_MARGIN;
+        output.loc.y += rows;
+        output.size.h -= rows;
+    }
+    output
+}
+
 /// Seat queries must run after PointerTarget/TouchTarget dispatch releases its
 /// input lock. Constructing the deferred query must not inspect either device.
 pub(super) fn menu_input_query(
@@ -526,7 +540,11 @@ pub(super) fn open_commands(
         let output = output.geometry();
         (
             fullscreen.halo.0.clone(),
-            Some((output, header_bar::fullscreen_pill_bottom(&theme), output)),
+            Some((
+                output,
+                header_bar::fullscreen_pill_bottom(&theme),
+                fullscreen_palette_area(&theme, output),
+            )),
         )
     };
     let open = ui.with_program(|p| p.commands_open.clone());
@@ -668,6 +686,21 @@ mod tests {
     }
 
     use smithay::input::SeatState;
+
+    #[test]
+    fn a_fullscreen_palette_opens_under_the_integrated_header() {
+        let mut theme = icetron_p::icetron_themes::dynamic::DEFAULT_THEME_PAIR.load(false);
+        theme.window_header_style = icetron_p::icetron_themes::WindowHeaderStyle::Integrated;
+        let theme = crate::comp_theme::CompTheme::new(std::sync::Arc::new(theme), false);
+        let output = Rectangle::<i32, Global>::new((100, 50).into(), (1920, 1080).into());
+        let place = |card| {
+            let area = fullscreen_palette_area(&theme, output);
+            let header = header_bar::fullscreen_pill_bottom(&theme);
+            palette_origin(&theme, output, header, area, Size::from(card)).y
+        };
+        assert_eq!(place((430, 300)), 50 + 40);
+        assert_eq!(place((430, 2000)), 50 + 40);
+    }
 
     /// The palette is the window's: centred on it, hanging under its pill, and
     /// kept off the output's edges rather than following the click.
