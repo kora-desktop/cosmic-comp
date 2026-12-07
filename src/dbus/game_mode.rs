@@ -84,6 +84,11 @@ fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
     tag.0.lock().unwrap().upgrade().map(|process| process.pid)
 }
 
+/// Whether `surface` was adopted as a registered game's window.
+pub fn is_registered_game(surface: &CosmicSurface) -> bool {
+    surface.user_data().get::<RegisteredGameTag>().is_some()
+}
+
 /// Whether the process registered for `surface`'s game still runs; `None` when none was.
 fn registered_game_running(surface: &CosmicSurface) -> Option<bool> {
     let tag = surface.user_data().get::<RegisteredGameTag>()?;
