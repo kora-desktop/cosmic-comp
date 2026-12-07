@@ -14,6 +14,7 @@ use tracing::{error, warn};
 
 pub mod a11y_keyboard_monitor;
 pub mod capture;
+pub mod client_allow;
 pub mod display_grants;
 pub mod game_mode;
 #[cfg(test)]

@@ -569,19 +569,24 @@ const ALLOW_ANY: &str = "*";
 /// (device, inode) in [`client_binary_allowed`], so an unrelated file that
 /// happens to share the name is not accepted.
 ///
-/// `COSMIC_GAME_MODE_ALLOW` appends `:`-separated paths for development builds
-/// running outside the installed location. Setting it requires control of the
-/// compositor's own environment, which already implies control of the session.
+/// `COSMIC_GAME_MODE_ALLOW` appends `:`-separated entries. A path is that file,
+/// for development builds running outside the installed location. A program name,
+/// or a `/nix/store/<package>/bin/<program>` path, is also the root-owned program
+/// of that name on the running system (see [`crate::dbus::client_allow`]). The
+/// list is read on every call, so an update of the package, which moves the
+/// program to a new store path while the session stays up, does not lock it out.
+/// Setting the variable requires control of the compositor's own environment,
+/// which already implies control of the session.
 fn allowed_client_binaries() -> Vec<std::path::PathBuf> {
     let mut allowed = crate::utils::process::which("playserve");
     if let Ok(extra) = std::env::var("COSMIC_GAME_MODE_ALLOW") {
-        allowed.extend(
-            extra
-                .split(':')
-                .map(str::trim)
-                .filter(|p| !p.is_empty() && *p != ALLOW_ANY)
-                .map(Into::into),
-        );
+        for entry in extra
+            .split(':')
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != ALLOW_ANY)
+        {
+            allowed.extend(crate::dbus::client_allow::expand_system_entry(entry));
+        }
     }
     allowed
 }
@@ -627,8 +632,6 @@ fn allow_any_client() -> bool {
 /// private mount namespace, whereas the identity of the file cannot be forged
 /// without write access to the real binary.
 pub(crate) fn client_binary_allowed(pid: u32) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
     if allow_any_client() {
         return true;
     }
@@ -636,11 +639,7 @@ pub(crate) fn client_binary_allowed(pid: u32) -> bool {
     let Ok(caller) = std::fs::metadata(format!("/proc/{pid}/exe")) else {
         return false;
     };
-    allowed_client_binaries().iter().any(|path| {
-        std::fs::metadata(path)
-            .map(|allowed| allowed.dev() == caller.dev() && allowed.ino() == caller.ino())
-            .unwrap_or(false)
-    })
+    crate::dbus::client_allow::same_file_as_any(&caller, &allowed_client_binaries())
 }
 
 /// The pid a pidfd names, or `None` once that process has exited.
