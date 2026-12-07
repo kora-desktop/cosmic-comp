@@ -329,7 +329,7 @@ impl CompositorHandler for State {
             if let Some(name) = crate::backend::virtual_output::note_commit(output) {
                 self.common
                     .event_loop_handle
-                    .insert_idle(move |state| state.draw_virtual_output_on_commit(&name));
+                    .insert_idle(move |state| state.draw_virtual_output_on_commit(&name, true));
             }
         }
         // and on outputs that picture its desktop: a preview, or the overview's strip
