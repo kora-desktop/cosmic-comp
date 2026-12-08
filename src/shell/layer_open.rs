@@ -115,6 +115,20 @@ impl Pose {
         }
     }
 
+    /// Reduced motion keeps the fade and drops the travel and the zoom.
+    pub fn still_if(self, reduced: bool) -> Self {
+        if reduced {
+            Self {
+                x: 0.0,
+                y: 0.0,
+                scale: 1.0,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
     /// A spring passes 1 on the way; only opacity is held.
     pub fn toward(self, to: Self, progress: f32) -> Self {
         let lerp = |a: f32, b: f32| a + (b - a) * progress;
@@ -362,6 +376,9 @@ impl LayerOpen {
     /// Starts at `(0, +OPEN_RISE_PX)` (below the resting position) and settles to
     /// `(0, 0)` — i.e. it slides UP.
     pub fn translate_offset(&self) -> (i32, i32) {
+        if self.motion.reduced {
+            return (0, 0);
+        }
         if let Style::Kit(_) = self.style {
             let pose = self.pose();
             return (pose.x.round() as i32, pose.y.round() as i32);
@@ -376,6 +393,9 @@ impl LayerOpen {
 
     /// Scale for the surface, rising to `1.0` about its CENTER.
     pub fn scale(&self) -> f32 {
+        if self.motion.reduced {
+            return 1.0;
+        }
         let t = self.factor();
         match self.style {
             Style::FadeRise => FadeRise::scale(t),
@@ -385,7 +405,7 @@ impl LayerOpen {
     }
 
     pub fn pose(&self) -> Pose {
-        match self.style {
+        let pose = match self.style {
             Style::Kit(kit) => self
                 .from
                 .unwrap_or_else(|| kit.enter())
@@ -399,7 +419,8 @@ impl LayerOpen {
                     scale: self.scale(),
                 }
             }
-        }
+        };
+        pose.still_if(self.motion.reduced)
     }
 
     /// True while the animation is still running.
@@ -533,6 +554,9 @@ impl LayerClose {
     /// Starts at `(0, 0)` (resting) and settles to `(0, +OPEN_RISE_PX)` — i.e.
     /// it slides DOWN, the reverse of the open's slide-up.
     pub fn translate_offset(&self) -> (i32, i32) {
+        if self.motion.reduced {
+            return (0, 0);
+        }
         if let Style::Kit(_) = self.style {
             let pose = self.pose();
             return (pose.x.round() as i32, pose.y.round() as i32);
@@ -547,6 +571,9 @@ impl LayerClose {
 
     /// Scale for the surface, falling away about its CENTER.
     pub fn scale(&self) -> f32 {
+        if self.motion.reduced {
+            return 1.0;
+        }
         if let Style::Kit(_) = self.style {
             return self.pose().scale;
         }
@@ -559,7 +586,7 @@ impl LayerClose {
     }
 
     pub fn pose(&self) -> Pose {
-        match self.style {
+        let pose = match self.style {
             Style::Kit(kit) => self
                 .from
                 .unwrap_or(Pose::REST)
@@ -573,7 +600,8 @@ impl LayerClose {
                     scale: self.scale(),
                 }
             }
-        }
+        };
+        pose.still_if(self.motion.reduced)
     }
 
     /// True while the animation is still running.
@@ -760,6 +788,34 @@ mod tests {
         assert!((start.y - reached.y).abs() < 0.05 && (start.alpha - reached.alpha).abs() < 1e-2);
         let reopen = LayerOpen::styled_from(ObjectId::null(), motion, style, start);
         assert!((reopen.pose().scale - start.scale).abs() < 1e-3);
+    }
+
+    #[test]
+    fn reduced_motion_fades_in_place() {
+        let mut kit_reduced = kit_motion();
+        kit_reduced.reduced = true;
+        let mut plain_reduced = CompTheme::default().motion;
+        plain_reduced.reduced = true;
+        let styles = [
+            (plain_reduced, Style::FadeRise),
+            (plain_reduced, Style::FluidReveal),
+            (kit_reduced, Style::for_role(Role::Launcher, &kit_reduced)),
+        ];
+        for (motion, style) in styles {
+            let open = LayerOpen::styled_backdated(ObjectId::null(), 40, motion, style);
+            let close = LayerClose::styled_backdated(ObjectId::null(), 40, motion, style);
+            for (pose, offset, scale) in [
+                (open.pose(), open.translate_offset(), open.scale()),
+                (close.pose(), close.translate_offset(), close.scale()),
+            ] {
+                assert_eq!((pose.x, pose.y, pose.scale), (0.0, 0.0, 1.0), "{style:?}");
+                assert_eq!((offset, scale), ((0, 0), 1.0), "{style:?}");
+                assert!(
+                    pose.alpha > 0.0 && pose.alpha < 1.0,
+                    "{style:?} still fades"
+                );
+            }
+        }
     }
 
     #[test]

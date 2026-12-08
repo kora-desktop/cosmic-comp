@@ -102,6 +102,8 @@ pub struct Motion {
     /// A floating window the user closes fading out where it was.
     pub close_spring: SpringParams,
     pub surfaces: SurfaceMotions,
+    /// The person asked for less motion: set with the theme's `reduced_motion`.
+    pub reduced: bool,
 }
 
 /// The theme's motion per surface role; `None` is FadeRise.
@@ -158,6 +160,7 @@ impl Motion {
             summon_spring: spring_params(theme.spring_summon()),
             close_spring: spring_params(theme.spring_window_close()),
             surfaces: SurfaceMotions::from_theme(theme),
+            reduced: false,
         }
     }
 
