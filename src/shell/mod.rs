@@ -4883,7 +4883,9 @@ impl Shell {
     }
 
     pub fn new(config: &Config) -> Self {
-        let theme = crate::comp_theme::CompTheme::from_current();
+        let mut theme = crate::comp_theme::CompTheme::from_current();
+        // The layers keep their own copy of the theme: give it the choice from the start.
+        theme.set_reduced_motion(config.cosmic_conf.reduced_motion);
 
         let tiling_exceptions = layout::TilingExceptions::new(config.tiling_exceptions.iter());
 
