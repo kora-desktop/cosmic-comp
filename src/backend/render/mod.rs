@@ -30,8 +30,8 @@ use crate::{
     },
     config::ScreenFilter,
     shell::{
-        CosmicMapped, CosmicMappedRenderElement, OutputId, OverviewMode, SeatExt, Trigger,
-        WorkspaceDelta, WorkspaceRenderElement,
+        CosmicMapped, CosmicMappedRenderElement, OutputId, SeatExt, Trigger, WorkspaceDelta,
+        WorkspaceRenderElement,
         element::{CosmicMappedKey, window::CosmicWindowRenderElement},
         focus::{FocusTarget, Stage, order::ScaledPopup, render_input_order, target::WindowGroup},
         grabs::{SeatClosingMenus, SeatMenuGrabState, SeatMoveGrabState},
