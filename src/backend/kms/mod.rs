@@ -1224,17 +1224,6 @@ impl KmsGuard<'_> {
             // TODO: Right now we always keep crtcs of already enabled outputs,
             //  even if another configuration could potentially enable more outputs
 
-            let res_handles = device.drm.device().resource_handles()?;
-            let free_crtcs = res_handles
-                .crtcs()
-                .iter()
-                .filter(|crtc| {
-                    !device.inner.surfaces.contains_key(crtc)
-                    // TODO: We can't do this. See https://github.com/Smithay/smithay/pull/1820
-                    //.is_some_and(|surface| surface.output.is_enabled())
-                })
-                .copied()
-                .collect::<HashSet<crtc::Handle>>();
             let open_conns = outputs
                 .iter()
                 .filter(|output| {
@@ -1247,7 +1236,25 @@ impl KmsGuard<'_> {
                         .outputs
                         .iter()
                         .find_map(|(conn, o)| (output == o).then_some(*conn))
-                });
+                })
+                .collect::<Vec<_>>();
+            // Any ioctl wakes a sleeping GPU, about a second on the event loop: ask only one
+            // that has an output to turn on.
+            let resources = if open_conns.is_empty() {
+                None
+            } else {
+                Some(device.drm.device().resource_handles()?)
+            };
+            let free_crtcs = resources
+                .iter()
+                .flat_map(|res_handles| res_handles.crtcs())
+                .filter(|crtc| {
+                    !device.inner.surfaces.contains_key(crtc)
+                    // TODO: We can't do this. See https://github.com/Smithay/smithay/pull/1820
+                    //.is_some_and(|surface| surface.output.is_enabled())
+                })
+                .copied()
+                .collect::<HashSet<crtc::Handle>>();
 
             for conn in open_conns {
                 let conn_info = device
@@ -1265,7 +1272,10 @@ impl KmsGuard<'_> {
                     .iter()
                     .flat_map(|encoder_handle| device.drm.device().get_encoder(*encoder_handle))
                 {
-                    for crtc in res_handles.filter_crtcs(encoder_info.possible_crtcs()) {
+                    for crtc in resources
+                        .iter()
+                        .flat_map(|res| res.filter_crtcs(encoder_info.possible_crtcs()))
+                    {
                         if free_crtcs.contains(&crtc) {
                             new_pairings.insert(conn, crtc);
                             break 'outer;
