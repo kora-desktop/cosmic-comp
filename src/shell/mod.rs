@@ -10484,8 +10484,9 @@ impl Shell {
 
         self.tag_game_surface(&window);
         // Games, and anything in a game's workspace, appear at once.
-        let open_motion = !(self.game_mode.active && self.in_game_mode_workspace(&window))
-            && !crate::dbus::game_mode::is_game_window(&window);
+        let at_once = (self.game_mode.active && self.in_game_mode_workspace(&window))
+            || crate::dbus::game_mode::is_game_window(&window);
+        let open_motion = !at_once;
         // A placed game's windows open on its stream output, never on a screen first.
         let streamed = self.stream_output_for(&window);
         if let Some(stream) = &streamed {

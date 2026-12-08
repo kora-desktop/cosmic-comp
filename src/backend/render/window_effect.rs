@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! A window's look in one texture, shadow included, and the element that draws it in an
-//! open or close pose with the window effect shader.
+//! open or close pose through the settle blur.
 
 use std::borrow::{Borrow, BorrowMut};
 
@@ -25,11 +25,7 @@ use smithay::{
 use smithay::desktop::space::SpaceElement;
 
 use super::{element::AsGlowRenderer, thread_user_data};
-use crate::shell::{
-    CosmicMapped,
-    element::CosmicMappedRenderElement,
-    window_motion::{Effect, Pose},
-};
+use crate::shell::{CosmicMapped, element::CosmicMappedRenderElement, window_motion::Pose};
 
 pub static SHADER: &str = include_str!("./shaders/window_effect.frag");
 
@@ -150,8 +146,6 @@ pub fn element<R>(
     renderer: &R,
     look: &Look,
     pose: Pose,
-    effect: Effect,
-    closing: bool,
     commit: CommitCounter,
 ) -> Option<CosmicMappedRenderElement<R>>
 where
@@ -180,27 +174,14 @@ where
         Some(size.to_i32_round()),
         Kind::Unspecified,
     );
-    let program = (effect != Effect::None && pose.settled < 1.0)
-        .then(|| shader(renderer))
-        .flatten();
+    let program = (pose.settled < 1.0).then(|| shader(renderer)).flatten();
     let Some(program) = program else {
         return Some(CosmicMappedRenderElement::WindowSnapshot(inner));
     };
     let (w, h) = (look.size.w as f32, look.size.h as f32);
     let uniforms = vec![
         Uniform::new("progress", pose.settled),
-        Uniform::new("effect", effect.index()),
-        Uniform::new("closing", if closing { 1.0f32 } else { 0.0 }),
         Uniform::new("size", (w, h)),
-        Uniform::new(
-            "win",
-            (
-                -look.offset.x as f32 / w,
-                -look.offset.y as f32 / h,
-                look.window.w as f32 / w,
-                look.window.h as f32 / h,
-            ),
-        ),
     ];
     Some(CosmicMappedRenderElement::WindowEffect(
         WindowEffectElement {
@@ -219,7 +200,7 @@ fn shader<R: AsGlowRenderer>(renderer: &R) -> Option<GlesTexProgram> {
         .map(|s| s.0.clone())
 }
 
-/// A window look drawn through the effect shader; it redraws every frame it changes.
+/// A window look drawn through the settle blur; it redraws every frame it changes.
 #[derive(Debug)]
 pub struct WindowEffectElement {
     inner: TextureRenderElement<GlesTexture>,
@@ -314,10 +295,7 @@ pub fn compile(renderer: &mut GlesRenderer) -> Result<GlesTexProgram, GlesError>
         SHADER,
         &[
             UniformName::new("progress", UniformType::_1f),
-            UniformName::new("effect", UniformType::_1f),
-            UniformName::new("closing", UniformType::_1f),
             UniformName::new("size", UniformType::_2f),
-            UniformName::new("win", UniformType::_4f),
         ],
     )
 }

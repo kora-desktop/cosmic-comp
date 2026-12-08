@@ -3,7 +3,8 @@
 //! How an app window opens and closes, following the design's window frame: it opens from 90%
 //! (or out of the place that launched it) on the window spring while fading in, and closes on
 //! its last frame, shrinking to 98% and sinking 4px as it fades on the close spring.
-//! Reduced motion keeps a short fade. An optional shader effect plays on top (`Effect`).
+//! It sharpens out of a soft blur as it opens and blurs away as it closes. Reduced motion keeps
+//! a short fade.
 
 use std::time::Duration;
 
@@ -20,55 +21,12 @@ pub const CLOSE_SINK: f64 = 4.0;
 /// The size a launch point (an icon the person clicked) is taken to have, in logical px.
 pub const LAUNCH_ICON: i32 = 48;
 
-/// The shader drawn over an opening or closing window, picked with `COSMIC_WINDOW_EFFECT`
-/// while the options are compared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Effect {
-    /// The base motion only.
-    None,
-    /// Opens out of a soft blur that sharpens as it lands; closes into it.
-    Settle,
-    /// A soft light passes across the window and its edges glow as it lands.
-    Sheen,
-    /// The window gathers out of fine grain with a glowing edge; closes back into it.
-    Dissolve,
-}
-
-impl Effect {
-    pub const DEFAULT: Effect = Effect::Settle;
-
-    pub fn parse(value: Option<&str>) -> Effect {
-        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            Some("none" | "off" | "0") => Effect::None,
-            Some("settle" | "blur") => Effect::Settle,
-            Some("sheen" | "glow") => Effect::Sheen,
-            Some("dissolve") => Effect::Dissolve,
-            _ => Effect::DEFAULT,
-        }
-    }
-
-    pub fn from_env() -> Effect {
-        static EFFECT: std::sync::OnceLock<Effect> = std::sync::OnceLock::new();
-        *EFFECT.get_or_init(|| Effect::parse(std::env::var("COSMIC_WINDOW_EFFECT").ok().as_deref()))
-    }
-
-    /// The shader's index for it.
-    pub fn index(self) -> f32 {
-        match self {
-            Effect::None => 0.0,
-            Effect::Settle => 1.0,
-            Effect::Sheen => 2.0,
-            Effect::Dissolve => 3.0,
-        }
-    }
-}
-
 /// Where a window is drawn and how opaque.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pose {
     pub rect: Rectangle<f64, Logical>,
     pub alpha: f32,
-    /// How far the shader effect has played out: 0 at full strength, 1 gone.
+    /// How far the blur has cleared: 0 at full strength, 1 gone.
     pub settled: f32,
 }
 
@@ -292,16 +250,6 @@ mod tests {
         }
         assert!(last > 0.9);
         assert_eq!(timing.progress(d), None);
-    }
-
-    #[test]
-    fn effect_names_parse() {
-        assert_eq!(Effect::parse(Some("dissolve")), Effect::Dissolve);
-        assert_eq!(Effect::parse(Some(" Sheen ")), Effect::Sheen);
-        assert_eq!(Effect::parse(Some("none")), Effect::None);
-        assert_eq!(Effect::parse(Some("blur")), Effect::Settle);
-        assert_eq!(Effect::parse(None), Effect::DEFAULT);
-        assert_eq!(Effect::parse(Some("bogus")), Effect::DEFAULT);
     }
 
     #[test]

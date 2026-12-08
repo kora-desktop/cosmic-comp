@@ -39,7 +39,7 @@ use smithay::{
 use crate::backend::render::animations::motion::Spring;
 use crate::backend::render::window_effect::{self, Look};
 use crate::shell::element::surface::PopupShadow;
-use crate::shell::window_motion::{self, Effect, Timing};
+use crate::shell::window_motion::{self, Timing};
 use crate::{
     backend::render::{
         BackdropShader, IndicatorShader, Key, Usage, element::AsGlowRenderer, workspace_preview,
@@ -227,7 +227,6 @@ struct Exit {
     at: Rectangle<f64, Logical>,
     start: Instant,
     timing: Timing,
-    effect: Effect,
     frames: usize,
 }
 
@@ -3578,9 +3577,7 @@ impl FloatingLayout {
             pose.alpha *= alpha;
             exit.frames += 1;
             let commit = CommitCounter::from(exit.frames);
-            if let Some(elem) =
-                window_effect::element(renderer, &exit.look, pose, exit.effect, true, commit)
-            {
+            if let Some(elem) = window_effect::element(renderer, &exit.look, pose, commit) {
                 push_out(elem.into());
             }
             true
@@ -4217,11 +4214,6 @@ impl FloatingLayout {
             at: at.as_logical().to_f64(),
             start: Instant::now(),
             timing: Timing::close(&self.theme.motion, reduced),
-            effect: if reduced {
-                Effect::None
-            } else {
-                Effect::from_env()
-            },
             frames: 0,
         });
         self.dirty.store(true, Ordering::SeqCst);
@@ -4267,13 +4259,8 @@ impl FloatingLayout {
             timing.reduced(),
         );
         pose.alpha *= alpha;
-        let effect = if timing.reduced() {
-            Effect::None
-        } else {
-            Effect::from_env()
-        };
         let commit = CommitCounter::from(frames.fetch_add(1, Ordering::Relaxed) + 1);
-        if let Some(e) = window_effect::element(renderer, &now, pose, effect, false, commit) {
+        if let Some(e) = window_effect::element(renderer, &now, pose, commit) {
             push(e.into());
         }
         *look = Some(now);
