@@ -134,3 +134,29 @@ fn only_leaving_fullscreen_draws_the_outgoing_desktop_on_top() {
     assert!(!WorkspaceDelta::new_shortcut().outgoing_on_top());
     assert!(!WorkspaceDelta::new_crossfade().outgoing_on_top());
 }
+
+/// Going back mid-slide turns the slide around where it is: a slide 30% of the way
+/// to desktop 1 is 70% of the way back to desktop 0.
+#[test]
+fn a_shortcut_back_mid_slide_turns_around_where_it_is() {
+    with_workspaces(3, |set, state, _| {
+        let run = set.theme.motion.animation;
+        let started = Instant::now() - run.mul_f32(0.3);
+        set.activate(1, WorkspaceDelta::Shortcut(started), &mut state.update())
+            .unwrap();
+        set.activate(0, WorkspaceDelta::new_shortcut(), &mut state.update())
+            .unwrap();
+        let Some((1, WorkspaceDelta::Shortcut(back))) = set.previously_active else {
+            panic!("{:?}", set.previously_active);
+        };
+        let done = back.elapsed().as_secs_f32() / run.as_secs_f32();
+        assert!((done - 0.7).abs() < 0.05, "{done}");
+
+        set.activate(2, WorkspaceDelta::new_shortcut(), &mut state.update())
+            .unwrap();
+        let Some((0, WorkspaceDelta::Shortcut(onward))) = set.previously_active else {
+            panic!("{:?}", set.previously_active);
+        };
+        assert!(onward.elapsed() < run / 10, "a slide onward starts from the start");
+    });
+}

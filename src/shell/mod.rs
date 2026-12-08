@@ -1005,6 +1005,20 @@ impl WorkspaceDelta {
         WorkspaceDelta::Shortcut(Instant::now())
     }
 
+    /// A shortcut back to the desktop a shortcut slide is leaving starts at the mirrored
+    /// time, so both desktops turn around where they are instead of jumping.
+    pub fn reversing(self, cut: Option<(usize, WorkspaceDelta)>, to: usize, run: Duration) -> Self {
+        match (cut, self) {
+            (Some((from, WorkspaceDelta::Shortcut(started))), WorkspaceDelta::Shortcut(now))
+                if from == to =>
+            {
+                let left = run.saturating_sub(now.saturating_duration_since(started));
+                WorkspaceDelta::Shortcut(now.checked_sub(left).unwrap_or(now))
+            }
+            _ => self,
+        }
+    }
+
     pub fn new_crossfade() -> Self {
         WorkspaceDelta::Crossfade(Instant::now())
     }
@@ -2042,7 +2056,10 @@ impl WorkspaceSet {
                         // Replacement windows must keep the original outgoing scene.
                         Some((previous, delta))
                     }
-                    _ => Some((old_active, workspace_delta)),
+                    (cut, delta) => Some((
+                        old_active,
+                        delta.reversing(cut, idx, self.theme.motion.animation),
+                    )),
                 }
             } else {
                 None
