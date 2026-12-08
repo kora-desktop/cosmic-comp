@@ -137,15 +137,15 @@ impl SlideVisibility {
     }
 
     /// Begin sliding out (hiding). `motion` is the theme snapshot captured by the
-    /// caller (which has the theme handle); the slide uses `motion.panel_slide`
-    /// and `motion.panel_ease`.
+    /// caller (which has the theme handle); the slide takes `motion.panel_hide`
+    /// and eases with `motion.panel_ease`.
     pub fn start_hide(&mut self, motion: motion::Motion) {
         match self {
             Self::Visible => {
                 *self = Self::SlidingOut {
                     start: Instant::now(),
                     from_factor: 0.0,
-                    duration: motion.panel_travel(),
+                    duration: motion.panel_hide_travel(),
                     motion,
                 };
             }
@@ -153,7 +153,7 @@ impl SlideVisibility {
                 // Reverse from current position; remaining distance is 1 - current.
                 let current = self.factor();
                 let duration = motion
-                    .panel_travel()
+                    .panel_hide_travel()
                     .mul_f32((1.0 - current).clamp(0.0, 1.0));
                 *self = Self::SlidingOut {
                     start: Instant::now(),
@@ -166,7 +166,7 @@ impl SlideVisibility {
         }
     }
 
-    /// Begin sliding in (showing). See [`Self::start_hide`] for `motion`.
+    /// Begin sliding in (showing), over `motion.panel_slide`. See [`Self::start_hide`].
     pub fn start_show(&mut self, motion: motion::Motion) {
         match self {
             Self::Hidden => {
@@ -318,5 +318,17 @@ mod tests {
         visibility.start_show(motion);
         assert!(visibility.factor().abs() < 1e-4);
         assert_eq!(visibility.update(), Some(true));
+    }
+
+    #[test]
+    fn the_panel_slides_out_slower_than_it_slides_in() {
+        let motion = crate::comp_theme::CompTheme::default().motion;
+        assert!(motion.panel_hide > motion.panel_slide);
+        let mut visibility = SlideVisibility::Visible;
+        visibility.start_hide(motion);
+        assert_eq!(visibility.duration(), Some(motion.panel_hide));
+        let mut visibility = SlideVisibility::Hidden;
+        visibility.start_show(motion);
+        assert_eq!(visibility.duration(), Some(motion.panel_slide));
     }
 }
