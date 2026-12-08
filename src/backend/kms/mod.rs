@@ -44,7 +44,7 @@ use smithay::{
     },
     utils::{Clock, DevPath, Monotonic, Size},
     wayland::{
-        dmabuf::{DmabufFeedbackBuilder, DmabufGlobal},
+        dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal},
         drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd},
         relative_pointer::RelativePointerManagerState,
     },
@@ -860,21 +860,14 @@ impl State {
                 .texture_formats
                 .clone();
 
-            let mut feedback =
-                DmabufFeedbackBuilder::new(primary_node.dev_id(), primary_formats.clone());
-            for dev in kms
-                .drm_devices
-                .values()
-                .filter(|dev| dev.inner.render_node != primary_node)
-            {
-                feedback = feedback.add_preference_tranche(
-                    dev.inner.render_node.dev_id(),
-                    Some(TrancheFlags::Sampling),
-                    dev.texture_formats.iter().cloned(),
-                );
-            }
-
-            let default_feedback = feedback.build().unwrap();
+            let default_feedback = default_dmabuf_feedback(
+                primary_node.dev_id(),
+                primary_formats,
+                kms.drm_devices
+                    .values()
+                    .filter(|dev| dev.inner.render_node != primary_node)
+                    .map(|dev| (dev.inner.render_node.dev_id(), dev.texture_formats.clone())),
+            );
             self.common.dmabuf_state.set_default_feedback(
                 kms.dmabuf_global
                     .as_ref()
@@ -884,6 +877,25 @@ impl State {
         }
     }
 }
+
+/// Clients allocate from the first tranche they can, so the primary GPU's goes first: with
+/// another GPU's first they pick modifiers both share, often only LINEAR.
+fn default_dmabuf_feedback(
+    primary: libc::dev_t,
+    primary_formats: FormatSet,
+    others: impl IntoIterator<Item = (libc::dev_t, FormatSet)>,
+) -> DmabufFeedback {
+    let mut feedback = DmabufFeedbackBuilder::new(primary, primary_formats.clone())
+        .add_preference_tranche(primary, Some(TrancheFlags::Sampling), primary_formats);
+    for (device, formats) in others {
+        feedback = feedback.add_preference_tranche(device, Some(TrancheFlags::Sampling), formats);
+    }
+    feedback.build().unwrap()
+}
+
+#[cfg(test)]
+#[path = "default_feedback_tests.rs"]
+mod default_feedback_tests;
 
 impl KmsState {
     /// Per-output shared performance accumulators (output name → handle), for the
