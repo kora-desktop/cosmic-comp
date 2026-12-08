@@ -5778,7 +5778,7 @@ fn render_new_tree_windows<R>(
 
                 let (behavior, align) = if is_overview {
                     (ConstrainScaleBehavior::Fit, ConstrainAlign::CENTER)
-                } else if animating {
+                } else if animating || geo.size != original_geo.size {
                     (ConstrainScaleBehavior::Stretch, ConstrainAlign::TOP_LEFT)
                 } else {
                     (ConstrainScaleBehavior::CutOff, ConstrainAlign::TOP_LEFT)
@@ -6104,11 +6104,12 @@ fn render_new_tree(
                 && percentage < 1.0
                 && matches!(data, Data::Mapped { mapped, .. } if mapped.open_motion.load(std::sync::atomic::Ordering::SeqCst))
             {
-                // A new app window grows into its tile in step with the tiles making room.
+                // A new app window grows into its tile in step with the tiles making room. It
+                // stays with the settled windows, above the ones moving, as it fades in.
                 (
                     crate::shell::window_motion::tiled_open_rect(percentage as f64, new_geo),
                     percentage,
-                    true,
+                    false,
                 )
             } else {
                 (new_geo, percentage, false)
