@@ -797,6 +797,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             focus,
             menu_open: self.menu_open,
             fullscreen: self.fullscreen,
+            filled: self.maximized || self.fullscreen,
         };
         let (name, selection) = self.identity();
         let name = name.to_owned();
@@ -949,7 +950,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                 HaloControl::Maximize,
                 icons::MAXIMIZE_2,
                 self.on_maximize.clone(),
-                fl!("halo-fill"),
+                fill_label(controls.filled, theme),
             ),
             (
                 HaloControl::Fullscreen,
@@ -1054,6 +1055,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             focus,
             menu_open: self.menu_open,
             fullscreen: self.fullscreen,
+            filled: self.maximized || self.fullscreen,
         };
         let mark = match self.app_identity.filter(|_| kora::draws(theme)) {
             Some(identity) => kora::app_mark(identity, metrics.glyph_icon_size, theme),
@@ -1218,7 +1220,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                 HaloControl::Maximize,
                 icons::MAXIMIZE_2,
                 self.on_maximize.clone(),
-                fl!("halo-fill"),
+                fill_label(controls.filled, theme),
             ),
             (
                 HaloControl::Fullscreen,
@@ -1610,6 +1612,17 @@ struct Controls {
     focus: Option<(HaloControl, bool)>,
     menu_open: bool,
     fullscreen: bool,
+    /// Filled or fullscreen, so Fill's click restores the window.
+    filled: bool,
+}
+
+/// Kora's header names the half of Fill a click does; other themes keep the toggle's one name.
+fn fill_label(filled: bool, theme: &CompTheme) -> String {
+    match (kora::draws(theme), filled) {
+        (false, _) => fl!("halo-fill-restore"),
+        (true, false) => fl!("halo-fill"),
+        (true, true) => fl!("halo-restore"),
+    }
 }
 
 /// A window control in the theme's set: Kora's artwork where it has a cut, else the Lucide glyph.
@@ -1631,7 +1644,7 @@ fn window_control<'a, Message: Clone + 'static>(
         let button = halo_button(icon, Some(message), label, role, controls.menu_open, theme);
         return ringed(controls.focus, control, button, theme);
     }
-    let glyph = kora::control_art(control, controls.fullscreen)
+    let glyph = kora::control_art(control, controls.fullscreen, controls.filled)
         .map_or(kora::ControlGlyph::Line(icon), kora::ControlGlyph::Art);
     let focused = controls
         .focus

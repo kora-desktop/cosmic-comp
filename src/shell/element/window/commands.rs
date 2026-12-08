@@ -60,12 +60,32 @@ fn edit_verbs() -> [(&'static str, String, &'static str, Icon); 7] {
     ]
 }
 
+/// Fill, named for what it does to this window; the search finds it by either half.
+fn fill_command(facts: &WindowFacts) -> HaloCommand {
+    if !facts.kora_artwork {
+        return HaloCommand::new(
+            "maximize",
+            fl!("halo-fill-restore"),
+            HaloCommandGroup::Window,
+        );
+    }
+    let label = if facts.maximized || facts.fullscreen {
+        fl!("halo-restore-window")
+    } else {
+        fl!("halo-fill-window")
+    };
+    HaloCommand::new("maximize", label, HaloCommandGroup::Window)
+        .keywords([fl!("halo-fill"), fl!("halo-restore")])
+}
+
 /// What the window can currently do, as the compositor sees it.
 pub struct WindowFacts<'a> {
     pub recording: bool,
     /// Maximized, or laid out to fill its zone.
     pub maximized: bool,
     pub fullscreen: bool,
+    /// The theme draws Kora's artwork, whose header names Fill and Restore apart.
+    pub kora_artwork: bool,
     /// A window whose minimum and maximum sizes agree cannot be resized, so
     /// filling the screen is not a shape it has — the same test the tiling
     /// layout uses to spot a dialog.
@@ -207,7 +227,7 @@ pub fn commands(facts: &WindowFacts<'_>) -> Vec<HaloCommand> {
         .icon(icons::MINUS),
     );
     commands.push(
-        HaloCommand::new("maximize", fl!("halo-fill"), HaloCommandGroup::Window)
+        fill_command(facts)
             .icon(icons::MAXIMIZE_2)
             .enabled(facts.resizable || facts.maximized || facts.fullscreen),
     );
@@ -508,6 +528,7 @@ mod tests {
             recording: false,
             maximized: false,
             fullscreen: false,
+            kora_artwork: false,
             resizable: true,
             on_desktop: true,
             app,
@@ -517,6 +538,29 @@ mod tests {
 
     fn app(entry: &str) -> DesktopApp {
         DesktopApp::from_content(std::path::Path::new("/apps/example.desktop"), entry).unwrap()
+    }
+
+    /// Design #388: Kora's palette names the half of Fill a click does, and finds it by
+    /// either word; another theme keeps the toggle's one name.
+    #[test]
+    fn fill_is_named_for_what_it_does_and_found_by_either_half() {
+        let mut facts = facts(None);
+        let fill = |facts: &WindowFacts| {
+            let list = commands(facts);
+            let command = list.iter().find(|c| c.id == "maximize").unwrap().clone();
+            let found = ["fill", "restore"].map(|query| {
+                icetron_p::prelude::matching(std::slice::from_ref(&command), query).len()
+            });
+            (command.label, found)
+        };
+        assert_eq!(fill(&facts).0, "Fill / restore");
+        facts.kora_artwork = true;
+        assert_eq!(fill(&facts), ("Fill window".into(), [1, 1]));
+        facts.maximized = true;
+        assert_eq!(fill(&facts), ("Restore window".into(), [1, 1]));
+        facts.maximized = false;
+        facts.fullscreen = true;
+        assert_eq!(fill(&facts).0, "Restore window");
     }
 
     /// A window that cannot be resized has no filled shape to go to, so the

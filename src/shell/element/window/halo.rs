@@ -549,6 +549,11 @@ pub(super) fn open_commands(
     };
     let open = ui.with_program(|p| p.commands_open.clone());
     let on_desktop = shell.move_choices(surface).is_some();
+    // As the header reads it, so the palette names the same half of Fill.
+    let filled = surface.is_maximized(false)
+        || shell
+            .element_for_surface(surface)
+            .is_some_and(|mapped| mapped.fills_output_zone());
     let resizable = {
         let min = surface.min_size_without_ssd();
         !(min.is_some() && min == surface.max_size_without_ssd())
@@ -567,8 +572,9 @@ pub(super) fn open_commands(
     };
     let facts = commands::WindowFacts {
         recording: surface.is_recording(),
-        maximized: surface.is_maximized(false),
+        maximized: filled,
         fullscreen: surface.is_fullscreen(false),
+        kora_artwork: icetron_p::prelude::draws_kora_artwork(&*theme),
         resizable,
         on_desktop,
         app: app.as_ref(),
