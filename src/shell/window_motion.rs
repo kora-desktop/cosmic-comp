@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use smithay::utils::{Logical, Point, Rectangle, Size};
+use smithay::utils::{IsAlive, Logical, Point, Rectangle, Size};
 
 use crate::backend::render::animations::motion::{Motion, Spring, SpringParams};
 
@@ -316,7 +316,7 @@ where
         if mapped.windows().count() != 1
             || mapped.is_fullscreen(false)
             || mapped.is_minimized()
-            || shell.in_game_mode_workspace(&window)
+            || (shell.game_mode.active && shell.in_game_mode_workspace(&window))
         {
             return;
         }
@@ -329,6 +329,11 @@ where
         let scale = workspace.output().current_scale().fractional_scale();
         (mapped, workspace.handle, geometry, scale)
     };
+    tracing::debug!(
+        ?geometry,
+        alive = mapped.alive(),
+        "keeping a closing window's look"
+    );
     let look = match state
         .backend
         .offscreen_renderer(|kms| *kms.primary_node.read().unwrap())
