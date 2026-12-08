@@ -1245,14 +1245,14 @@ where
     // Output changes and client resizes must use the new placement on this frame.
     shell.write().refresh_game_scaling();
     let shell_guard = shell.read();
-    let Some((previous_workspace, workspace)) = shell_guard.workspaces().active(output) else {
+    let Some((previous_workspace, workspace)) = shell_guard.workspaces().shown(output) else {
         #[cfg(not(feature = "debug"))]
         return Ok(Vec::new());
         #[cfg(feature = "debug")]
         return Ok(debug_elements);
     };
 
-    let (previous_idx, idx) = shell_guard.workspaces().active_num(output);
+    let (previous_idx, idx) = shell_guard.workspaces().shown_num(output);
     // A realm switch wins over an in-realm one: you cannot be mid-way between
     // two desktops AND two workspaces, and the boundary crossing is the one
     // that matters to look at.
@@ -2850,9 +2850,9 @@ where
     let shell_ref = shell.read();
     let (previous_workspace, workspace) = shell_ref
         .workspaces()
-        .active(output)
+        .shown(output)
         .ok_or(RenderError::OutputNoMode(OutputNoMode))?;
-    let (previous_idx, idx) = shell_ref.workspaces().active_num(output);
+    let (previous_idx, idx) = shell_ref.workspaces().shown_num(output);
     // A realm switch wins over an in-realm one: you cannot be mid-way between
     // two desktops AND two workspaces, and the boundary crossing is the one
     // that matters to look at.

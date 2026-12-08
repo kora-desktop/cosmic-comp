@@ -3154,8 +3154,8 @@ impl State {
         shell: &Shell,
         seat: &Seat<State>,
     ) -> Option<KeyboardFocusTarget> {
-        let (previous_workspace, workspace) = shell.workspaces().active(output)?;
-        let (previous_idx, idx) = shell.workspaces().active_num(output);
+        let (previous_workspace, workspace) = shell.workspaces().shown(output)?;
+        let (previous_idx, idx) = shell.workspaces().shown_num(output);
         let previous_workspace = previous_workspace
             .zip(previous_idx)
             .map(|((w, start), idx)| (w.handle, idx, start));
@@ -3353,8 +3353,8 @@ impl State {
             return None;
         }
 
-        let (previous_workspace, workspace) = shell.workspaces().active(output)?;
-        let (previous_idx, idx) = shell.workspaces().active_num(output);
+        let (previous_workspace, workspace) = shell.workspaces().shown(output)?;
+        let (previous_idx, idx) = shell.workspaces().shown_num(output);
         let previous_workspace = previous_workspace
             .zip(previous_idx)
             .map(|((w, start), idx)| (w.handle, idx, start));

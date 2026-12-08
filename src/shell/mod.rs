@@ -1141,6 +1141,9 @@ struct RealmEffect {
 #[derive(Debug)]
 pub struct WorkspaceSet {
     previously_active: Option<(usize, WorkspaceDelta)>,
+    /// A shortcut on past the desktop a shortcut slide heads to: that desktop and the
+    /// slide's start. The slide arrives there, then carries on to `active`.
+    onward: Option<(usize, Instant)>,
     pub active: usize,
     pub group: WorkspaceGroupHandle,
     tiling_enabled: bool,
@@ -2029,6 +2032,7 @@ impl WorkspaceSet {
 
         WorkspaceSet {
             previously_active: None,
+            onward: None,
             active: 0,
             group: group_handle,
             tiling_enabled,
@@ -2065,6 +2069,9 @@ impl WorkspaceSet {
             state.remove_workspace_state(&self.workspaces[idx].handle, WState::Urgent);
             state.add_workspace_state(&self.workspaces[idx].handle, WState::Active);
             let dbg_crossfade = matches!(workspace_delta, WorkspaceDelta::Crossfade(_));
+            let shown = self.shown();
+            self.onward = None;
+            let run = self.theme.motion.animation;
             self.previously_active = if animate {
                 match (self.previously_active, workspace_delta) {
                     (
@@ -2074,10 +2081,20 @@ impl WorkspaceSet {
                         // Replacement windows must keep the original outgoing scene.
                         Some((previous, delta))
                     }
-                    (cut, delta) => Some((
-                        old_active,
-                        delta.reversing(cut, idx, self.theme.motion.animation),
-                    )),
+                    // Back to the desktop the slide heads to: it just carries on.
+                    (
+                        Some((from, slide @ WorkspaceDelta::Shortcut(_))),
+                        WorkspaceDelta::Shortcut(_),
+                    ) if idx == shown => Some((from, slide)),
+                    // On past it, the same way: let the slide arrive, then go on from there.
+                    (
+                        Some((from, slide @ WorkspaceDelta::Shortcut(start))),
+                        WorkspaceDelta::Shortcut(_),
+                    ) if (from < shown) == (shown < idx) && start.elapsed() < run => {
+                        self.onward = Some((shown, start));
+                        Some((from, slide))
+                    }
+                    (cut, delta) => Some((shown, delta.reversing(cut, idx, run))),
                 }
             } else {
                 None
@@ -2115,6 +2132,14 @@ impl WorkspaceSet {
                 return Ok(true);
             }
             Ok(false)
+        }
+    }
+
+    /// The desktop a running slide brings in: the one it passes on the way, else `active`.
+    fn shown(&self) -> usize {
+        match (self.onward, self.previously_active) {
+            (Some((via, leg)), Some((_, WorkspaceDelta::Shortcut(start)))) if leg == start => via,
+            _ => self.active,
         }
     }
 
@@ -2173,10 +2198,14 @@ impl WorkspaceSet {
         if let Some((_, start)) = self.previously_active {
             match start {
                 WorkspaceDelta::Shortcut(st) => {
-                    if Instant::now().duration_since(st).as_millis() as f32
-                        >= self.theme.motion.animation.as_millis() as f32
-                    {
-                        self.previously_active = None;
+                    let run = self.theme.motion.animation;
+                    if Instant::now().duration_since(st) >= run {
+                        self.previously_active = match self.onward.take() {
+                            Some((via, leg)) if leg == st => {
+                                Some((via, WorkspaceDelta::Shortcut(st + run)))
+                            }
+                            _ => None,
+                        };
                     }
                 }
                 WorkspaceDelta::GestureEnd { start, spring, .. } => {
@@ -2251,6 +2280,7 @@ impl WorkspaceSet {
         self.previously_active = self
             .previously_active
             .map(|(previous, delta)| (shift(previous), delta));
+        self.onward = self.onward.map(|(via, start)| (shift(via), start));
         self.update_workspace_idxs(state);
         handle
     }
@@ -2329,6 +2359,12 @@ impl WorkspaceSet {
                 .copied()
                 .unwrap_or(false)
                 .then(|| (remap(idx), delta))
+        });
+        self.onward = self.onward.and_then(|(via, start)| {
+            kept.get(via)
+                .copied()
+                .unwrap_or(false)
+                .then(|| (remap(via), start))
         });
         let mut iter = kept.iter();
         self.workspaces.retain(|_| *iter.next().unwrap());
@@ -3361,6 +3397,27 @@ impl Workspaces {
                     &set.workspaces[set.active],
                 )
             })
+    }
+
+    /// Like [`Self::active`], with the desktop a running slide brings in as the current one.
+    pub fn shown(
+        &self,
+        output: &Output,
+    ) -> Option<(Option<(&Workspace, WorkspaceDelta)>, &Workspace)> {
+        self.set_for(output).map(|set| {
+            (
+                set.previously_active.and_then(|(idx, start)| {
+                    set.workspaces.get(idx).map(|previous| (previous, start))
+                }),
+                &set.workspaces[set.shown()],
+            )
+        })
+    }
+
+    /// Like [`Self::active_num`], for [`Self::shown`].
+    pub fn shown_num(&self, output: &Output) -> (Option<usize>, usize) {
+        let set = self.set_for(output).unwrap();
+        (set.previously_active.map(|(idx, _)| idx), set.shown())
     }
 
     /// The output's set, or the one kept while no output has one, as `active` falls back to.
