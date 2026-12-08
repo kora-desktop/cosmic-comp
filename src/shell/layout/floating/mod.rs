@@ -1616,7 +1616,11 @@ impl FloatingLayout {
             self.animations.insert(
                 window.clone(),
                 Animation::Minimize {
-                    start: Animation::reversal_start(interrupted.as_ref(), false, self.theme.motion),
+                    start: Animation::reversal_start(
+                        interrupted.as_ref(),
+                        false,
+                        self.theme.motion,
+                    ),
                     previous_geometry: if window.is_maximized(false) {
                         let output = self.space.outputs().next().unwrap();
                         let layers = layer_map_for_output(output);
@@ -4369,8 +4373,11 @@ mod tests {
                     let ((g1, a1), (g2, a2)) = (at_cut(&first), at_cut(&second));
                     let label = format!("reduced={reduced} at {fraction} restoring={restoring}");
                     assert!((a1 - a2).abs() < 0.05, "{label}: opacity {a1} -> {a2}");
-                    for (p, q) in [(g1.loc.x, g2.loc.x), (g1.loc.y, g2.loc.y), (g1.size.w, g2.size.w)]
-                    {
+                    for (p, q) in [
+                        (g1.loc.x, g2.loc.x),
+                        (g1.loc.y, g2.loc.y),
+                        (g1.size.w, g2.size.w),
+                    ] {
                         assert!((p - q).abs() <= 8, "{label}: {g1:?} -> {g2:?}");
                     }
                 }

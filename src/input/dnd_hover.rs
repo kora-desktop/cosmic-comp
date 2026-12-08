@@ -101,9 +101,9 @@ impl<S: Source> Source for Watched<S> {
         self.inner.metadata()
     }
 
-    fn target(&self, mime_type: Option<&str>) {
-        self.inner.target(mime_type);
+    fn accepted(&self, mime_type: Option<String>) {
         self.accepted.store(mime_type.is_some(), Ordering::Relaxed);
+        self.inner.accepted(mime_type);
         if let Some(ping) = &self.ping {
             ping.ping();
         }
@@ -387,7 +387,7 @@ mod tests {
         fn metadata(&self) -> Option<SourceMetadata> {
             None
         }
-        fn target(&self, mime_type: Option<&str>) {
+        fn accepted(&self, mime_type: Option<String>) {
             self.0.store(mime_type.is_some(), Ordering::Relaxed);
         }
         fn choose_action(&self, _: DndAction) {}
@@ -406,10 +406,10 @@ mod tests {
             accepted: Arc::new(AtomicBool::new(false)),
             ping: Some(ping),
         };
-        watched.target(Some(CAPTURE_MIME));
+        watched.accepted(Some(CAPTURE_MIME.to_owned()));
         assert!(heard.load(Ordering::Relaxed));
         assert!(watched.accepted.load(Ordering::Relaxed));
-        watched.target(None);
+        watched.accepted(None);
         assert!(!heard.load(Ordering::Relaxed));
         assert!(!watched.accepted.load(Ordering::Relaxed));
     }

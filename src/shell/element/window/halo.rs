@@ -837,9 +837,8 @@ mod tests {
     /// A top bar that auto-hides takes the sides; a header already out keeps the whole edge.
     #[test]
     fn a_shared_top_edge_reveals_the_integrated_header_in_its_middle_third() {
-        let hit = |x, revealed| {
-            fullscreen_integrated_hit((x, 0.0).into(), 1920.0, 40.0, revealed, true)
-        };
+        let hit =
+            |x, revealed| fullscreen_integrated_hit((x, 0.0).into(), 1920.0, 40.0, revealed, true);
         assert_eq!(integrated_reveal_span(1920.0, false), (640.0, 1280.0));
         assert_eq!(integrated_reveal_span(1920.0, true), (0.0, 1920.0));
         assert!(hit(640.0, false) && hit(1279.9, false));

@@ -2681,8 +2681,9 @@ fn get_surface_dmabuf_feedback(
     if target_node != render_node {
         builder = builder.add_preference_tranche(
             target_node.dev_id(),
-            Some(zwp_linux_dmabuf_feedback_v1::TrancheFlags::Sampling),
+            zwp_linux_dmabuf_feedback_v1::TrancheFlags::Sampling,
             target_formats,
+            3..=6,
         );
     };
     let render_feedback = builder.clone().build().unwrap();
@@ -2691,8 +2692,9 @@ fn get_surface_dmabuf_feedback(
         .clone()
         .add_preference_tranche(
             target_node.dev_id(),
-            Some(zwp_linux_dmabuf_feedback_v1::TrancheFlags::Scanout),
+            zwp_linux_dmabuf_feedback_v1::TrancheFlags::Scanout,
             primary_plane_formats,
+            3..=6,
         )
         .build()
         .unwrap();
@@ -2700,8 +2702,9 @@ fn get_surface_dmabuf_feedback(
         builder
             .add_preference_tranche(
                 target_node.dev_id(),
-                Some(zwp_linux_dmabuf_feedback_v1::TrancheFlags::Scanout),
+                zwp_linux_dmabuf_feedback_v1::TrancheFlags::Scanout,
                 formats,
+                3..=6,
             )
             .build()
             .unwrap()

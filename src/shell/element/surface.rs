@@ -37,6 +37,7 @@ use std::{
 use smithay::{
     backend::{
         drm::DrmNode,
+        input::InputTime,
         renderer::{
             ImportAll, Renderer, buffer_has_alpha,
             element::{Kind, RenderElementStates, surface::KindEvaluation},
@@ -1746,7 +1747,7 @@ impl KeyboardTarget<State> for CosmicSurface {
         key: KeysymHandle<'_>,
         state: smithay::backend::input::KeyState,
         serial: smithay::utils::Serial,
-        time: u32,
+        time: InputTime,
     ) {
         match self.0.underlying_surface() {
             WindowSurface::Wayland(toplevel) => {
@@ -1831,7 +1832,11 @@ mod title_tests {
     fn a_title_mixing_directions_across_a_separator_stays_one_paragraph() {
         for sep in ['\u{2029}', '\u{85}', '\u{1c}', '\u{1d}', '\u{1e}'] {
             let raw = format!("abc{sep}\u{5e9}\u{5dc}\u{5d5}\u{5dd}");
-            assert_eq!(BidiParagraphs::new(&raw).count(), 2, "{sep:?} splits the raw title");
+            assert_eq!(
+                BidiParagraphs::new(&raw).count(),
+                2,
+                "{sep:?} splits the raw title"
+            );
             let title = super::one_paragraph(&raw);
             assert_eq!(BidiParagraphs::new(&title).count(), 1, "{sep:?} survived");
         }

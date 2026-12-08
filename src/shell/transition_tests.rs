@@ -157,6 +157,9 @@ fn a_shortcut_back_mid_slide_turns_around_where_it_is() {
         let Some((0, WorkspaceDelta::Shortcut(onward))) = set.previously_active else {
             panic!("{:?}", set.previously_active);
         };
-        assert!(onward.elapsed() < run / 10, "a slide onward starts from the start");
+        assert!(
+            onward.elapsed() < run / 10,
+            "a slide onward starts from the start"
+        );
     });
 }

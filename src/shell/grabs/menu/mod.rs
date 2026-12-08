@@ -2287,7 +2287,7 @@ impl PaletteKeyboardGrab {
         state: KeyState,
         modifiers: Option<ModifiersState>,
         serial: Serial,
-        time: u32,
+        time: smithay::backend::input::InputTime,
     ) -> Forwarded {
         let Some(grab_state) = self.seat.user_data().get::<SeatMenuGrabState>() else {
             return Forwarded::Close;
@@ -2306,7 +2306,7 @@ impl PaletteKeyboardGrab {
         element.iced.key(
             &self.seat,
             data,
-            handle.keysym_handle(keycode),
+            smithay::input::keyboard::KeysymHandle::new(&handle.xkb(), keycode),
             state,
             serial,
             time,
@@ -2395,7 +2395,7 @@ impl PaletteKeyboardGrab {
         data: &mut State,
         handle: &mut KeyboardInnerHandle<'_, State>,
         serial: Serial,
-        time: u32,
+        time: smithay::backend::input::InputTime,
     ) {
         handle.unset_grab(self, data, serial, false);
         let pointer = self.seat.get_pointer();
@@ -2418,11 +2418,12 @@ impl KeyboardGrab<State> for PaletteKeyboardGrab {
         state: KeyState,
         modifiers: Option<ModifiersState>,
         serial: Serial,
-        time: u32,
+        time: smithay::backend::input::InputTime,
     ) {
         self.held
             .release(data, handle, keycode, state, modifiers, serial, time);
-        let sym = handle.keysym_handle(keycode).modified_sym();
+        let sym =
+            smithay::input::keyboard::KeysymHandle::new(&handle.xkb(), keycode).modified_sym();
         if sym == Keysym::Escape && state == KeyState::Pressed {
             self.close(data, handle, serial, time);
             if let Some(hook) = self.take_escape_hook() {
@@ -2518,7 +2519,7 @@ pub(crate) fn close_halo_menu(seat: &Seat<State>, state: &mut State) {
     if let Some(pointer) = seat.get_pointer() {
         state.common.event_loop_handle.insert_idle(move |state| {
             if pointer.is_grabbed() {
-                let time = state.common.clock.now().as_millis();
+                let time = smithay::backend::input::InputTime::now();
                 pointer.unset_grab(state, smithay::utils::SERIAL_COUNTER.next_serial(), time);
             }
         });
@@ -2671,7 +2672,8 @@ pub(crate) fn close_palette(seat: &Seat<State>, state: &mut State) {
     if let Some(pointer) = seat.get_pointer()
         && pointer.is_grabbed()
     {
-        let time = state.common.clock.now().as_millis();
+        let time =
+            smithay::backend::input::InputTime::now();
         pointer.unset_grab(state, smithay::utils::SERIAL_COUNTER.next_serial(), time);
     }
 }

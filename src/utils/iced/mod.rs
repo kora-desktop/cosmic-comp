@@ -63,7 +63,7 @@ use ordered_float::OrderedFloat;
 use smithay::{
     backend::{
         allocator::Fourcc,
-        input::{ButtonState, KeyState},
+        input::{ButtonState, InputTime, KeyState},
         renderer::{
             ImportMem,
             element::{
@@ -1483,7 +1483,7 @@ impl<P: Program + Send + 'static> PointerTarget<crate::state::State> for IcedEle
         _seat: &Seat<crate::state::State>,
         _data: &mut crate::state::State,
         _serial: Serial,
-        _time: u32,
+        _time: InputTime,
     ) {
         let mut internal = self.lock();
         internal.cursor_pos = None;
@@ -1709,7 +1709,7 @@ impl<P: Program + Send + 'static> KeyboardTarget<crate::state::State> for IcedEl
         key: KeysymHandle<'_>,
         state: KeyState,
         serial: Serial,
-        _time: u32,
+        _time: smithay::backend::input::InputTime,
     ) {
         let mut internal = self.lock();
         let keysym = key.modified_sym();

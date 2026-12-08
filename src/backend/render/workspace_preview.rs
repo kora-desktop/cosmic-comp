@@ -213,13 +213,8 @@ fn rounding_uniforms(
         src: view_src,
         transform,
     } = tex;
-    let m = transform.matrix();
     let transform = Affine2::from_translation(Vec2::new(0.5, 0.5))
-        * Affine2::from_cols(
-            Vec2::new(m.x.x, m.x.y),
-            Vec2::new(m.y.x, m.y.y),
-            Vec2::new(m.z.x, m.z.y),
-        )
+        * transform.matrix()
         * Affine2::from_translation(-Vec2::new(0.5, 0.5));
     let geo_scale = Affine2::from_scale(Vec2::new(
         (dst.size.w / geo.size.w) as f32,

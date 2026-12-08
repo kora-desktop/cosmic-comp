@@ -201,8 +201,8 @@ where
                     Modifier::Invalid,
                     DmabufFlags::empty(),
                 );
-                // Our smithay carries the plane index; wl_drm only ever describes plane 0.
-                dma.add_plane(name, 0, offset0 as u32, stride0 as u32);
+                // wl_drm only ever describes plane 0.
+                dma.add_plane(name, offset0 as u32, stride0 as u32);
                 match dma.build() {
                     Some(dmabuf) => {
                         match state.dmabuf_imported(&data.dmabuf_global, dmabuf.clone()) {

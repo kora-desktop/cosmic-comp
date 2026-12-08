@@ -24,7 +24,7 @@ use iced_runtime::Task;
 use smithay::{
     backend::{
         drm::DrmNode,
-        input::KeyState,
+        input::{InputTime, KeyState},
         renderer::{
             ImportAll, ImportMem, Renderer,
             element::{Element, Id as RendererId, Kind, RenderElement, UnderlyingStorage},
@@ -1161,13 +1161,13 @@ impl CosmicWindow {
                         p.top_edge_shared.load(Ordering::SeqCst),
                     )
                 };
-                return (enabled && hit && surface_type.contains(WindowSurfaceType::TOPLEVEL)).then(
-                || {
-                    (
-                        PointerFocusTarget::WindowUI(self.clone()),
-                        Point::from((0.0, 0.0)),
-                    )
-                });
+                return (enabled && hit && surface_type.contains(WindowSurfaceType::TOPLEVEL))
+                    .then(|| {
+                        (
+                            PointerFocusTarget::WindowUI(self.clone()),
+                            Point::from((0.0, 0.0)),
+                        )
+                    });
             }
             let mut offset = Point::from((0., 0.));
             let mut window_ui = None;
@@ -1236,7 +1236,14 @@ impl CosmicWindow {
     /// Where along the top edge the fullscreen header reveals, `[left, right)` in output-local x.
     pub fn fullscreen_halo_span(&self) -> Option<(f64, f64)> {
         let integrated = self.0.with_program(|p| {
-            let width = p.fullscreen_output.as_ref()?.lock().unwrap().geometry().size.w;
+            let width = p
+                .fullscreen_output
+                .as_ref()?
+                .lock()
+                .unwrap()
+                .geometry()
+                .size
+                .w;
             Some(
                 p.uses_integrated_header()
                     .then(|| halo::integrated_reveal_span(f64::from(width), p.header_shown())),
@@ -1462,7 +1469,10 @@ impl CosmicWindow {
             });
         let Some(window) = window else { return };
         let (halo, integrated_on) = window.0.with_program(|p| {
-            let output = p.fullscreen_output.as_ref().map(|o| o.lock().unwrap().clone());
+            let output = p
+                .fullscreen_output
+                .as_ref()
+                .map(|o| o.lock().unwrap().clone());
             (
                 p.uses_halo_header(),
                 output.filter(|_| p.uses_integrated_header()),
@@ -2676,7 +2686,7 @@ impl KeyboardTarget<State> for CosmicWindow {
         key: KeysymHandle<'_>,
         state: KeyState,
         serial: Serial,
-        time: u32,
+        time: InputTime,
     ) {
         self.0
             .with_program(|p| KeyboardTarget::key(&p.window, seat, data, key, state, serial, time))
@@ -2869,7 +2879,7 @@ impl PointerTarget<State> for CosmicWindow {
         }
     }
 
-    fn leave(&self, seat: &Seat<State>, data: &mut State, serial: Serial, time: u32) {
+    fn leave(&self, seat: &Seat<State>, data: &mut State, serial: Serial, time: InputTime) {
         self.0.with_program(|p| {
             let cursor_state = seat.user_data().get::<CursorState>().unwrap();
             cursor_state.lock().unwrap().unset_shape();
