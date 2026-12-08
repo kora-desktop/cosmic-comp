@@ -1,3 +1,57 @@
+# [2.11.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.10.0...v2.11.0) (2026-12-08)
+
+
+### Bug Fixes
+
+* **auto-hide:** hide an Always surface on an empty desktop too ([759c128](https://github.com/kora-desktop/cosmic-comp/commit/759c128a3d71b1c9bcddb3e6b62fecbd5c19e3c7))
+* **deps:** move smithay to the upstream 840be4e merge ([ac96dd6](https://github.com/kora-desktop/cosmic-comp/commit/ac96dd6c9042304fa9f488895685c49c3ff84edc))
+* **image-copy:** keep the dmabuf format order stable ([6b7c7b2](https://github.com/kora-desktop/cosmic-comp/commit/6b7c7b233a0a0df66608676f72bb6b2c6b2b9cca))
+* **image-copy:** offer ARGB and XRGB dmabuf formats first ([be7adab](https://github.com/kora-desktop/cosmic-comp/commit/be7adabeb900564dc940cb4f8817f6b827fd26c9))
+* **image-copy:** send new constraints after an output's mode changes ([499d2d4](https://github.com/kora-desktop/cosmic-comp/commit/499d2d416f939416a753e0e655ef432faa11f024)), closes [#3085](https://github.com/kora-desktop/cosmic-comp/issues/3085)
+* **input:** don't wake displays when an input device goes away ([3b99c73](https://github.com/kora-desktop/cosmic-comp/commit/3b99c73cfdba836b23bc05d8b99da79d9bc62752))
+* **input:** send pointer motion before relative motion ([d8a573a](https://github.com/kora-desktop/cosmic-comp/commit/d8a573a9336121c13f9089b575fc9d6e291c52f4))
+* **kms:** join a removed surface's thread on device change ([f7888a1](https://github.com/kora-desktop/cosmic-comp/commit/f7888a129c3a3f8cc822fc893eead4ada4b06891))
+* **kms:** list the primary GPU first in the default dma-buf feedback ([e28c235](https://github.com/kora-desktop/cosmic-comp/commit/e28c23572736f68f8109c1611cd20dedf0626572))
+* **kms:** look at every connected connector to find the primary GPU ([595b24c](https://github.com/kora-desktop/cosmic-comp/commit/595b24cb570cc3fa28d6bd96a7ca3fe35f936d76))
+* **kms:** offer other GPUs' dma-buf tranches to version 6 clients only ([f4f479f](https://github.com/kora-desktop/cosmic-comp/commit/f4f479f12bce146a4727b1a733879e068b23ac04))
+* **kms:** pause the surface threads while their device is locked ([57540b8](https://github.com/kora-desktop/cosmic-comp/commit/57540b88206e2b93c2cb4cb60cd048a4317eb7af))
+* **kms:** pick the highest refresh rate when a mode names none ([f6edfcc](https://github.com/kora-desktop/cosmic-comp/commit/f6edfccd7fdc6419c9221fc4d78d22b32a17530e))
+* **palette:** open under the header over a fullscreen window ([b1d3c10](https://github.com/kora-desktop/cosmic-comp/commit/b1d3c1079950c121264fe221d7881d7bc97cefc4))
+* **render:** drop the overview import the dim helper left unused ([df3faa1](https://github.com/kora-desktop/cosmic-comp/commit/df3faa166d8d77f0aff73afb30b6fea2714fb1f7))
+* replace paragraph separators in window titles ([3497ac3](https://github.com/kora-desktop/cosmic-comp/commit/3497ac33ab47b8171ba882883f340be75fa2256e))
+* **session-lock:** treat unlocking the session as user activity ([4c549ee](https://github.com/kora-desktop/cosmic-comp/commit/4c549ee3c97ed53215c20aa5562bb3cd1a45d930))
+* **shell:** apply reduced motion from the first frame ([ec6e49f](https://github.com/kora-desktop/cosmic-comp/commit/ec6e49f4b8f0408a4139c90ba3bcbed6b2732908))
+* **shell:** carry a desktop slide on past where it heads ([bb703ad](https://github.com/kora-desktop/cosmic-comp/commit/bb703adedd5cb19a515803e0a1c43fdae3caab36))
+* **shell:** do not hold the theme while building the header's controls ([038c90a](https://github.com/kora-desktop/cosmic-comp/commit/038c90a94b01250a18fe8118f3eae2f7b60d0051))
+* **shell:** draw a growing tiled window above the tiles making room ([2d6668a](https://github.com/kora-desktop/cosmic-comp/commit/2d6668ace5ac8025352480f3ad873f84ad42bca4))
+* **shell:** fade a window in where it lands after fullscreen, reduced ([87e371a](https://github.com/kora-desktop/cosmic-comp/commit/87e371a77e43209aff01886203e61ba325742df7))
+* **shell:** fade the dim behind a tiling move instead of snapping ([e815922](https://github.com/kora-desktop/cosmic-comp/commit/e81592210c3c042358a3f0f290b5e225f405d8fb))
+* **shell:** keep a closing window's last frame also when its client quit ([92b7e50](https://github.com/kora-desktop/cosmic-comp/commit/92b7e50a720f1cb0b70b46a79a28367dd9cfd505))
+* **shell:** keep popovers in place when motion is reduced ([f42bafe](https://github.com/kora-desktop/cosmic-comp/commit/f42bafe7da32a770d8579deeace9e697bcfa4dc7))
+* **shell:** keep the last frame of a window unmapping with a null buffer ([53748f0](https://github.com/kora-desktop/cosmic-comp/commit/53748f01d47e31e39cf9abe1856c6381473b48df))
+* **shell:** reduce motion for panels, minimize, desktops, fullscreen ([46b79a0](https://github.com/kora-desktop/cosmic-comp/commit/46b79a0ca9e402c6c115eae5f84309f4e108fc53))
+* **shell:** reveal the integrated header over a fullscreen window ([53cd612](https://github.com/kora-desktop/cosmic-comp/commit/53cd6129b53b1a483c910e6697fd57ccfd83bc16))
+* **shell:** reverse a cut-off minimize from where the window is ([edbebcc](https://github.com/kora-desktop/cosmic-comp/commit/edbebcc379f1b258da757cf6d6051e5a3e7efee2))
+* **shell:** slide an auto-hidden panel out slower than in ([12d04a1](https://github.com/kora-desktop/cosmic-comp/commit/12d04a1dafb59af4036079f0570ae6d6c224665f))
+* **shell:** slide the auto-hidden bar in on slow and out on slower ([c59d628](https://github.com/kora-desktop/cosmic-comp/commit/c59d6286f2b2e5211f06d5ca70cbe30359b8243b))
+* **shell:** start the next leg of an onward slide on the frame it arrives ([edfbf17](https://github.com/kora-desktop/cosmic-comp/commit/edfbf179c8d165f984e7d73eb14db643d5db75a7))
+* **shell:** turn a desktop slide around where it is ([2cd2535](https://github.com/kora-desktop/cosmic-comp/commit/2cd2535c4ebde92b0893e68ab940ad687c18c29c))
+* **stream:** keep a stream output black until its game draws ([d10ff3d](https://github.com/kora-desktop/cosmic-comp/commit/d10ff3d76b7a5c15269898490ae2df77ff776efc))
+* **stream:** resize a game that stays open after its stream ([4009b1b](https://github.com/kora-desktop/cosmic-comp/commit/4009b1b12e3cd1429cacb2fb0f0f0b638fdd09e7))
+* **tiling:** don't panic when focusing in with an empty focus stack ([8718e34](https://github.com/kora-desktop/cosmic-comp/commit/8718e34feb213517427edaa01054ceebc2b804b7))
+* **toplevel-management:** ignore requests on a handle with no window ([64ffab5](https://github.com/kora-desktop/cosmic-comp/commit/64ffab53d3be8571d2c49ecf9d3de2b0f0f1e8aa))
+
+
+### Features
+
+* **shell:** open and close app windows with motion and an effect ([382982d](https://github.com/kora-desktop/cosmic-comp/commit/382982d5a2bdc71802a080b1ca8bea41d77c142e))
+* **stream:** tell the stream's owner when its game has drawn ([5d2bdaf](https://github.com/kora-desktop/cosmic-comp/commit/5d2bdaf541a6748be7ba42c63e7b1db0acea6c6f))
+
+
+### Performance Improvements
+
+* **kms:** start a stream without waking an idle GPU ([5a392cc](https://github.com/kora-desktop/cosmic-comp/commit/5a392ccb94ccf14a29ade1f9b4f8c9f4bfd6913e))
+
 # [2.10.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.9.0...v2.10.0) (2026-12-07)
 
 
