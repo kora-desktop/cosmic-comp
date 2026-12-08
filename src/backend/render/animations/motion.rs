@@ -165,6 +165,15 @@ impl Motion {
     }
 
     /// Eased panel slide/resize factor at progress `t` (design `--ease-out-expo`).
+    /// How long a panel travels; reduced motion puts it in place at once.
+    pub fn panel_travel(&self) -> Duration {
+        if self.reduced {
+            Duration::ZERO
+        } else {
+            self.panel_slide
+        }
+    }
+
     pub fn panel_ease(&self, t: f32) -> f32 {
         cubic_bezier_cp(t, self.panel_ease_cp)
     }

@@ -145,14 +145,16 @@ impl SlideVisibility {
                 *self = Self::SlidingOut {
                     start: Instant::now(),
                     from_factor: 0.0,
-                    duration: motion.panel_slide,
+                    duration: motion.panel_travel(),
                     motion,
                 };
             }
             Self::SlidingIn { .. } => {
                 // Reverse from current position; remaining distance is 1 - current.
                 let current = self.factor();
-                let duration = motion.panel_slide.mul_f32((1.0 - current).clamp(0.0, 1.0));
+                let duration = motion
+                    .panel_travel()
+                    .mul_f32((1.0 - current).clamp(0.0, 1.0));
                 *self = Self::SlidingOut {
                     start: Instant::now(),
                     from_factor: current,
@@ -171,14 +173,14 @@ impl SlideVisibility {
                 *self = Self::SlidingIn {
                     start: Instant::now(),
                     from_factor: 1.0,
-                    duration: motion.panel_slide,
+                    duration: motion.panel_travel(),
                     motion,
                 };
             }
             Self::SlidingOut { .. } => {
                 // Reverse from current position; remaining distance is the current factor.
                 let current = self.factor();
-                let duration = motion.panel_slide.mul_f32(current.clamp(0.0, 1.0));
+                let duration = motion.panel_travel().mul_f32(current.clamp(0.0, 1.0));
                 *self = Self::SlidingIn {
                     start: Instant::now(),
                     from_factor: current,
@@ -299,4 +301,22 @@ impl LayerSlide {
 /// A zero duration yields 1.0 (animation instantly complete).
 fn progress_clamped(start: Instant, duration: Duration) -> f32 {
     (start.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reduced_motion_puts_the_panel_in_place() {
+        let mut motion = crate::comp_theme::CompTheme::default().motion;
+        motion.reduced = true;
+        let mut visibility = SlideVisibility::Visible;
+        visibility.start_hide(motion);
+        assert!((visibility.factor() - 1.0).abs() < 1e-4);
+        assert_eq!(visibility.update(), Some(false));
+        visibility.start_show(motion);
+        assert!(visibility.factor().abs() < 1e-4);
+        assert_eq!(visibility.update(), Some(true));
+    }
 }

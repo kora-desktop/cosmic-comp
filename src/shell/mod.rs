@@ -1027,6 +1027,14 @@ impl WorkspaceDelta {
         )
     }
 
+    /// Whether the switch moves desktops sideways rather than fading.
+    pub fn slides(&self) -> bool {
+        matches!(
+            self,
+            WorkspaceDelta::Shortcut(_) | WorkspaceDelta::GestureEnd { .. }
+        )
+    }
+
     /// Whether the desktop being left is drawn over the one being shown.
     pub fn outgoing_on_top(&self) -> bool {
         matches!(
@@ -2011,11 +2019,12 @@ impl WorkspaceSet {
             return Err(InvalidWorkspaceIndex);
         }
 
-        // Animate if workspaces overview isn't open
+        // Animate if workspaces overview isn't open; reduced motion cuts a slide.
         let layer_map = layer_map_for_output(&self.output);
         let animate = !layer_map
             .layers()
-            .any(|l| l.namespace() == WORKSPACE_OVERVIEW_NAMESPACE);
+            .any(|l| l.namespace() == WORKSPACE_OVERVIEW_NAMESPACE)
+            && !(self.theme.reduced_motion && workspace_delta.slides());
 
         if self.active != idx {
             let old_active = self.active;
@@ -7615,8 +7624,9 @@ impl Shell {
         self.auto_hide_surfaces
             .retain(|s| s.surface.upgrade().is_ok());
 
+        let reduced = self.theme.reduced_motion;
         for surface in &mut self.auto_hide_surfaces {
-            if let Some(visible) = surface.visibility.update() {
+            if let Some(visible) = surface.visibility.update_with(reduced) {
                 // State transition completed — send visibility_changed event.
                 if let Ok(wl_surface) = surface.surface.upgrade() {
                     crate::wayland::protocols::layer_auto_hide::send_auto_hide_visibility(

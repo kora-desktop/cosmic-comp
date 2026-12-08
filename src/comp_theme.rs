@@ -95,13 +95,13 @@ impl CompTheme {
         }
     }
 
-    /// Space around a maximized window, in logical px.
     /// Carry the person's reduced-motion choice into the motion tokens too.
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
         self.motion.reduced = reduced;
     }
 
+    /// Space around a maximized window, in logical px.
     pub fn maximized_inset(&self) -> i32 {
         self.maximized_padding
             .resolve(self.window_inset().round() as i32)
