@@ -6974,8 +6974,7 @@ impl Shell {
         let mut entry = auto_hide::AutoHideSurface::new(surface, edge, mode);
 
         // Decide the initial visibility:
-        // - "Always" mode: start hidden unless the workspace has no visible
-        //   windows (so the dock stays visible on an empty desktop).
+        // - "Always" mode: start hidden, windows or not.
         // - "OnMaximize" mode: start hidden if maximized/fullscreen windows exist.
         // - "OnFullscreen" mode: maximized desktop windows do not trigger hiding.
         // - Output not resolved yet: the surface registered for auto-hide before
@@ -6990,7 +6989,6 @@ impl Shell {
         let mapped = output.is_some();
         let should_hide = match output {
             Some(output) => mode.should_hide(
-                self.output_has_visible_windows(&output),
                 self.output_has_maximized_or_fullscreen(&output),
                 self.output_has_focused_fullscreen(&output),
             ),
@@ -7071,14 +7069,13 @@ impl Shell {
     /// Whether a reveal waits at `edge` of `output` around `along`: a surface
     /// that auto-hides there now, or at the top the fullscreen window's Halo.
     pub fn reveal_armed(&self, output: &Output, edge: edge_reveal::Edge, along: f64) -> bool {
-        let (windows, maximized, fullscreen) = (
-            self.output_has_visible_windows(output),
+        let (maximized, fullscreen) = (
             self.output_has_maximized_or_fullscreen(output),
             self.output_has_focused_fullscreen(output),
         );
         let surface = self.auto_hide_surfaces.iter().any(|surface| {
             surface.edge.reveal_edge() == edge
-                && surface.mode.should_hide(windows, maximized, fullscreen)
+                && surface.mode.should_hide(maximized, fullscreen)
                 && self.auto_hide_zone_spans(surface, output, along)
         });
         surface || (edge == edge_reveal::Edge::Top && self.halo_reveal_armed(output, along))
@@ -7403,10 +7400,7 @@ impl Shell {
 
             match surface.mode {
                 auto_hide::AutoHideMode::Always | auto_hide::AutoHideMode::OnFullscreen => {
-                    let should_hide =
-                        surface
-                            .mode
-                            .should_hide(has_windows, has_max, has_fullscreen);
+                    let should_hide = surface.mode.should_hide(has_max, has_fullscreen);
                     let held = surface.held();
                     surface.visibility.follow_output(should_hide, held);
                     tracing::debug!(
@@ -7418,10 +7412,7 @@ impl Shell {
                     );
                 }
                 auto_hide::AutoHideMode::OnMaximize => {
-                    if surface
-                        .mode
-                        .should_hide(has_windows, has_max, has_fullscreen)
-                    {
+                    if surface.mode.should_hide(has_max, has_fullscreen) {
                         // Hide for this mode's window state, after the cursor leaves.
                         if !surface.held() {
                             surface.visibility.start_hide(false);
@@ -7477,16 +7468,6 @@ impl Shell {
             })
             .collect();
 
-        let outputs_has_windows: Vec<(Output, bool)> = self
-            .workspaces()
-            .sets
-            .keys()
-            .map(|output| {
-                let has_win = self.output_has_visible_windows(output);
-                (output.clone(), has_win)
-            })
-            .collect();
-
         // Pre-compute surface-to-output mapping.
         let surface_outputs: Vec<(ObjectId, Option<Output>)> = self
             .auto_hide_surfaces
@@ -7531,14 +7512,7 @@ impl Shell {
                 .find(|(id, _)| id == obj_id)
                 .and_then(|(_, o)| o.as_ref());
             match mode {
-                auto_hide::AutoHideMode::Always => output
-                    .and_then(|o| {
-                        outputs_has_windows
-                            .iter()
-                            .find(|(out, _)| out == o)
-                            .map(|(_, has)| *has)
-                    })
-                    .unwrap_or(false),
+                auto_hide::AutoHideMode::Always => true,
                 auto_hide::AutoHideMode::OnMaximize => output
                     .and_then(|o| {
                         outputs_maximized

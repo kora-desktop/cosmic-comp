@@ -216,7 +216,7 @@ pub fn pointer_in_reveal<K>(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoHideMode {
-    /// Always hide when cursor leaves the surface.
+    /// Hide whenever the pointer leaves, on an empty desktop too.
     Always,
     /// Only hide when maximized/fullscreen windows exist on the same output.
     OnMaximize,
@@ -225,9 +225,9 @@ pub enum AutoHideMode {
 }
 
 impl AutoHideMode {
-    pub fn should_hide(self, has_windows: bool, has_maximized: bool, has_fullscreen: bool) -> bool {
+    pub fn should_hide(self, has_maximized: bool, has_fullscreen: bool) -> bool {
         match self {
-            Self::Always => has_windows,
+            Self::Always => true,
             Self::OnMaximize => has_maximized,
             Self::OnFullscreen => has_fullscreen,
         }
@@ -576,24 +576,22 @@ mod tests {
 
     #[test]
     fn fullscreen_mode_leaves_normal_and_maximized_desktops_visible() {
-        for (windows, maximized, fullscreen) in [
+        for (_windows, maximized, fullscreen) in [
             (false, false, false),
             (true, false, false),
             (true, true, false),
             (true, true, true),
         ] {
             assert_eq!(
-                AutoHideMode::OnFullscreen.should_hide(windows, maximized, fullscreen),
+                AutoHideMode::OnFullscreen.should_hide(maximized, fullscreen),
                 fullscreen
             );
             assert_eq!(
-                AutoHideMode::OnMaximize.should_hide(windows, maximized, fullscreen),
+                AutoHideMode::OnMaximize.should_hide(maximized, fullscreen),
                 maximized
             );
-            assert_eq!(
-                AutoHideMode::Always.should_hide(windows, maximized, fullscreen),
-                windows
-            );
+            // A taskbar set to hide automatically hides on an empty desktop too.
+            assert!(AutoHideMode::Always.should_hide(maximized, fullscreen));
         }
         assert_eq!(AutoHideMode::from_protocol(2), AutoHideMode::OnFullscreen);
         assert_eq!(
@@ -620,9 +618,9 @@ mod tests {
     fn a_window_raised_over_the_fullscreen_one_brings_the_panel_back() {
         assert!(!owns(false, false, false, false, false));
         let holds = owns(false, false, false, false, false);
-        assert!(!AutoHideMode::OnFullscreen.should_hide(true, true, holds));
+        assert!(!AutoHideMode::OnFullscreen.should_hide(true, holds));
         assert!(
-            AutoHideMode::OnMaximize.should_hide(true, true, holds),
+            AutoHideMode::OnMaximize.should_hide(true, holds),
             "a maximized window still hides an OnMaximize panel"
         );
     }
@@ -632,11 +630,9 @@ mod tests {
     #[test]
     fn a_fullscreen_window_on_top_holds_the_screen_without_the_keyboard() {
         assert!(owns(false, true, false, false, false));
-        assert!(AutoHideMode::OnFullscreen.should_hide(
-            true,
-            true,
-            owns(false, true, false, false, false)
-        ));
+        assert!(
+            AutoHideMode::OnFullscreen.should_hide(true, owns(false, true, false, false, false))
+        );
         assert!(owns(true, true, false, false, false));
     }
 
