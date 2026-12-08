@@ -1,11 +1,11 @@
 use cosmic_settings_config::shortcuts;
 use smithay::{
-    backend::input::{KeyState, Keycode},
+    backend::input::{InputTime, KeyState, Keycode},
     input::{
         Seat, SeatHandler,
         keyboard::{
             GrabStartData as KeyboardGrabStartData, KeyboardGrab, KeyboardInnerHandle,
-            ModifiersState,
+            KeysymHandle, ModifiersState,
         },
     },
     utils::Serial,
@@ -37,7 +37,7 @@ impl KeyboardGrab<State> for SwapWindowGrab {
         state: KeyState,
         modifiers: Option<ModifiersState>,
         serial: Serial,
-        time: u32,
+        time: InputTime,
     ) {
         if !matches!(&data.common.shell.read().overview_mode.active_trigger(), Some(Trigger::KeyboardSwap(_, d)) if d == &self.desc)
         {
@@ -49,7 +49,8 @@ impl KeyboardGrab<State> for SwapWindowGrab {
             return;
         }
 
-        let syms = handle.keysym_handle(keycode).raw_syms();
+        let xkb = handle.xkb();
+        let syms = KeysymHandle::new(&xkb, keycode).raw_syms();
         let focus_bindings = &data
             .common
             .config
@@ -81,7 +82,7 @@ impl KeyboardGrab<State> for SwapWindowGrab {
                     .map(cosmic_modifiers_from_smithay)
                     .unwrap_or_default(),
                 keycode: None,
-                key: Some(handle.keysym_handle(keycode).modified_sym()),
+                key: Some(KeysymHandle::new(&xkb, keycode).modified_sym()),
                 description: None,
             },
             None,

@@ -68,15 +68,8 @@ where
         let view = elem.view();
 
         let transform = elem.transform();
-        // transform.matrix() is a cgmath Matrix3; upstream moved this file to glam,
-        // so take the 2x3 affine part across explicitly.
-        let m = transform.matrix();
         let transform_matrix = Affine2::from_translation(Vec2::new(0.5, 0.5))
-            * Affine2::from_cols(
-                Vec2::new(m.x.x, m.x.y),
-                Vec2::new(m.y.x, m.y.y),
-                Vec2::new(m.z.x, m.z.y),
-            )
+            * transform.matrix()
             * Affine2::from_translation(-Vec2::new(0.5, 0.5));
 
         let geo_scale = {

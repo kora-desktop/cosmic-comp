@@ -179,7 +179,7 @@ pub fn sync(state: &mut State, seat: &Seat<State>) {
             &MotionEvent {
                 location: inside.as_logical(),
                 serial: SERIAL_COUNTER.next_serial(),
-                time: state.common.clock.now().as_millis(),
+                time: smithay::backend::input::InputTime::now(),
             },
         );
         pointer.frame(state);

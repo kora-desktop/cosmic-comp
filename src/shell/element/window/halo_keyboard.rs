@@ -214,9 +214,10 @@ impl KeyboardGrab<State> for HaloKeyboardGrab {
         state: KeyState,
         modifiers: Option<ModifiersState>,
         serial: Serial,
-        time: u32,
+        time: smithay::backend::input::InputTime,
     ) {
-        let sym = handle.keysym_handle(keycode).modified_sym();
+        let sym =
+            smithay::input::keyboard::KeysymHandle::new(&handle.xkb(), keycode).modified_sym();
         let key = halo_key(sym);
         // Modifiers and releases reach the app, so it never sees a key stuck down.
         if state != KeyState::Pressed || (key.is_none() && is_modifier(sym)) {

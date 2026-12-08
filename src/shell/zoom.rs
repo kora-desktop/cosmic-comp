@@ -18,7 +18,7 @@ const SUBTRACT_LINE: &[u8] = icetron_p::icetron_themes::icons::MINUS.bytes;
 use icetron_p::prelude::{ButtonIconSize, ButtonIconType, IconButton, Source, styled_text};
 use keyframe::{ease, functions::Linear};
 use smithay::{
-    backend::renderer::ImportMem,
+    backend::{input::InputTime, renderer::ImportMem},
     desktop::space::SpaceElement,
     input::{
         Seat,
@@ -1139,7 +1139,7 @@ impl PointerTarget<State> for ZoomFocusTarget {
         }
     }
 
-    fn leave(&self, seat: &Seat<State>, data: &mut State, serial: Serial, time: u32) {
+    fn leave(&self, seat: &Seat<State>, data: &mut State, serial: Serial, time: InputTime) {
         match self {
             ZoomFocusTarget::Main(elem) => PointerTarget::leave(elem, seat, data, serial, time),
             ZoomFocusTarget::Menu(elem) => PointerTarget::leave(elem, seat, data, serial, time),

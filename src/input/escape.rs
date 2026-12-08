@@ -50,6 +50,8 @@ mod tests {
     }
 
     // A surface's touch focus needs one; these tests never have a client or a surface.
+    impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for Compositor {}
+
     impl CompositorHandler for Compositor {
         fn compositor_state(&mut self) -> &mut CompositorState {
             unreachable!("no surfaces in these tests")
@@ -167,7 +169,7 @@ mod tests {
     fn left(state: ButtonState) -> ButtonEvent {
         ButtonEvent {
             serial: SERIAL_COUNTER.next_serial(),
-            time: 0,
+            time: smithay::backend::input::InputTime::from_millis(0),
             button: 0x110,
             state,
         }

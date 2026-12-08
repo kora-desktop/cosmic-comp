@@ -36,7 +36,7 @@ impl HeldByWindow {
         state: KeyState,
         modifiers: Option<ModifiersState>,
         serial: Serial,
-        time: u32,
+        time: smithay::backend::input::InputTime,
     ) {
         if state == KeyState::Released && self.0.remove(&keycode) {
             handle.input(data, keycode, state, modifiers, serial, time);
@@ -95,7 +95,7 @@ mod tests {
             key: KeysymHandle<'_>,
             state: KeyState,
             _: Serial,
-            _: u32,
+            _: smithay::backend::input::InputTime,
         ) {
             self.0.lock().unwrap().push((key.raw_code().raw(), state));
         }
@@ -125,6 +125,8 @@ mod tests {
     }
 
     // A surface's touch focus needs one; these tests never have a client or a surface.
+    impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for Compositor {}
+
     impl CompositorHandler for Compositor {
         fn compositor_state(&mut self) -> &mut CompositorState {
             unreachable!("no surfaces in these tests")
@@ -150,7 +152,7 @@ mod tests {
             state: KeyState,
             modifiers: Option<ModifiersState>,
             serial: Serial,
-            time: u32,
+            time: smithay::backend::input::InputTime,
         ) {
             self.held
                 .release(data, handle, keycode, state, modifiers, serial, time);
@@ -185,7 +187,7 @@ mod tests {
             code.into(),
             state,
             SERIAL_COUNTER.next_serial(),
-            0,
+            smithay::backend::input::InputTime::from_millis(0),
             |_, _, _| FilterResult::Forward,
         );
     }

@@ -79,18 +79,6 @@ impl SeatHandler for State {
         }
     }
 
-    fn virtual_keyboard_request(
-        &mut self,
-        client: &smithay::reexports::wayland_server::Client,
-        request: smithay::wayland::pending::Pending<Self>,
-    ) {
-        use crate::display_grants::{Class, Held, ask_of, request as held};
-        let ask = ask_of(Class::Input, request.effect());
-        // A keymap waits behind held keys under the keys' question.
-        let ask = (ask.0, true);
-        held(self, client, ask, Held::Request(request));
-    }
-
     fn led_state_changed(&mut self, seat: &smithay::input::Seat<Self>, led_state: LedState) {
         let userdata = seat.user_data();
         let devices = userdata.get::<Devices>().unwrap();

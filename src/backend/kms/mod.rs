@@ -212,14 +212,16 @@ pub fn init_backend(
 fn traced_input(event: &InputEvent<LibinputInputBackend>) -> (&'static str, Option<u64>) {
     use smithay::backend::input::Event;
     match event {
-        InputEvent::PointerMotion { event } => ("pointer-motion", Some(event.time())),
-        InputEvent::PointerMotionAbsolute { event } => ("pointer-motion", Some(event.time())),
-        InputEvent::PointerButton { event } => ("pointer-button", Some(event.time())),
-        InputEvent::PointerAxis { event } => ("pointer-axis", Some(event.time())),
-        InputEvent::Keyboard { event } => ("key", Some(event.time())),
-        InputEvent::TouchDown { event } => ("touch", Some(event.time())),
-        InputEvent::TouchMotion { event } => ("touch", Some(event.time())),
-        InputEvent::TouchUp { event } => ("touch", Some(event.time())),
+        InputEvent::PointerMotion { event } => ("pointer-motion", Some(event.time().micros())),
+        InputEvent::PointerMotionAbsolute { event } => {
+            ("pointer-motion", Some(event.time().micros()))
+        }
+        InputEvent::PointerButton { event } => ("pointer-button", Some(event.time().micros())),
+        InputEvent::PointerAxis { event } => ("pointer-axis", Some(event.time().micros())),
+        InputEvent::Keyboard { event } => ("key", Some(event.time().micros())),
+        InputEvent::TouchDown { event } => ("touch", Some(event.time().micros())),
+        InputEvent::TouchMotion { event } => ("touch", Some(event.time().micros())),
+        InputEvent::TouchUp { event } => ("touch", Some(event.time().micros())),
         _ => ("other", None),
     }
 }
@@ -323,7 +325,7 @@ fn capture_frozen_frame(
     };
     let (w, h) = p.size();
     let mut b = Dmabuf::builder((w as i32, h as i32), format, modifier, DmabufFlags::empty());
-    b.add_plane(dfd, 0, p.offsets()[0], p.pitches()[0]);
+    b.add_plane(dfd, p.offsets()[0], p.pitches()[0]);
     let dmabuf = b.build();
     if dmabuf.is_some() {
         debug!(size = ?p.size(), src_format = ?p.pixel_format(), import_format = ?format, "adopt: captured frozen frame for handoff backdrop");
@@ -886,9 +888,9 @@ fn default_dmabuf_feedback(
     others: impl IntoIterator<Item = (libc::dev_t, FormatSet)>,
 ) -> DmabufFeedback {
     let mut feedback = DmabufFeedbackBuilder::new(primary, primary_formats.clone())
-        .add_preference_tranche(primary, Some(TrancheFlags::Sampling), primary_formats);
+        .add_preference_tranche(primary, TrancheFlags::Sampling, primary_formats, 3..=6);
     for (device, formats) in others {
-        feedback = feedback.add_preference_tranche(device, Some(TrancheFlags::Sampling), formats);
+        feedback = feedback.add_preference_tranche(device, TrancheFlags::Sampling, formats, 3..=6);
     }
     feedback.build().unwrap()
 }
