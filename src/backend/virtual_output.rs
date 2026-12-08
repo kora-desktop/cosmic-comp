@@ -502,6 +502,8 @@ struct VirtualOutput {
     changes: Changes,
     /// The unit of the game placed here, until a picture shows it.
     awaited_game: Option<String>,
+    /// A picture has shown the game; until then the pictures are black.
+    game_shown: bool,
     deadline: Duration,
     /// A commit drew since the last tick, so the tick leaves the capture for the next commit.
     drew_on_commit: bool,
@@ -778,6 +780,7 @@ impl State {
             callbacks: 0,
             changes: Changes::default(),
             awaited_game: None,
+            game_shown: false,
             deadline,
             drew_on_commit: false,
             sequence: 0,
@@ -1156,8 +1159,13 @@ where
     WorkspaceRenderElement<R>: RenderElement<R>,
 {
     let output = &virt.output;
+    let game_drawn = (virt.awaited_game.as_deref())
+        .is_some_and(|unit| common.shell.read().unit_shows_on(unit, output));
+    let showing = shows_game(virt.game_shown, game_drawn);
     // Everything it shows is a capture, so surfaces left out of captures never are.
-    let elements = {
+    let elements = if !showing {
+        Ok(Vec::new())
+    } else {
         let _capture = CapturePass::begin();
         output_elements(
             None,
@@ -1223,15 +1231,24 @@ where
         virt.changes.on_sent(now);
     }
     virt.timings.draw_done(&common.clock);
+    if showing && !virt.game_shown {
+        info!(name = %output.name(), "the stream output shows its game, black before");
+        virt.game_shown = true;
+    }
     if let Some(presented) = first_presented
-        && let Some(unit) = virt.awaited_game.as_deref()
-        && common.shell.read().unit_shows_on(unit, output)
+        && game_drawn
+        && let Some(unit) = virt.awaited_game.take()
     {
         info!(name = %output.name(), %unit, "the game is in the stream output's picture");
         crate::dbus::stream_output::game_drawn(&virt.owner, &output.name(), presented);
-        virt.awaited_game = None;
     }
     Some((states, sent))
+}
+
+/// Whether a stream output's picture shows what is on it. Until the game placed on it has drawn
+/// it is black, so a stream never starts on the box's wallpaper, shell or other windows.
+fn shows_game(shown_before: bool, game_drawn: bool) -> bool {
+    shown_before || game_drawn
 }
 
 #[cfg(test)]
@@ -1639,6 +1656,16 @@ mod tests {
         );
         assert!(!is_virtual(&screen));
         assert!(!schedule_render(&screen));
+    }
+
+    #[test]
+    fn a_stream_output_is_black_until_its_game_draws_and_shows_it_from_then_on() {
+        assert!(!shows_game(false, false), "nothing placed has drawn: black");
+        assert!(shows_game(false, true), "the game drew: its picture");
+        assert!(
+            shows_game(true, false),
+            "a later placement does not blank it again"
+        );
     }
 
     #[test]
