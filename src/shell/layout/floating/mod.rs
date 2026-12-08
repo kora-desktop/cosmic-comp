@@ -303,6 +303,23 @@ enum Animation {
 }
 
 impl Animation {
+    /// Minimize and restore are mirror images: cutting one off starts the other at the
+    /// mirrored time, so the window carries on from where it is instead of jumping.
+    fn reversal_start(
+        interrupted: Option<&Animation>,
+        restoring: bool,
+        motion: crate::backend::render::animations::motion::Motion,
+    ) -> Instant {
+        let now = Instant::now();
+        let elapsed = match interrupted {
+            Some(Animation::Minimize { start, .. }) if restoring => now.duration_since(*start),
+            Some(Animation::Unminimize { start, .. }) if !restoring => now.duration_since(*start),
+            _ => return now,
+        };
+        let left = motion.minimize.saturating_sub(elapsed);
+        now.checked_sub(left).unwrap_or(now)
+    }
+
     fn start(&self) -> &Instant {
         match self {
             Animation::Tiled { start, .. } => start,
@@ -1556,11 +1573,13 @@ impl FloatingLayout {
             .map_element(mapped.clone(), position.as_logical(), true);
         self.space.refresh();
         let target_geometry = self.space.element_geometry(&mapped).unwrap().as_local();
+        let start =
+            Animation::reversal_start(self.animations.get(&mapped), true, self.theme.motion);
 
         self.animations.insert(
             mapped,
             Animation::Unminimize {
-                start: Instant::now(),
+                start,
                 previous_geometry: from,
                 target_geometry,
             },
@@ -1588,15 +1607,16 @@ impl FloatingLayout {
         }
         // Settle before the `is_maximized` checks below — an unmaximize dropped here
         // would otherwise leave the flag set and skip the `last_geometry` save.
-        if let Some(anim) = self.animations.remove(window) {
-            Self::settle_pipelined_state(window, &anim);
+        let interrupted = self.animations.remove(window);
+        if let Some(anim) = &interrupted {
+            Self::settle_pipelined_state(window, anim);
         }
 
         if let Some(to) = to {
             self.animations.insert(
                 window.clone(),
                 Animation::Minimize {
-                    start: Instant::now(),
+                    start: Animation::reversal_start(interrupted.as_ref(), false, self.theme.motion),
                     previous_geometry: if window.is_maximized(false) {
                         let output = self.space.outputs().next().unwrap();
                         let layers = layer_map_for_output(output);
@@ -4302,6 +4322,67 @@ mod tests {
             let alpha = animation.alpha(motion);
             assert!(alpha > 0.2 && alpha < 0.8, "halfway still fading: {alpha}");
         }
+    }
+
+    #[test]
+    fn a_cut_off_minimize_or_restore_reverses_from_where_it_is() {
+        let window = Rectangle::new(at(100, 100), size(400, 300));
+        let dock = Rectangle::new(at(900, 1040), size(40, 40));
+        let output = Rectangle::from_size(Size::<i32, Logical>::from((1920, 1080)));
+        for reduced in [false, true] {
+            let mut motion = crate::comp_theme::CompTheme::default().motion;
+            motion.reduced = reduced;
+            for fraction in [0.3, 0.7] {
+                let start = Instant::now() - motion.minimize.mul_f32(fraction);
+                for restoring in [true, false] {
+                    let (first, second) = if restoring {
+                        let minimize = Animation::Minimize {
+                            start,
+                            previous_geometry: window,
+                            target_geometry: dock,
+                        };
+                        let start = Animation::reversal_start(Some(&minimize), true, motion);
+                        let restore = Animation::Unminimize {
+                            start,
+                            previous_geometry: dock,
+                            target_geometry: window,
+                        };
+                        (minimize, restore)
+                    } else {
+                        let restore = Animation::Unminimize {
+                            start,
+                            previous_geometry: dock,
+                            target_geometry: window,
+                        };
+                        let start = Animation::reversal_start(Some(&restore), false, motion);
+                        let minimize = Animation::Minimize {
+                            start,
+                            previous_geometry: window,
+                            target_geometry: dock,
+                        };
+                        (restore, minimize)
+                    };
+                    let at_cut = |a: &Animation| {
+                        let g = a.geometry(output, window, None, (0, 0), false, motion);
+                        (g, a.alpha(motion))
+                    };
+                    let ((g1, a1), (g2, a2)) = (at_cut(&first), at_cut(&second));
+                    let label = format!("reduced={reduced} at {fraction} restoring={restoring}");
+                    assert!((a1 - a2).abs() < 0.05, "{label}: opacity {a1} -> {a2}");
+                    for (p, q) in [(g1.loc.x, g2.loc.x), (g1.loc.y, g2.loc.y), (g1.size.w, g2.size.w)]
+                    {
+                        assert!((p - q).abs() <= 8, "{label}: {g1:?} -> {g2:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_minimize_with_nothing_to_reverse_starts_now() {
+        let motion = crate::comp_theme::CompTheme::default().motion;
+        let before = Instant::now();
+        assert!(Animation::reversal_start(None, true, motion) >= before);
     }
 
     /// 1920x1080 zone inset by a 48px top panel, matching a normal desktop.
