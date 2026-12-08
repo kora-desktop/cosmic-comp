@@ -6116,6 +6116,33 @@ impl Shell {
             })
     }
 
+    /// Whether `stream` shows a window of `unit`, which was placed on it, that has drawn.
+    pub fn unit_shows_on(&self, unit: &str, stream: &Output) -> bool {
+        use smithay::backend::renderer::utils;
+
+        let Some(space) = self.active_space(stream) else {
+            return false;
+        };
+        let fullscreen = space.get_fullscreen_surfaces().map(|f| f.surface.clone());
+        let mapped = space
+            .mapped()
+            .flat_map(|m| m.windows().map(|(w, _)| w).collect::<Vec<_>>());
+        let overrides = (self.stream_overrides.iter())
+            .filter(|(_, at)| at == stream)
+            .map(|(or, _)| CosmicSurface::from(or.clone()));
+        fullscreen.chain(mapped).chain(overrides).any(|window| {
+            let drawn = window.wl_surface().is_some_and(|surface| {
+                utils::with_renderer_surface_state(&surface, |state| state.buffer().is_some())
+                    .unwrap_or(false)
+            });
+            drawn
+                && window
+                    .pid()
+                    .and_then(|pid| self.stream_places.for_pid(pid))
+                    .is_some_and(|(placed, output)| placed == unit && output == stream.name())
+        })
+    }
+
     /// Whether leaving fullscreen with restore `state` lands on `stream`.
     fn restores_on(&self, state: Option<&FullscreenRestoreState>, stream: &Output) -> bool {
         let output_of = |handle: &WorkspaceHandle| {
