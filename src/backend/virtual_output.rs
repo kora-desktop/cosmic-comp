@@ -500,8 +500,8 @@ struct VirtualOutput {
     /// Counts the times frame callbacks went out; a surface gets them once each time.
     callbacks: usize,
     changes: Changes,
-    /// The unit of the game placed here, until a picture shows it.
-    awaited_game: Option<String>,
+    /// Which game the pictures wait for, and whether it has shown.
+    reveal: Reveal,
     deadline: Duration,
     /// A commit drew since the last tick, so the tick leaves the capture for the next commit.
     drew_on_commit: bool,
@@ -589,7 +589,7 @@ impl VirtualOutputs {
     /// Tell the owner of output `name` when a picture first shows a window of `unit`.
     pub fn await_game(&mut self, name: &str, unit: &str) {
         if let Some(virt) = self.outputs.iter_mut().find(|v| v.output.name() == name) {
-            virt.awaited_game = Some(unit.to_owned());
+            virt.reveal.awaited = Some(unit.to_owned());
         }
     }
 
@@ -777,7 +777,7 @@ impl State {
             late: LateFrame::default(),
             callbacks: 0,
             changes: Changes::default(),
-            awaited_game: None,
+            reveal: Reveal::default(),
             deadline,
             drew_on_commit: false,
             sequence: 0,
@@ -1156,8 +1156,14 @@ where
     WorkspaceRenderElement<R>: RenderElement<R>,
 {
     let output = &virt.output;
+    let game_drawn = (virt.reveal.awaited.as_deref())
+        .is_some_and(|unit| common.shell.read().unit_shows_on(unit, output));
+    let was_shown = virt.reveal.shown;
+    let showing = virt.reveal.showing(|_| game_drawn);
     // Everything it shows is a capture, so surfaces left out of captures never are.
-    let elements = {
+    let elements = if !showing {
+        Ok(Vec::new())
+    } else {
         let _capture = CapturePass::begin();
         output_elements(
             None,
@@ -1223,15 +1229,35 @@ where
         virt.changes.on_sent(now);
     }
     virt.timings.draw_done(&common.clock);
+    if showing && !was_shown {
+        info!(name = %output.name(), "the stream output shows its game, black before");
+    }
     if let Some(presented) = first_presented
-        && let Some(unit) = virt.awaited_game.as_deref()
-        && common.shell.read().unit_shows_on(unit, output)
+        && game_drawn
+        && let Some(unit) = virt.reveal.awaited.take()
     {
         info!(name = %output.name(), %unit, "the game is in the stream output's picture");
         crate::dbus::stream_output::game_drawn(&virt.owner, &output.name(), presented);
-        virt.awaited_game = None;
     }
     Some((states, sent))
+}
+
+/// Whether a stream output's picture shows what is on it. Until the game placed on it has drawn
+/// it is black, so a stream never starts on the box's wallpaper, shell or other windows.
+#[derive(Default)]
+struct Reveal {
+    /// The unit of the game placed here, until a picture shows it.
+    awaited: Option<String>,
+    /// A picture has shown the game; from then on the pictures are never black again.
+    shown: bool,
+}
+
+impl Reveal {
+    /// Whether this picture shows what is on the output; `drawn` says if the awaited unit has drawn.
+    fn showing(&mut self, drawn: impl Fn(&str) -> bool) -> bool {
+        self.shown |= self.awaited.as_deref().is_some_and(drawn);
+        self.shown
+    }
 }
 
 #[cfg(test)]
@@ -1639,6 +1665,32 @@ mod tests {
         );
         assert!(!is_virtual(&screen));
         assert!(!schedule_render(&screen));
+    }
+
+    #[test]
+    fn a_stream_output_is_black_until_its_game_draws_and_shows_it_from_then_on() {
+        let mut reveal = Reveal {
+            awaited: Some("game.scope".to_owned()),
+            shown: false,
+        };
+        assert!(
+            !reveal.showing(|_| false),
+            "nothing placed has drawn: black"
+        );
+        assert!(!reveal.showing(|_| false), "still black on the next draw");
+        assert!(
+            !reveal.showing(|unit| unit == "other.scope"),
+            "another unit drawing is not the game"
+        );
+        assert!(reveal.showing(|_| true), "the game drew: its picture");
+        // The draw that saw the game also took the awaited unit.
+        reveal.awaited.take();
+        assert!(
+            reveal.showing(|_| false),
+            "later draws do not blank it again"
+        );
+        let mut none = Reveal::default();
+        assert!(!none.showing(|_| true), "no game placed: black");
     }
 
     #[test]
