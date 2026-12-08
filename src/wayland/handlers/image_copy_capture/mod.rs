@@ -443,6 +443,25 @@ pub fn capture_frame(state: &mut State, session: &SessionRef, frame: Frame) {
                 return;
             };
 
+            // Constraints were sent for the mode the session started on; after a mode
+            // change, send the new ones so the client reallocates.
+            if workspace_capture_size(&output, None)
+                != smithay::backend::renderer::buffer_dimensions(&frame.buffer())
+            {
+                let Some(constraints) = constraints_for_output(&output, &mut state.backend) else {
+                    output.remove_session(session);
+                    frame.fail(CaptureFailureReason::Stopped);
+                    return;
+                };
+                session.update_constraints(constraints);
+                if let Some(data) = session.user_data().get::<SessionData>() {
+                    *data.lock().unwrap() =
+                        SessionUserData::new(OutputDamageTracker::from_output(&output));
+                }
+                frame.fail(CaptureFailureReason::BufferConstraints);
+                return;
+            }
+
             output.add_frame(session.clone(), frame);
             state.backend.schedule_render(&output);
             if let Some(name) = crate::backend::virtual_output::waiting_commit(&output) {
