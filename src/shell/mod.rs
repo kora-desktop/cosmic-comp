@@ -7031,7 +7031,10 @@ impl Shell {
                 self.auto_hide_surface_margin_rect(surface, edge),
             )
         });
-        if entry.visibility.arm(should_hide, mapped, entry.cursor_over) {
+        if entry
+            .visibility
+            .arm(should_hide, mapped, entry.cursor_over, self.theme.motion)
+        {
             crate::wayland::protocols::layer_auto_hide::send_auto_hide_visibility(surface, false);
         }
 
@@ -7184,7 +7187,7 @@ impl Shell {
         for (surface, spans) in self.auto_hide_surfaces.iter_mut().zip(spans) {
             if spans {
                 surface.touch_held = true;
-                surface.visibility.start_show(false);
+                surface.visibility.start_show(false, self.theme.motion);
             }
         }
         if edge == edge_reveal::Edge::Top
@@ -7425,7 +7428,9 @@ impl Shell {
                             .mode
                             .should_hide(has_windows, has_max, has_fullscreen);
                     let held = surface.held();
-                    surface.visibility.follow_output(should_hide, held);
+                    surface
+                        .visibility
+                        .follow_output(should_hide, held, self.theme.motion);
                     tracing::debug!(
                         surface_id = surface.surface_id,
                         has_windows,
@@ -7441,14 +7446,14 @@ impl Shell {
                     {
                         // Hide for this mode's window state, after the cursor leaves.
                         if !surface.held() {
-                            surface.visibility.start_hide(false);
+                            surface.visibility.start_hide(false, self.theme.motion);
                         } else {
                             // Cursor is on the dock; delay the hide until cursor leaves.
-                            surface.visibility.start_hide(true);
+                            surface.visibility.start_hide(true, self.theme.motion);
                         }
                     } else {
                         // No maximized/fullscreen windows — show immediately.
-                        surface.visibility.force_show();
+                        surface.visibility.force_show(self.theme.motion);
                     }
                     tracing::debug!(
                         surface_id = surface.surface_id,
@@ -7590,7 +7595,7 @@ impl Shell {
             if is_over && !was_over {
                 // Cursor entered auto-hide surface/edge zone → show.
                 surface.cursor_over = true;
-                surface.visibility.start_show(true);
+                surface.visibility.start_show(true, self.theme.motion);
                 tracing::debug!(surface_id = surface.surface_id, "auto_hide: cursor entered");
             } else if !is_over && was_over {
                 // Cursor left the surface itself, but check if it moved
@@ -7611,10 +7616,11 @@ impl Shell {
                 } else {
                     surface.cursor_over = false;
 
-                    if surface
-                        .visibility
-                        .pointer_left(should_auto_hide(surface.mode, &obj_id), surface.touch_held)
-                    {
+                    if surface.visibility.pointer_left(
+                        should_auto_hide(surface.mode, &obj_id),
+                        surface.touch_held,
+                        self.theme.motion,
+                    ) {
                         tracing::debug!(
                             surface_id = surface.surface_id,
                             "auto_hide: cursor left, starting hide"
@@ -7638,6 +7644,7 @@ impl Shell {
                         if surface.visibility.pointer_left(
                             should_auto_hide(surface.mode, &obj_id),
                             surface.touch_held,
+                            self.theme.motion,
                         ) {
                             tracing::debug!(
                                 surface_id = surface.surface_id,
@@ -7659,9 +7666,9 @@ impl Shell {
         self.auto_hide_surfaces
             .retain(|s| s.surface.upgrade().is_ok());
 
-        let reduced = self.theme.reduced_motion;
+        let motion = self.theme.motion;
         for surface in &mut self.auto_hide_surfaces {
-            if let Some(visible) = surface.visibility.update_with(reduced) {
+            if let Some(visible) = surface.visibility.update_with(motion) {
                 // State transition completed — send visibility_changed event.
                 if let Ok(wl_surface) = surface.surface.upgrade() {
                     crate::wayland::protocols::layer_auto_hide::send_auto_hide_visibility(
