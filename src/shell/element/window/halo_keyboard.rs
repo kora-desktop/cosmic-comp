@@ -68,7 +68,8 @@ impl CosmicWindow {
 
     fn halo_controls(&self) -> Vec<HaloControl> {
         self.0.with_program(|p| {
-            let theme = p.theme.lock().unwrap();
+            // The header reads the theme too, so let go of it first.
+            let theme = p.theme.lock().unwrap().clone();
             p.halo_header().theme(&theme).controls()
         })
     }
