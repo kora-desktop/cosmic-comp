@@ -2861,25 +2861,8 @@ impl Workspace {
                 .all(|f| !f.alive() || f.ended_at.is_some())
         {
             // floating surfaces
-            let floating_alpha = match &overview.0 {
-                OverviewMode::Started(_, started) => {
-                    (1.0 - (Instant::now().duration_since(*started).as_millis()
-                        / self.tiling_layer.theme.motion.animation.as_millis())
-                        as f32)
-                        .max(0.0)
-                        * 0.4
-                        + 0.6
-                }
-                OverviewMode::Ended(_, ended) => {
-                    ((Instant::now().duration_since(*ended).as_millis()
-                        / self.tiling_layer.theme.motion.animation.as_millis())
-                        as f32)
-                        * 0.4
-                        + 0.6
-                }
-                OverviewMode::Active(_) => 0.6,
-                OverviewMode::None => 1.0,
-            } * window_alpha;
+            let floating_alpha =
+                overview.0.dim(self.tiling_layer.theme.motion.animation) * window_alpha;
 
             // MERGE: dropped our `element_filter` argument — every remaining consumer of it
             // in the floating layer was blur capture, which upstream's frosted-glass
@@ -3067,26 +3050,7 @@ impl Workspace {
                 .all(|f| !f.alive() || f.ended_at.is_some())
         {
             // floating surfaces
-            let alpha = window_alpha
-                * match &overview.0 {
-                    OverviewMode::Started(_, started) => {
-                        (1.0 - (Instant::now().duration_since(*started).as_millis()
-                            / self.tiling_layer.theme.motion.animation.as_millis())
-                            as f32)
-                            .max(0.0)
-                            * 0.4
-                            + 0.6
-                    }
-                    OverviewMode::Ended(_, ended) => {
-                        ((Instant::now().duration_since(*ended).as_millis()
-                            / self.tiling_layer.theme.motion.animation.as_millis())
-                            as f32)
-                            * 0.4
-                            + 0.6
-                    }
-                    OverviewMode::Active(_) => 0.6,
-                    OverviewMode::None => 1.0,
-                };
+            let alpha = window_alpha * overview.0.dim(self.tiling_layer.theme.motion.animation);
 
             if let Some(view) = game_mode_only {
                 // Under strict control the layers must NOT be asked for every

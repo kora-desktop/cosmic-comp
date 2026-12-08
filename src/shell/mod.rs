@@ -200,6 +200,24 @@ impl OverviewMode {
         }
     }
 
+    /// Brightness of the windows behind a tiling move or swap: 1.0 at rest, 0.6 while it
+    /// runs, fading between the two over `animation`.
+    pub fn dim(&self, animation: Duration) -> f32 {
+        let progress = |since: &Instant| {
+            if animation.is_zero() {
+                return 1.0;
+            }
+            (Instant::now().duration_since(*since).as_secs_f32() / animation.as_secs_f32())
+                .clamp(0.0, 1.0)
+        };
+        match self {
+            OverviewMode::Started(_, start) => 1.0 - 0.4 * progress(start),
+            OverviewMode::Active(_) => 0.6,
+            OverviewMode::Ended(_, end) => 0.6 + 0.4 * progress(end),
+            OverviewMode::None => 1.0,
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         matches!(self, OverviewMode::Started(_, _) | OverviewMode::Active(_))
     }
@@ -1123,6 +1141,9 @@ struct RealmEffect {
 #[derive(Debug)]
 pub struct WorkspaceSet {
     previously_active: Option<(usize, WorkspaceDelta)>,
+    /// A shortcut on past the desktop a shortcut slide heads to: that desktop and the
+    /// slide's start. The slide arrives there, then carries on to `active`.
+    onward: Option<(usize, Instant)>,
     pub active: usize,
     pub group: WorkspaceGroupHandle,
     tiling_enabled: bool,
@@ -2011,6 +2032,7 @@ impl WorkspaceSet {
 
         WorkspaceSet {
             previously_active: None,
+            onward: None,
             active: 0,
             group: group_handle,
             tiling_enabled,
@@ -2047,6 +2069,9 @@ impl WorkspaceSet {
             state.remove_workspace_state(&self.workspaces[idx].handle, WState::Urgent);
             state.add_workspace_state(&self.workspaces[idx].handle, WState::Active);
             let dbg_crossfade = matches!(workspace_delta, WorkspaceDelta::Crossfade(_));
+            let shown = self.shown();
+            self.onward = None;
+            let run = self.theme.motion.animation;
             self.previously_active = if animate {
                 match (self.previously_active, workspace_delta) {
                     (
@@ -2056,10 +2081,20 @@ impl WorkspaceSet {
                         // Replacement windows must keep the original outgoing scene.
                         Some((previous, delta))
                     }
-                    (cut, delta) => Some((
-                        old_active,
-                        delta.reversing(cut, idx, self.theme.motion.animation),
-                    )),
+                    // Back to the desktop the slide heads to: it just carries on.
+                    (
+                        Some((from, slide @ WorkspaceDelta::Shortcut(_))),
+                        WorkspaceDelta::Shortcut(_),
+                    ) if idx == shown => Some((from, slide)),
+                    // On past it, the same way: let the slide arrive, then go on from there.
+                    (
+                        Some((from, slide @ WorkspaceDelta::Shortcut(start))),
+                        WorkspaceDelta::Shortcut(_),
+                    ) if (from < shown) == (shown < idx) && start.elapsed() < run => {
+                        self.onward = Some((shown, start));
+                        Some((from, slide))
+                    }
+                    (cut, delta) => Some((shown, delta.reversing(cut, idx, run))),
                 }
             } else {
                 None
@@ -2097,6 +2132,14 @@ impl WorkspaceSet {
                 return Ok(true);
             }
             Ok(false)
+        }
+    }
+
+    /// The desktop a running slide brings in: the one it passes on the way, else `active`.
+    fn shown(&self) -> usize {
+        match (self.onward, self.previously_active) {
+            (Some((via, leg)), Some((_, WorkspaceDelta::Shortcut(start)))) if leg == start => via,
+            _ => self.active,
         }
     }
 
@@ -2151,16 +2194,27 @@ impl WorkspaceSet {
         self.output = new_output.clone();
     }
 
+    /// When a shortcut slide arrives, end it, or start the next leg of one going on
+    /// past it. Runs every frame: the general refresh is throttled, and a leg started
+    /// late would begin part-way through and jump.
+    fn carry_on(&mut self) {
+        let Some((_, WorkspaceDelta::Shortcut(st))) = self.previously_active else {
+            return;
+        };
+        if st.elapsed() >= self.theme.motion.animation {
+            self.previously_active = match self.onward.take() {
+                Some((via, leg)) if leg == st => {
+                    Some((via, WorkspaceDelta::Shortcut(Instant::now())))
+                }
+                _ => None,
+            };
+        }
+    }
+
     fn refresh(&mut self) {
         if let Some((_, start)) = self.previously_active {
             match start {
-                WorkspaceDelta::Shortcut(st) => {
-                    if Instant::now().duration_since(st).as_millis() as f32
-                        >= self.theme.motion.animation.as_millis() as f32
-                    {
-                        self.previously_active = None;
-                    }
-                }
+                WorkspaceDelta::Shortcut(_) => self.carry_on(),
                 WorkspaceDelta::GestureEnd { start, spring, .. } => {
                     if Instant::now().duration_since(start).as_millis()
                         > spring.duration().as_millis()
@@ -2233,6 +2287,7 @@ impl WorkspaceSet {
         self.previously_active = self
             .previously_active
             .map(|(previous, delta)| (shift(previous), delta));
+        self.onward = self.onward.map(|(via, start)| (shift(via), start));
         self.update_workspace_idxs(state);
         handle
     }
@@ -2311,6 +2366,12 @@ impl WorkspaceSet {
                 .copied()
                 .unwrap_or(false)
                 .then(|| (remap(idx), delta))
+        });
+        self.onward = self.onward.and_then(|(via, start)| {
+            kept.get(via)
+                .copied()
+                .unwrap_or(false)
+                .then(|| (remap(via), start))
         });
         let mut iter = kept.iter();
         self.workspaces.retain(|_| *iter.next().unwrap());
@@ -3343,6 +3404,27 @@ impl Workspaces {
                     &set.workspaces[set.active],
                 )
             })
+    }
+
+    /// Like [`Self::active`], with the desktop a running slide brings in as the current one.
+    pub fn shown(
+        &self,
+        output: &Output,
+    ) -> Option<(Option<(&Workspace, WorkspaceDelta)>, &Workspace)> {
+        self.set_for(output).map(|set| {
+            (
+                set.previously_active.and_then(|(idx, start)| {
+                    set.workspaces.get(idx).map(|previous| (previous, start))
+                }),
+                &set.workspaces[set.shown()],
+            )
+        })
+    }
+
+    /// Like [`Self::active_num`], for [`Self::shown`].
+    pub fn shown_num(&self, output: &Output) -> (Option<usize>, usize) {
+        let set = self.set_for(output).unwrap();
+        (set.previously_active.map(|(idx, _)| idx), set.shown())
     }
 
     /// The output's set, or the one kept while no output has one, as `active` falls back to.
@@ -6903,6 +6985,7 @@ impl Shell {
     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
         let mut clients = HashMap::new();
         for set in self.workspaces_mut().sets.values_mut() {
+            set.carry_on();
             set.sticky_layer.update_animation_state();
         }
         for workspace in self.workspaces_mut().spaces_mut() {
@@ -7040,7 +7123,10 @@ impl Shell {
                 self.auto_hide_surface_margin_rect(surface, edge),
             )
         });
-        if entry.visibility.arm(should_hide, mapped, entry.cursor_over) {
+        if entry
+            .visibility
+            .arm(should_hide, mapped, entry.cursor_over, self.theme.motion)
+        {
             crate::wayland::protocols::layer_auto_hide::send_auto_hide_visibility(surface, false);
         }
 
@@ -7192,7 +7278,7 @@ impl Shell {
         for (surface, spans) in self.auto_hide_surfaces.iter_mut().zip(spans) {
             if spans {
                 surface.touch_held = true;
-                surface.visibility.start_show(false);
+                surface.visibility.start_show(false, self.theme.motion);
             }
         }
         if edge == edge_reveal::Edge::Top
@@ -7430,7 +7516,9 @@ impl Shell {
                 auto_hide::AutoHideMode::Always | auto_hide::AutoHideMode::OnFullscreen => {
                     let should_hide = surface.mode.should_hide(has_max, has_fullscreen);
                     let held = surface.held();
-                    surface.visibility.follow_output(should_hide, held);
+                    surface
+                        .visibility
+                        .follow_output(should_hide, held, self.theme.motion);
                     tracing::debug!(
                         surface_id = surface.surface_id,
                         has_windows,
@@ -7443,14 +7531,14 @@ impl Shell {
                     if surface.mode.should_hide(has_max, has_fullscreen) {
                         // Hide for this mode's window state, after the cursor leaves.
                         if !surface.held() {
-                            surface.visibility.start_hide(false);
+                            surface.visibility.start_hide(false, self.theme.motion);
                         } else {
                             // Cursor is on the dock; delay the hide until cursor leaves.
-                            surface.visibility.start_hide(true);
+                            surface.visibility.start_hide(true, self.theme.motion);
                         }
                     } else {
                         // No maximized/fullscreen windows — show immediately.
-                        surface.visibility.force_show();
+                        surface.visibility.force_show(self.theme.motion);
                     }
                     tracing::debug!(
                         surface_id = surface.surface_id,
@@ -7575,7 +7663,7 @@ impl Shell {
             if is_over && !was_over {
                 // Cursor entered auto-hide surface/edge zone → show.
                 surface.cursor_over = true;
-                surface.visibility.start_show(true);
+                surface.visibility.start_show(true, self.theme.motion);
                 tracing::debug!(surface_id = surface.surface_id, "auto_hide: cursor entered");
             } else if !is_over && was_over {
                 // Cursor left the surface itself, but check if it moved
@@ -7596,10 +7684,11 @@ impl Shell {
                 } else {
                     surface.cursor_over = false;
 
-                    if surface
-                        .visibility
-                        .pointer_left(should_auto_hide(surface.mode, &obj_id), surface.touch_held)
-                    {
+                    if surface.visibility.pointer_left(
+                        should_auto_hide(surface.mode, &obj_id),
+                        surface.touch_held,
+                        self.theme.motion,
+                    ) {
                         tracing::debug!(
                             surface_id = surface.surface_id,
                             "auto_hide: cursor left, starting hide"
@@ -7623,6 +7712,7 @@ impl Shell {
                         if surface.visibility.pointer_left(
                             should_auto_hide(surface.mode, &obj_id),
                             surface.touch_held,
+                            self.theme.motion,
                         ) {
                             tracing::debug!(
                                 surface_id = surface.surface_id,
@@ -7644,9 +7734,9 @@ impl Shell {
         self.auto_hide_surfaces
             .retain(|s| s.surface.upgrade().is_ok());
 
-        let reduced = self.theme.reduced_motion;
+        let motion = self.theme.motion;
         for surface in &mut self.auto_hide_surfaces {
-            if let Some(visible) = surface.visibility.update_with(reduced) {
+            if let Some(visible) = surface.visibility.update_with(motion) {
                 // State transition completed — send visibility_changed event.
                 if let Ok(wl_surface) = surface.surface.upgrade() {
                     crate::wayland::protocols::layer_auto_hide::send_auto_hide_visibility(
@@ -14491,6 +14581,24 @@ fn fill_toggle_restore(
 /// holds it, or while it is being dragged there, which takes it off its desktop.
 fn machine_window_listed(held: bool, dragging: impl FnOnce() -> bool) -> bool {
     held || dragging()
+}
+
+#[cfg(test)]
+mod overview_dim_tests {
+    use super::{OverviewMode, Trigger};
+    use std::time::{Duration, Instant};
+
+    // Integer division once held the dim at full brightness, then snapped it.
+    #[test]
+    fn the_dim_fades_through_the_middle() {
+        let animation = Duration::from_millis(200);
+        let half = Instant::now() - animation / 2;
+        let started = OverviewMode::Started(Trigger::Pointer(0), half).dim(animation);
+        let ended = OverviewMode::Ended(None, half).dim(animation);
+        assert!((started - 0.8).abs() < 0.05, "{started}");
+        assert!((ended - 0.8).abs() < 0.05, "{ended}");
+        assert_eq!(OverviewMode::Ended(None, half).dim(Duration::ZERO), 1.0);
+    }
 }
 
 #[cfg(test)]
