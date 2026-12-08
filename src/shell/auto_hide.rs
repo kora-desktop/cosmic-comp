@@ -22,6 +22,8 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 use std::time::{Duration, Instant};
 
+use crate::backend::render::animations::motion::Motion;
+
 pub use super::edge_reveal::Edge;
 
 // ---------------------------------------------------------------------------
@@ -29,10 +31,6 @@ pub use super::edge_reveal::Edge;
 // animation, now driven at compositor frame rate.
 // ---------------------------------------------------------------------------
 
-/// Duration of the hide animation (slide off screen).
-pub const HIDE_DURATION: Duration = Duration::from_millis(200);
-/// Duration of the show animation (slide on screen).
-pub const SHOW_DURATION: Duration = Duration::from_millis(300);
 /// Delay before starting the hide animation after cursor leaves.
 pub const HIDE_DELAY: Duration = Duration::from_millis(500);
 /// Delay before starting the show animation after cursor enters edge zone.
@@ -287,14 +285,22 @@ pub enum AutoHideVisibility {
     Visible,
     /// Waiting before starting hide animation.
     HidePending { start: Instant },
-    /// Actively hiding (sliding off-screen).
-    SlidingOut { start: Instant, from_factor: f32 },
+    /// Actively hiding (sliding off-screen) over `duration`.
+    SlidingOut {
+        start: Instant,
+        from_factor: f32,
+        duration: Duration,
+    },
     /// Fully hidden (factor = 1.0).
     Hidden,
     /// Cursor entered edge zone; waiting before showing.
     HoverPending { start: Instant },
     /// Actively showing (sliding on-screen).
-    SlidingIn { start: Instant, from_factor: f32 },
+    SlidingIn {
+        start: Instant,
+        from_factor: f32,
+        duration: Duration,
+    },
 }
 
 impl AutoHideVisibility {
@@ -303,17 +309,21 @@ impl AutoHideVisibility {
         match self {
             Self::Visible | Self::HidePending { .. } => 0.0,
             Self::SlidingOut {
-                start, from_factor, ..
+                start,
+                from_factor,
+                duration,
             } => {
-                let t = progress_clamped(*start, HIDE_DURATION);
+                let t = progress_clamped(*start, *duration);
                 let eased = ease(EaseInOutCubic, 0.0_f32, 1.0_f32, t);
                 from_factor + (1.0 - from_factor) * eased
             }
             Self::Hidden | Self::HoverPending { .. } => 1.0,
             Self::SlidingIn {
-                start, from_factor, ..
+                start,
+                from_factor,
+                duration,
             } => {
-                let t = progress_clamped(*start, SHOW_DURATION);
+                let t = progress_clamped(*start, *duration);
                 let eased = ease_out_back(t);
                 from_factor * (1.0 - eased)
             }
@@ -327,19 +337,22 @@ impl AutoHideVisibility {
 
     /// Advance the state machine. Returns `true` if a state transition occurred
     /// (callers should send `visibility_changed` events for terminal transitions).
-    pub fn update(&mut self) -> Option<bool> {
+    pub fn update(&mut self, motion: Motion) -> Option<bool> {
         match self {
             Self::HidePending { start } => {
                 if start.elapsed() >= HIDE_DELAY {
                     *self = Self::SlidingOut {
                         start: Instant::now(),
                         from_factor: 0.0,
+                        duration: motion.panel_hide_travel(),
                     };
                 }
                 None
             }
-            Self::SlidingOut { start, .. } => {
-                if start.elapsed() >= HIDE_DURATION {
+            Self::SlidingOut {
+                start, duration, ..
+            } => {
+                if start.elapsed() >= *duration {
                     *self = Self::Hidden;
                     Some(false) // now hidden → visibility_changed(0)
                 } else {
@@ -351,12 +364,15 @@ impl AutoHideVisibility {
                     *self = Self::SlidingIn {
                         start: Instant::now(),
                         from_factor: 1.0,
+                        duration: motion.panel_travel(),
                     };
                 }
                 None
             }
-            Self::SlidingIn { start, .. } => {
-                if start.elapsed() >= SHOW_DURATION {
+            Self::SlidingIn {
+                start, duration, ..
+            } => {
+                if start.elapsed() >= *duration {
                     *self = Self::Visible;
                     Some(true) // now visible → visibility_changed(1)
                 } else {
@@ -368,9 +384,9 @@ impl AutoHideVisibility {
     }
 
     /// [`Self::update`], but reduced motion lands a slide where it is going at once.
-    pub fn update_with(&mut self, reduced: bool) -> Option<bool> {
-        let changed = self.update();
-        if !reduced || changed.is_some() {
+    pub fn update_with(&mut self, motion: Motion) -> Option<bool> {
+        let changed = self.update(motion);
+        if !motion.reduced || changed.is_some() {
             return changed;
         }
         match self {
@@ -390,7 +406,7 @@ impl AutoHideVisibility {
 
     /// Begin hiding (with optional delay). Call when maximize detected or
     /// cursor leaves the surface while maximized windows exist.
-    pub fn start_hide(&mut self, with_delay: bool) {
+    pub fn start_hide(&mut self, with_delay: bool, motion: Motion) {
         match self {
             Self::Visible => {
                 if with_delay {
@@ -401,6 +417,7 @@ impl AutoHideVisibility {
                     *self = Self::SlidingOut {
                         start: Instant::now(),
                         from_factor: 0.0,
+                        duration: motion.panel_hide_travel(),
                     };
                 }
             }
@@ -410,6 +427,7 @@ impl AutoHideVisibility {
                 *self = Self::SlidingOut {
                     start: Instant::now(),
                     from_factor: current,
+                    duration: motion.panel_hide_travel(),
                 };
             }
             Self::HoverPending { .. } => {
@@ -422,7 +440,7 @@ impl AutoHideVisibility {
 
     /// Begin showing. Call when cursor enters edge zone while hidden, or
     /// when all maximized/fullscreen windows are gone.
-    pub fn start_show(&mut self, with_delay: bool) {
+    pub fn start_show(&mut self, with_delay: bool, motion: Motion) {
         match self {
             Self::Hidden => {
                 if with_delay {
@@ -433,6 +451,7 @@ impl AutoHideVisibility {
                     *self = Self::SlidingIn {
                         start: Instant::now(),
                         from_factor: 1.0,
+                        duration: motion.panel_travel(),
                     };
                 }
             }
@@ -442,6 +461,7 @@ impl AutoHideVisibility {
                 *self = Self::SlidingIn {
                     start: Instant::now(),
                     from_factor: current,
+                    duration: motion.panel_travel(),
                 };
             }
             Self::HidePending { .. } => {
@@ -454,32 +474,32 @@ impl AutoHideVisibility {
 
     /// The output's windows changed: show once the mode stops hiding, else hide
     /// unless the pointer or a touch holds the surface.
-    pub fn follow_output(&mut self, should_hide: bool, held: bool) {
+    pub fn follow_output(&mut self, should_hide: bool, held: bool, motion: Motion) {
         if !should_hide {
-            self.force_show();
+            self.force_show(motion);
         } else if !held {
-            self.start_hide(false);
+            self.start_hide(false, motion);
         }
     }
 
     /// The pointer left the surface: hide after the delay, unless a touch holds it.
     /// Returns whether the hide started.
-    pub fn pointer_left(&mut self, should_hide: bool, touch_held: bool) -> bool {
+    pub fn pointer_left(&mut self, should_hide: bool, touch_held: bool, motion: Motion) -> bool {
         let hide = should_hide && !touch_held;
         if hide {
-            self.start_hide(true);
+            self.start_hide(true, motion);
         }
         hide
     }
 
     /// A new registration: a mapped surface slides out unless the pointer already
     /// holds it; an unmapped one snaps hidden. Returns whether it snapped.
-    pub fn arm(&mut self, should_hide: bool, mapped: bool, held: bool) -> bool {
+    pub fn arm(&mut self, should_hide: bool, mapped: bool, held: bool, motion: Motion) -> bool {
         if !should_hide || (mapped && held) {
             return false;
         }
         if mapped {
-            self.start_hide(false);
+            self.start_hide(false, motion);
             return false;
         }
         *self = Self::Hidden;
@@ -487,12 +507,13 @@ impl AutoHideVisibility {
     }
 
     /// Force immediate show (no delay). Used when un-maximize occurs.
-    pub fn force_show(&mut self) {
+    pub fn force_show(&mut self, motion: Motion) {
         match self {
             Self::Hidden | Self::HoverPending { .. } => {
                 *self = Self::SlidingIn {
                     start: Instant::now(),
                     from_factor: 1.0,
+                    duration: motion.panel_travel(),
                 };
             }
             Self::SlidingOut { .. } => {
@@ -500,6 +521,7 @@ impl AutoHideVisibility {
                 *self = Self::SlidingIn {
                     start: Instant::now(),
                     from_factor: current,
+                    duration: motion.panel_travel(),
                 };
             }
             Self::HidePending { .. } => {
@@ -592,6 +614,10 @@ fn progress_clamped(start: Instant, duration: Duration) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn m() -> Motion {
+        crate::comp_theme::CompTheme::default().motion
+    }
 
     #[test]
     fn fullscreen_mode_leaves_normal_and_maximized_desktops_visible() {
@@ -831,18 +857,18 @@ mod tests {
     #[test]
     fn a_touch_hold_keeps_a_revealed_surface_until_released() {
         let mut visibility = AutoHideVisibility::Hidden;
-        visibility.start_show(false);
-        visibility.follow_output(true, true);
+        visibility.start_show(false, m());
+        visibility.follow_output(true, true, m());
         assert!(matches!(visibility, AutoHideVisibility::SlidingIn { .. }));
-        assert!(!visibility.pointer_left(true, true));
+        assert!(!visibility.pointer_left(true, true, m()));
         assert!(matches!(visibility, AutoHideVisibility::SlidingIn { .. }));
 
-        visibility.follow_output(true, false);
+        visibility.follow_output(true, false, m());
         assert!(
             matches!(visibility, AutoHideVisibility::SlidingOut { .. }),
             "released, it hides"
         );
-        visibility.follow_output(false, false);
+        visibility.follow_output(false, false, m());
         assert!(
             matches!(visibility, AutoHideVisibility::SlidingIn { .. }),
             "a mode that stops hiding shows it"
@@ -869,19 +895,22 @@ mod tests {
         assert!(!rests(100.0, 799.0), "beside the bar");
 
         let mut held = AutoHideVisibility::Visible;
-        assert!(!held.arm(true, true, true));
+        assert!(!held.arm(true, true, true, m()));
         assert!(
             matches!(held, AutoHideVisibility::Visible),
             "the pointer holds it"
         );
         let mut free = AutoHideVisibility::Visible;
-        assert!(!free.arm(true, true, false));
+        assert!(!free.arm(true, true, false, m()));
         assert!(matches!(free, AutoHideVisibility::SlidingOut { .. }));
         let mut unmapped = AutoHideVisibility::Visible;
-        assert!(unmapped.arm(true, false, false), "startup snaps hidden");
+        assert!(
+            unmapped.arm(true, false, false, m()),
+            "startup snaps hidden"
+        );
         assert!(matches!(unmapped, AutoHideVisibility::Hidden));
         let mut shown = AutoHideVisibility::Visible;
-        assert!(!shown.arm(false, true, false));
+        assert!(!shown.arm(false, true, false, m()));
         assert!(matches!(shown, AutoHideVisibility::Visible));
     }
 
@@ -912,15 +941,15 @@ mod tests {
             "the committed zone after an unset misses the pointer"
         );
         let mut slid = AutoHideVisibility::Visible;
-        slid.arm(true, true, false);
+        slid.arm(true, true, false, m());
         assert!(matches!(slid, AutoHideVisibility::SlidingOut { .. }));
 
         let requested = zone(4);
         let held = pointer_in_reveal(edge_row, requested.as_ref(), margin);
         assert!(held, "the zone the registration asks for holds the bar");
         let mut kept = AutoHideVisibility::Visible;
-        assert!(!kept.arm(true, true, held));
-        assert_eq!(kept.update(), None);
+        assert!(!kept.arm(true, true, held, m()));
+        assert_eq!(kept.update(m()), None);
         assert!(matches!(kept, AutoHideVisibility::Visible));
         assert!(!pointer_in_reveal(
             (640.0, 400.0).into(),
@@ -933,35 +962,62 @@ mod tests {
     fn the_pointer_leaving_hides_after_the_delay() {
         let mut visibility = AutoHideVisibility::Visible;
         assert!(
-            !visibility.pointer_left(false, false),
+            !visibility.pointer_left(false, false, m()),
             "nothing to hide for"
         );
         assert!(matches!(visibility, AutoHideVisibility::Visible));
-        assert!(visibility.pointer_left(true, false));
+        assert!(visibility.pointer_left(true, false, m()));
         assert!(matches!(visibility, AutoHideVisibility::HidePending { .. }));
     }
 
     #[test]
     fn leaving_and_reentering_revealed_panel_respects_hide_delay() {
         let mut visibility = AutoHideVisibility::Visible;
-        visibility.start_hide(true);
+        visibility.start_hide(true, m());
         assert!(matches!(visibility, AutoHideVisibility::HidePending { .. }));
-        visibility.start_show(true);
+        visibility.start_show(true, m());
         assert!(matches!(visibility, AutoHideVisibility::Visible));
-        visibility.start_hide(false);
+        visibility.start_hide(false, m());
         assert!(matches!(visibility, AutoHideVisibility::SlidingOut { .. }));
-        visibility.force_show();
+        visibility.force_show(m());
         assert!(matches!(visibility, AutoHideVisibility::SlidingIn { .. }));
     }
 
     #[test]
     fn reduced_motion_lands_a_slide_at_once() {
         let mut visibility = AutoHideVisibility::Visible;
-        visibility.start_hide(false);
-        assert_eq!(visibility.update_with(true), Some(false));
+        visibility.start_hide(false, m());
+        assert_eq!(
+            visibility.update_with(Motion {
+                reduced: true,
+                ..m()
+            }),
+            Some(false)
+        );
         assert!(matches!(visibility, AutoHideVisibility::Hidden));
-        visibility.start_show(false);
-        assert_eq!(visibility.update_with(true), Some(true));
+        visibility.start_show(false, m());
+        assert_eq!(
+            visibility.update_with(Motion {
+                reduced: true,
+                ..m()
+            }),
+            Some(true)
+        );
         assert!(matches!(visibility, AutoHideVisibility::Visible));
+    }
+
+    // The design slides the bar in on `slow` and out on `slower`.
+    #[test]
+    fn the_bar_slides_in_on_slow_and_out_on_slower() {
+        let mut visibility = AutoHideVisibility::Visible;
+        visibility.start_hide(false, m());
+        assert!(
+            matches!(visibility, AutoHideVisibility::SlidingOut { duration, .. } if duration == m().panel_hide)
+        );
+        let mut visibility = AutoHideVisibility::Hidden;
+        visibility.start_show(false, m());
+        assert!(
+            matches!(visibility, AutoHideVisibility::SlidingIn { duration, .. } if duration == m().panel_slide)
+        );
     }
 }
