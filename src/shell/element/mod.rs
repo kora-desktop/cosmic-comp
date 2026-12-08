@@ -211,6 +211,8 @@ pub struct CosmicMapped {
     pub closing: Arc<AtomicBool>,
     /// A new app window that plays its open when it first maps.
     pub open_motion: Arc<AtomicBool>,
+    /// Its closing look is already kept, so a later teardown step does not keep a blank one.
+    pub close_kept: Arc<AtomicBool>,
     pub floating_tiled: Arc<Mutex<Option<TiledCorners>>>,
     //sticky
     pub previous_layer: Arc<Mutex<Option<ManagedLayer>>>,
@@ -1347,6 +1349,7 @@ impl From<CosmicWindow> for CosmicMapped {
             user_positioned: Arc::new(AtomicBool::new(false)),
             closing: Arc::new(AtomicBool::new(false)),
             open_motion: Arc::new(AtomicBool::new(false)),
+            close_kept: Arc::new(AtomicBool::new(false)),
             floating_tiled: Arc::new(Mutex::new(None)),
             previous_layer: Arc::new(Mutex::new(None)),
             #[cfg(feature = "debug")]
@@ -1367,6 +1370,7 @@ impl From<CosmicStack> for CosmicMapped {
             user_positioned: Arc::new(AtomicBool::new(false)),
             closing: Arc::new(AtomicBool::new(false)),
             open_motion: Arc::new(AtomicBool::new(false)),
+            close_kept: Arc::new(AtomicBool::new(false)),
             floating_tiled: Arc::new(Mutex::new(None)),
             previous_layer: Arc::new(Mutex::new(None)),
             #[cfg(feature = "debug")]

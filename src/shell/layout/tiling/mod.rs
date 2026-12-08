@@ -2462,10 +2462,16 @@ impl TilingLayout {
                         .collect::<Vec<_>>()
                         .into_iter()
                     {
-                        if let Data::Mapped { minimize_rect, .. } =
-                            front.0.get_mut(&node).unwrap().data_mut()
+                        if let Data::Mapped {
+                            minimize_rect,
+                            mapped,
+                            ..
+                        } = front.0.get_mut(&node).unwrap().data_mut()
                         {
                             minimize_rect.take();
+                            mapped
+                                .open_motion
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
                         }
                     }
                 }
@@ -4368,6 +4374,7 @@ impl TilingLayout {
             scanout_node,
             &shadow_layers,
             window_alpha,
+            self.theme.reduced_motion,
             push,
         );
     }
@@ -5335,6 +5342,7 @@ fn render_new_tree_popups<R>(
     scanout_node: Option<DrmNode>,
     shadow_layers: &[iced_core::Shadow],
     window_alpha: f32,
+    reduced_motion: bool,
     push: &mut dyn FnMut(CosmicMappedRenderElement<R>),
 ) where
     R: AsGlowRenderer,
@@ -5359,6 +5367,7 @@ fn render_new_tree_popups<R>(
         geometries,
         old_geometries,
         percentage,
+        !reduced_motion,
         swap_tree,
         swap_desc.as_ref(),
         |_node_id, data, geo, _original_geo, alpha, _| {
@@ -5580,6 +5589,7 @@ fn render_new_tree_windows<R>(
         geometries,
         old_geometries,
         percentage,
+        !theme.reduced_motion,
         swap_tree,
         swap_desc.as_ref(),
         |node_id, data, geo, original_geo, alpha, animating| {
@@ -5963,6 +5973,7 @@ fn render_new_tree(
     geometries: Option<HashMap<NodeId, Rectangle<i32, Local>>>,
     old_geometries: Option<HashMap<NodeId, Rectangle<i32, Local>>>,
     percentage: f32,
+    grow_new: bool,
     swap_tree: Option<&Tree<Data>>,
     swap_desc: Option<&NodeDesc>,
     mut processor: impl FnMut(NodeId, &Data, Rectangle<i32, Local>, &Rectangle<i32, Local>, f32, bool),
@@ -6015,6 +6026,7 @@ fn render_new_tree(
                     None
                 }
                 .unzip();
+            let is_new = reference_tree.is_some() && old_original_geo.is_none();
             let mut old_geo = old_original_geo.map(|original_geo| {
                 let (scale, offset) = old_scaled_geo
                     .unwrap()
@@ -6086,6 +6098,17 @@ fn render_new_tree(
                     },
                     alpha,
                     old_geo != new_geo,
+                )
+            } else if is_new
+                && grow_new
+                && percentage < 1.0
+                && matches!(data, Data::Mapped { mapped, .. } if mapped.open_motion.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                // A new app window grows into its tile in step with the tiles making room.
+                (
+                    crate::shell::window_motion::tiled_open_rect(percentage as f64, new_geo),
+                    percentage,
+                    true,
                 )
             } else {
                 (new_geo, percentage, false)

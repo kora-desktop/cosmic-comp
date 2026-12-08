@@ -199,6 +199,19 @@ pub fn close_pose(p: f64, at: Rectangle<f64, Logical>, reduced: bool) -> Pose {
     }
 }
 
+/// A new tiled window at progress `p` of the tiling layout's own animation: it grows from
+/// `OPEN_SCALE` about its tile's centre, while the layout fades it in.
+pub fn tiled_open_rect<C>(p: f64, tile: Rectangle<i32, C>) -> Rectangle<i32, C> {
+    let scale = OPEN_SCALE + (1.0 - OPEN_SCALE) * p.clamp(0.0, 1.0);
+    let size = Size::<f64, C>::from((tile.size.w as f64 * scale, tile.size.h as f64 * scale));
+    let x = tile.loc.x as f64 + (tile.size.w as f64 - size.w) / 2.0;
+    let y = tile.loc.y as f64 + (tile.size.h as f64 - size.h) / 2.0;
+    Rectangle::new(
+        Point::from((x.round() as i32, y.round() as i32)),
+        Size::from((size.w.round() as i32, size.h.round() as i32)),
+    )
+}
+
 /// The icon-sized place a launch at `point` came from.
 pub fn launch_rect(point: Point<i32, Logical>) -> Rectangle<i32, Logical> {
     Rectangle::new(
@@ -292,6 +305,65 @@ mod tests {
     }
 
     #[test]
+    fn close_keeps_the_first_frame_with_content_only() {
+        let base = Closing {
+            windows: 1,
+            has_content: true,
+            ..Default::default()
+        };
+        assert!(base.keeps());
+        // Null buffer already applied, or the surface torn down: only a shadow would be left.
+        assert!(
+            !Closing {
+                has_content: false,
+                ..base
+            }
+            .keeps()
+        );
+        // The null-buffer commit kept it; the toplevel's destruction after it must not again.
+        assert!(
+            !Closing {
+                already_kept: true,
+                ..base
+            }
+            .keeps()
+        );
+        assert!(!Closing { windows: 2, ..base }.keeps());
+        assert!(
+            !Closing {
+                fullscreen: true,
+                ..base
+            }
+            .keeps()
+        );
+        assert!(
+            !Closing {
+                minimized: true,
+                ..base
+            }
+            .keeps()
+        );
+        assert!(!Closing { game: true, ..base }.keeps());
+    }
+
+    #[test]
+    fn only_a_null_buffer_unmaps() {
+        use smithay::wayland::compositor::BufferAssignment;
+        assert!(unmaps(Some(&BufferAssignment::Removed)));
+        assert!(!unmaps(None));
+    }
+
+    #[test]
+    fn tiled_open_grows_into_its_tile() {
+        let tile = Rectangle::<i32, Logical>::new(Point::from((0, 0)), Size::from((1000, 600)));
+        let start = tiled_open_rect(0.0, tile);
+        assert_eq!(start.size, Size::from((900, 540)));
+        assert_eq!(start.loc, Point::from((50, 30)));
+        assert_eq!(tiled_open_rect(1.0, tile), tile);
+        assert_eq!(tiled_open_rect(2.0, tile), tile);
+    }
+
+    #[test]
     fn launch_rect_is_centred_on_the_click() {
         let r = launch_rect(Point::from((100, 900)));
         assert_eq!(r.loc, Point::from((76, 876)));
@@ -299,13 +371,50 @@ mod tests {
     }
 }
 
-/// Keeps how a closing window last looked, before its client takes the buffers away, and
-/// starts its exit. Fullscreen windows, games and one tab of a stack leave as they did.
+/// What decides whether a closing window keeps its last frame for an exit.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Closing {
+    /// Windows in its element; one tab of a stack leaves as it did.
+    pub windows: usize,
+    pub fullscreen: bool,
+    pub minimized: bool,
+    pub game: bool,
+    /// A buffer is still attached. Without one only the shadow would be kept.
+    pub has_content: bool,
+    /// An earlier teardown step (null buffer, surface or toplevel destroyed) kept it already.
+    pub already_kept: bool,
+}
+
+impl Closing {
+    pub fn keeps(&self) -> bool {
+        self.windows == 1
+            && !self.fullscreen
+            && !self.minimized
+            && !self.game
+            && self.has_content
+            && !self.already_kept
+    }
+}
+
+/// A commit with this buffer state takes the window's content away.
+pub fn unmaps(buffer: Option<&smithay::wayland::compositor::BufferAssignment>) -> bool {
+    matches!(
+        buffer,
+        Some(smithay::wayland::compositor::BufferAssignment::Removed)
+    )
+}
+
+/// Keeps how a closing window last looked and starts its exit. Called at each teardown step
+/// (null buffer, surface destroyed, toplevel destroyed, X11 unmap); the first with content wins.
 pub fn capture_close<S>(state: &mut crate::state::State, surface: &S)
 where
     crate::shell::CosmicSurface: PartialEq<S>,
 {
     use crate::backend::render::{RendererRef, window_effect};
+    use smithay::{
+        backend::renderer::utils::with_renderer_surface_state, wayland::seat::WaylandFocus,
+    };
+    use std::sync::atomic::Ordering;
 
     let (mapped, handle, geometry, scale) = {
         let shell = state.common.shell.read();
@@ -313,11 +422,19 @@ where
             return;
         };
         let window = mapped.active_window();
-        if mapped.windows().count() != 1
-            || mapped.is_fullscreen(false)
-            || mapped.is_minimized()
-            || (shell.game_mode.active && shell.in_game_mode_workspace(&window))
-        {
+        let closing = Closing {
+            windows: mapped.windows().count(),
+            fullscreen: mapped.is_fullscreen(false),
+            minimized: mapped.is_minimized(),
+            game: shell.game_mode.active && shell.in_game_mode_workspace(&window),
+            has_content: window
+                .wl_surface()
+                .and_then(|s| with_renderer_surface_state(&s, |s| s.buffer().is_some()))
+                .unwrap_or(false),
+            already_kept: mapped.close_kept.load(Ordering::SeqCst),
+        };
+        if !closing.keeps() {
+            tracing::debug!(?closing, "closing window leaves without its look");
             return;
         }
         let Some(workspace) = shell.space_for(&mapped) else {
@@ -350,6 +467,7 @@ where
     let Some(look) = look else {
         return;
     };
+    mapped.close_kept.store(true, Ordering::SeqCst);
     let mut shell = state.common.shell.write();
     if let Some(workspace) = shell.workspaces_mut().space_for_handle_mut(&handle) {
         workspace.floating_layer.push_exit(look, geometry);

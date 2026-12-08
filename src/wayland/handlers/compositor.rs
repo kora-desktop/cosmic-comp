@@ -214,13 +214,13 @@ impl CompositorHandler for State {
             // A window unmapping with a null buffer still shows its last frame until this
             // commit applies: keep that for its close.
             let unmapping = with_states(surface, |states| {
-                matches!(
+                crate::shell::window_motion::unmaps(
                     states
                         .cached_state
                         .get::<SurfaceAttributes>()
                         .pending()
-                        .buffer,
-                    Some(BufferAssignment::Removed)
+                        .buffer
+                        .as_ref(),
                 )
             });
             if unmapping {
@@ -309,6 +309,11 @@ impl CompositorHandler for State {
                 data.last_commit = Some(now);
             });
         });
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        // A client that quit without unmapping: its buffer is still there until this returns.
+        crate::shell::window_motion::capture_close(self, surface);
     }
 
     fn commit(&mut self, surface: &WlSurface) {
