@@ -600,21 +600,18 @@ impl State {
                         );
                     }
 
-                    ptr.relative_motion(
-                        self,
-                        under.clone(),
-                        &RelativeMotionEvent {
-                            delta: event.delta(),
-                            delta_unaccel: event.delta_unaccel(),
-                            utime: event.time(),
-                        },
-                    );
+                    let rel_event = RelativeMotionEvent {
+                        delta: event.delta(),
+                        delta_unaccel: event.delta_unaccel(),
+                        utime: event.time(),
+                    };
 
                     // Record for input-latency measurement (pointer motion is the
                     // cleanly attributable signal: it always forces a cursor redraw).
                     self.record_pointer_latency(event.time());
 
                     if pointer_locked {
+                        ptr.relative_motion(self, under, &rel_event);
                         ptr.frame(self);
                         return;
                     }
@@ -633,6 +630,7 @@ impl State {
                             .unwrap_or(false)
                             && output != current_output
                         {
+                            ptr.relative_motion(self, under, &rel_event);
                             ptr.frame(self);
                             return;
                         }
@@ -811,11 +809,14 @@ impl State {
 
                     drop(shell);
                     if pointer_confined && new_under.is_none() {
+                        ptr.relative_motion(self, under, &rel_event);
                         ptr.frame(self);
                         return;
                     }
 
                     let serial = SERIAL_COUNTER.next_serial();
+                    // Absolute motion goes first: Xwayland keeps the last valuator mode of the
+                    // frame, and Wine's raw mouse input reads deltas as positions in absolute mode.
                     ptr.motion(
                         self,
                         new_under.clone(),
@@ -825,6 +826,7 @@ impl State {
                             time: event.time_msec(),
                         },
                     );
+                    ptr.relative_motion(self, new_under.clone(), &rel_event);
                     ptr.frame(self);
                     self.overview_hover(&seat);
 
