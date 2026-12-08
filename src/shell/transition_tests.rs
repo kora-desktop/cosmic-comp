@@ -195,9 +195,10 @@ fn a_shortcut_onward_mid_slide_carries_on_from_where_it_is() {
         let arrived = Instant::now() - run.mul_f32(1.2);
         set.previously_active = Some((0, WorkspaceDelta::Shortcut(arrived)));
         set.onward = Some((1, arrived));
-        set.refresh();
+        set.carry_on();
+        // The next leg runs in full from now, however late the arrival was noticed.
         assert!(
-            matches!(set.previously_active, Some((1, WorkspaceDelta::Shortcut(s))) if s == arrived + run)
+            matches!(set.previously_active, Some((1, WorkspaceDelta::Shortcut(s))) if s.elapsed() < run / 10)
         );
         assert_eq!(set.shown(), 2);
     });

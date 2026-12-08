@@ -2194,20 +2194,27 @@ impl WorkspaceSet {
         self.output = new_output.clone();
     }
 
+    /// When a shortcut slide arrives, end it, or start the next leg of one going on
+    /// past it. Runs every frame: the general refresh is throttled, and a leg started
+    /// late would begin part-way through and jump.
+    fn carry_on(&mut self) {
+        let Some((_, WorkspaceDelta::Shortcut(st))) = self.previously_active else {
+            return;
+        };
+        if st.elapsed() >= self.theme.motion.animation {
+            self.previously_active = match self.onward.take() {
+                Some((via, leg)) if leg == st => {
+                    Some((via, WorkspaceDelta::Shortcut(Instant::now())))
+                }
+                _ => None,
+            };
+        }
+    }
+
     fn refresh(&mut self) {
         if let Some((_, start)) = self.previously_active {
             match start {
-                WorkspaceDelta::Shortcut(st) => {
-                    let run = self.theme.motion.animation;
-                    if Instant::now().duration_since(st) >= run {
-                        self.previously_active = match self.onward.take() {
-                            Some((via, leg)) if leg == st => {
-                                Some((via, WorkspaceDelta::Shortcut(st + run)))
-                            }
-                            _ => None,
-                        };
-                    }
-                }
+                WorkspaceDelta::Shortcut(_) => self.carry_on(),
                 WorkspaceDelta::GestureEnd { start, spring, .. } => {
                     if Instant::now().duration_since(start).as_millis()
                         > spring.duration().as_millis()
@@ -6978,6 +6985,7 @@ impl Shell {
     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
         let mut clients = HashMap::new();
         for set in self.workspaces_mut().sets.values_mut() {
+            set.carry_on();
             set.sticky_layer.update_animation_state();
         }
         for workspace in self.workspaces_mut().spaces_mut() {
