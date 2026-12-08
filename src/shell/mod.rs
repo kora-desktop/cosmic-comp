@@ -10281,6 +10281,9 @@ impl Shell {
             ))
         };
 
+        // Reduced motion fades the window in where it lands instead of shrinking it out of
+        // the fullscreen view: that shrink is motion, and it drew the fullscreen size first.
+        let reduced = self.theme.reduced_motion;
         if let Some(FullscreenRestoreState::Sticky { output, state, .. }) = &state {
             let moved_to = home
                 .and_then(|home| self.workspaces().space_for_handle(&home))
@@ -10297,11 +10300,12 @@ impl Shell {
                 .get_mut(&output)
                 .or(realm.backup_set.as_mut())
                 .unwrap();
+            let from = (!reduced).then(|| set.output.geometry().to_local(&set.output));
             set.sticky_layer.map_internal(
                 window.clone(),
                 at,
                 Some(state.geometry.size.as_logical()),
-                Some(set.output.geometry().to_local(&set.output)),
+                from,
             );
             return window;
         }
@@ -10356,7 +10360,7 @@ impl Shell {
                         window.clone(),
                         None,
                         None,
-                        Some(fullscreen_geometry),
+                        (!reduced).then_some(fullscreen_geometry),
                     );
                 }
             }
@@ -10374,7 +10378,7 @@ impl Shell {
                     window.clone(),
                     Some(geometry.loc),
                     Some(geometry.size.as_logical()),
-                    Some(fullscreen_geometry),
+                    (!reduced).then_some(fullscreen_geometry),
                 );
                 if was_maximized {
                     let mut state = window.maximized_state.lock().unwrap();
@@ -10384,11 +10388,17 @@ impl Shell {
                         original_snapped: was_snapped,
                     });
                     std::mem::drop(state);
-                    workspace.floating_layer.map_maximized(
-                        window.clone(),
-                        fullscreen_geometry,
-                        true,
-                    );
+                    if reduced {
+                        workspace
+                            .floating_layer
+                            .map_maximized_fade_in(window.clone(), fullscreen_geometry);
+                    } else {
+                        workspace.floating_layer.map_maximized(
+                            window.clone(),
+                            fullscreen_geometry,
+                            true,
+                        );
+                    }
                 } else if let Some(corners) = was_snapped {
                     workspace.floating_layer.snap_to_corner(&window, &corners);
                 }
