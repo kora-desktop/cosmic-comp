@@ -1036,7 +1036,7 @@ impl State {
                 kiosk_child: None,
                 theme: {
                     let mut theme = crate::comp_theme::CompTheme::from_current();
-                    theme.reduced_motion = reduced_motion;
+                    theme.set_reduced_motion(reduced_motion);
                     theme.maximized_padding = maximized_padding;
                     theme
                 },

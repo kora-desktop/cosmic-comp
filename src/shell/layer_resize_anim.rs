@@ -60,8 +60,11 @@ impl LayerResizeAnim {
 
     /// Eased progress `t ∈ [0,1]` over `motion.panel_slide`.
     pub fn factor(&self) -> f32 {
-        let progress = (self.start.elapsed().as_secs_f32() / self.motion.panel_slide.as_secs_f32())
-            .clamp(0.0, 1.0);
+        let travel = self.motion.panel_travel();
+        if travel.is_zero() {
+            return 1.0;
+        }
+        let progress = (self.start.elapsed().as_secs_f32() / travel.as_secs_f32()).clamp(0.0, 1.0);
         self.motion.panel_ease(progress)
     }
 
@@ -73,6 +76,6 @@ impl LayerResizeAnim {
 
     /// True while the animation is still running.
     pub fn is_animating(&self) -> bool {
-        self.start.elapsed() < self.motion.panel_slide
+        self.start.elapsed() < self.motion.panel_travel()
     }
 }

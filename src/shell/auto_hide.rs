@@ -367,6 +367,25 @@ impl AutoHideVisibility {
         }
     }
 
+    /// [`Self::update`], but reduced motion lands a slide where it is going at once.
+    pub fn update_with(&mut self, reduced: bool) -> Option<bool> {
+        let changed = self.update();
+        if !reduced || changed.is_some() {
+            return changed;
+        }
+        match self {
+            Self::SlidingOut { .. } => {
+                *self = Self::Hidden;
+                Some(false)
+            }
+            Self::SlidingIn { .. } => {
+                *self = Self::Visible;
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
     // -- State transition helpers --
 
     /// Begin hiding (with optional delay). Call when maximize detected or
@@ -929,5 +948,16 @@ mod tests {
         assert!(matches!(visibility, AutoHideVisibility::SlidingOut { .. }));
         visibility.force_show();
         assert!(matches!(visibility, AutoHideVisibility::SlidingIn { .. }));
+    }
+
+    #[test]
+    fn reduced_motion_lands_a_slide_at_once() {
+        let mut visibility = AutoHideVisibility::Visible;
+        visibility.start_hide(false);
+        assert_eq!(visibility.update_with(true), Some(false));
+        assert!(matches!(visibility, AutoHideVisibility::Hidden));
+        visibility.start_show(false);
+        assert_eq!(visibility.update_with(true), Some(true));
+        assert!(matches!(visibility, AutoHideVisibility::Visible));
     }
 }

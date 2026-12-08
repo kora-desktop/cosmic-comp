@@ -102,6 +102,8 @@ pub struct Motion {
     /// A floating window the user closes fading out where it was.
     pub close_spring: SpringParams,
     pub surfaces: SurfaceMotions,
+    /// The person asked for less motion: set with the theme's `reduced_motion`.
+    pub reduced: bool,
 }
 
 /// The theme's motion per surface role; `None` is FadeRise.
@@ -158,10 +160,20 @@ impl Motion {
             summon_spring: spring_params(theme.spring_summon()),
             close_spring: spring_params(theme.spring_window_close()),
             surfaces: SurfaceMotions::from_theme(theme),
+            reduced: false,
         }
     }
 
     /// Eased panel slide/resize factor at progress `t` (design `--ease-out-expo`).
+    /// How long a panel travels; reduced motion puts it in place at once.
+    pub fn panel_travel(&self) -> Duration {
+        if self.reduced {
+            Duration::ZERO
+        } else {
+            self.panel_slide
+        }
+    }
+
     pub fn panel_ease(&self, t: f32) -> f32 {
         cubic_bezier_cp(t, self.panel_ease_cp)
     }

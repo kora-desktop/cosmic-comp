@@ -1976,7 +1976,8 @@ impl Workspace {
             previous_state: restore,
             previous_geometry,
             start_at: Some(Instant::now()),
-            fade_in_only: false,
+            // Reduced motion fades the window in instead of growing it.
+            fade_in_only: self.floating_layer.theme.reduced_motion,
             ended_at: None,
             scale_to: None,
             retained: Arc::default(),
@@ -2158,7 +2159,7 @@ impl Workspace {
         if surface.ended_at.is_some() {
             return None;
         }
-        surface.fade_in_only = false;
+        surface.fade_in_only = self.floating_layer.theme.reduced_motion;
 
         if surface.surface.alive() {
             surface.surface.output_leave(&self.output);

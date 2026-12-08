@@ -1218,7 +1218,7 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut 
                 let new = get_config::<bool>(&config, "reduced_motion");
                 if new != state.common.config.cosmic_conf.reduced_motion {
                     state.common.config.cosmic_conf.reduced_motion = new;
-                    state.common.theme.reduced_motion = new;
+                    state.common.theme.set_reduced_motion(new);
                     // Decorations copy the theme when built; push it so a
                     // breathing mark stops (or starts) now.
                     let theme = state.common.theme.clone();

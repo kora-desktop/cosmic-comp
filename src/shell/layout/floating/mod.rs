@@ -325,7 +325,12 @@ impl Animation {
                     .min(motion.minimize)
                     .as_secs_f32()
                     / motion.minimize.as_secs_f32();
-                1.0 - ((percentage - 0.5).max(0.0) * 2.0)
+                // Reduced motion has no trip to the dock to hide behind: fade the whole way.
+                if motion.reduced {
+                    1.0 - percentage
+                } else {
+                    1.0 - ((percentage - 0.5).max(0.0) * 2.0)
+                }
             }
             Animation::Unminimize { start, .. } => {
                 let percentage = Instant::now()
@@ -333,7 +338,11 @@ impl Animation {
                     .min(motion.minimize)
                     .as_secs_f32()
                     / motion.minimize.as_secs_f32();
-                (percentage * 2.0).min(1.0)
+                if motion.reduced {
+                    percentage
+                } else {
+                    (percentage * 2.0).min(1.0)
+                }
             }
             Animation::MapFadeIn { start, .. } => {
                 let percentage = Instant::now()
@@ -374,6 +383,13 @@ impl Animation {
         motion: crate::backend::render::animations::motion::Motion,
     ) -> Rectangle<i32, Local> {
         let (duration, target_rect) = match self {
+            // Reduced motion fades the window where it stands instead of flying it to the dock.
+            Animation::Minimize {
+                previous_geometry, ..
+            } if motion.reduced => return *previous_geometry,
+            Animation::Unminimize {
+                target_geometry, ..
+            } if motion.reduced => return *target_geometry,
             Animation::Minimize {
                 target_geometry, ..
             }
@@ -4260,6 +4276,33 @@ fn summon_spring(motion: crate::backend::render::animations::motion::Motion) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reduced_motion_minimizes_in_place() {
+        let mut motion = crate::comp_theme::CompTheme::default().motion;
+        motion.reduced = true;
+        let window = Rectangle::new(at(100, 100), size(400, 300));
+        let dock = Rectangle::new(at(900, 1040), size(40, 40));
+        let start = Instant::now() - motion.minimize / 2;
+        let output = Rectangle::from_size(Size::<i32, Logical>::from((1920, 1080)));
+        for animation in [
+            Animation::Minimize {
+                start,
+                previous_geometry: window,
+                target_geometry: dock,
+            },
+            Animation::Unminimize {
+                start,
+                previous_geometry: dock,
+                target_geometry: window,
+            },
+        ] {
+            let geometry = animation.geometry(output, window, None, (0, 0), false, motion);
+            assert_eq!(geometry, window);
+            let alpha = animation.alpha(motion);
+            assert!(alpha > 0.2 && alpha < 0.8, "halfway still fading: {alpha}");
+        }
+    }
 
     /// 1920x1080 zone inset by a 48px top panel, matching a normal desktop.
     fn zone() -> Rectangle<i32, Local> {

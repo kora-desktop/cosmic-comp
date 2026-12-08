@@ -158,7 +158,7 @@ fn reload_theme(state: &mut State) {
     };
 
     new_theme.workspace_accent = state.common.theme.workspace_accent;
-    new_theme.reduced_motion = state.common.theme.reduced_motion;
+    new_theme.set_reduced_motion(state.common.theme.reduced_motion);
     new_theme.maximized_padding = state.common.theme.maximized_padding;
     state.common.theme = new_theme.clone();
     let shell = state.common.shell.clone();
