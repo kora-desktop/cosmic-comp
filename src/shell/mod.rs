@@ -200,6 +200,24 @@ impl OverviewMode {
         }
     }
 
+    /// Brightness of the windows behind a tiling move or swap: 1.0 at rest, 0.6 while it
+    /// runs, fading between the two over `animation`.
+    pub fn dim(&self, animation: Duration) -> f32 {
+        let progress = |since: &Instant| {
+            if animation.is_zero() {
+                return 1.0;
+            }
+            (Instant::now().duration_since(*since).as_secs_f32() / animation.as_secs_f32())
+                .clamp(0.0, 1.0)
+        };
+        match self {
+            OverviewMode::Started(_, start) => 1.0 - 0.4 * progress(start),
+            OverviewMode::Active(_) => 0.6,
+            OverviewMode::Ended(_, end) => 0.6 + 0.4 * progress(end),
+            OverviewMode::None => 1.0,
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         matches!(self, OverviewMode::Started(_, _) | OverviewMode::Active(_))
     }
@@ -14498,6 +14516,24 @@ fn fill_toggle_restore(
 /// holds it, or while it is being dragged there, which takes it off its desktop.
 fn machine_window_listed(held: bool, dragging: impl FnOnce() -> bool) -> bool {
     held || dragging()
+}
+
+#[cfg(test)]
+mod overview_dim_tests {
+    use super::{OverviewMode, Trigger};
+    use std::time::{Duration, Instant};
+
+    // Integer division once held the dim at full brightness, then snapped it.
+    #[test]
+    fn the_dim_fades_through_the_middle() {
+        let animation = Duration::from_millis(200);
+        let half = Instant::now() - animation / 2;
+        let started = OverviewMode::Started(Trigger::Pointer(0), half).dim(animation);
+        let ended = OverviewMode::Ended(None, half).dim(animation);
+        assert!((started - 0.8).abs() < 0.05, "{started}");
+        assert!((ended - 0.8).abs() < 0.05, "{ended}");
+        assert_eq!(OverviewMode::Ended(None, half).dim(Duration::ZERO), 1.0);
+    }
 }
 
 #[cfg(test)]
