@@ -209,6 +209,10 @@ pub struct CosmicMapped {
     /// before the old one finishes closing would then be stacked 48px below the
     /// dying window instead of centered. Reset on (re)map (see `map_internal`).
     pub closing: Arc<AtomicBool>,
+    /// A new app window that plays its open when it first maps.
+    pub open_motion: Arc<AtomicBool>,
+    /// Its closing look is already kept, so a later teardown step does not keep a blank one.
+    pub close_kept: Arc<AtomicBool>,
     pub floating_tiled: Arc<Mutex<Option<TiledCorners>>>,
     //sticky
     pub previous_layer: Arc<Mutex<Option<ManagedLayer>>>,
@@ -1344,6 +1348,8 @@ impl From<CosmicWindow> for CosmicMapped {
             moved_since_mapped: Arc::new(AtomicBool::new(false)),
             user_positioned: Arc::new(AtomicBool::new(false)),
             closing: Arc::new(AtomicBool::new(false)),
+            open_motion: Arc::new(AtomicBool::new(false)),
+            close_kept: Arc::new(AtomicBool::new(false)),
             floating_tiled: Arc::new(Mutex::new(None)),
             previous_layer: Arc::new(Mutex::new(None)),
             #[cfg(feature = "debug")]
@@ -1363,6 +1369,8 @@ impl From<CosmicStack> for CosmicMapped {
             moved_since_mapped: Arc::new(AtomicBool::new(false)),
             user_positioned: Arc::new(AtomicBool::new(false)),
             closing: Arc::new(AtomicBool::new(false)),
+            open_motion: Arc::new(AtomicBool::new(false)),
+            close_kept: Arc::new(AtomicBool::new(false)),
             floating_tiled: Arc::new(Mutex::new(None)),
             previous_layer: Arc::new(Mutex::new(None)),
             #[cfg(feature = "debug")]
@@ -1406,6 +1414,7 @@ where
     /// window after a slide-driven resize (the client's reflowed buffer would
     /// otherwise pop in abruptly).
     WindowSnapshot(TextureRenderElement<GlesTexture>),
+    WindowEffect(crate::backend::render::window_effect::WindowEffectElement),
     #[cfg(feature = "debug")]
     Egui(TextureRenderElement<GlesTexture>),
 }
@@ -1430,6 +1439,7 @@ where
             CosmicMappedRenderElement::Overlay(elem) => elem.id(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.id(),
             CosmicMappedRenderElement::WindowSnapshot(elem) => elem.id(),
+            CosmicMappedRenderElement::WindowEffect(elem) => elem.id(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.id(),
         }
@@ -1450,6 +1460,7 @@ where
             CosmicMappedRenderElement::Overlay(elem) => elem.current_commit(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.current_commit(),
             CosmicMappedRenderElement::WindowSnapshot(elem) => elem.current_commit(),
+            CosmicMappedRenderElement::WindowEffect(elem) => elem.current_commit(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.current_commit(),
         }
@@ -1470,6 +1481,7 @@ where
             CosmicMappedRenderElement::Overlay(elem) => elem.src(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.src(),
             CosmicMappedRenderElement::WindowSnapshot(elem) => elem.src(),
+            CosmicMappedRenderElement::WindowEffect(elem) => elem.src(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.src(),
         }
@@ -1490,6 +1502,7 @@ where
             CosmicMappedRenderElement::Overlay(elem) => elem.geometry(scale),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.geometry(scale),
             CosmicMappedRenderElement::WindowSnapshot(elem) => elem.geometry(scale),
+            CosmicMappedRenderElement::WindowEffect(elem) => elem.geometry(scale),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.geometry(scale),
         }
@@ -1510,6 +1523,7 @@ where
             CosmicMappedRenderElement::Overlay(elem) => elem.location(scale),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.location(scale),
             CosmicMappedRenderElement::WindowSnapshot(elem) => elem.location(scale),
+            CosmicMappedRenderElement::WindowEffect(elem) => elem.location(scale),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.location(scale),
         }
@@ -1530,6 +1544,7 @@ where
             CosmicMappedRenderElement::Overlay(elem) => elem.transform(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.transform(),
             CosmicMappedRenderElement::WindowSnapshot(elem) => elem.transform(),
+            CosmicMappedRenderElement::WindowEffect(elem) => elem.transform(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.transform(),
         }
@@ -1556,6 +1571,7 @@ where
                 elem.damage_since(scale, commit)
             }
             CosmicMappedRenderElement::WindowSnapshot(elem) => elem.damage_since(scale, commit),
+            CosmicMappedRenderElement::WindowEffect(elem) => elem.damage_since(scale, commit),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.damage_since(scale, commit),
         }
@@ -1576,6 +1592,7 @@ where
             CosmicMappedRenderElement::Overlay(elem) => elem.opaque_regions(scale),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.opaque_regions(scale),
             CosmicMappedRenderElement::WindowSnapshot(elem) => elem.opaque_regions(scale),
+            CosmicMappedRenderElement::WindowEffect(elem) => elem.opaque_regions(scale),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.opaque_regions(scale),
         }
@@ -1596,6 +1613,7 @@ where
             CosmicMappedRenderElement::Overlay(elem) => elem.alpha(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.alpha(),
             CosmicMappedRenderElement::WindowSnapshot(elem) => elem.alpha(),
+            CosmicMappedRenderElement::WindowEffect(elem) => elem.alpha(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.alpha(),
         }
@@ -1616,6 +1634,7 @@ where
             CosmicMappedRenderElement::Overlay(elem) => elem.kind(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.kind(),
             CosmicMappedRenderElement::WindowSnapshot(elem) => elem.kind(),
+            CosmicMappedRenderElement::WindowEffect(elem) => elem.kind(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.kind(),
         }
@@ -1636,6 +1655,7 @@ where
             CosmicMappedRenderElement::Overlay(elem) => elem.is_framebuffer_effect(),
             CosmicMappedRenderElement::StackHoverIndicator(elem) => elem.is_framebuffer_effect(),
             CosmicMappedRenderElement::WindowSnapshot(elem) => elem.is_framebuffer_effect(),
+            CosmicMappedRenderElement::WindowEffect(elem) => elem.is_framebuffer_effect(),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => elem.is_framebuffer_effect(),
         }
@@ -1724,6 +1744,16 @@ where
                 cache,
             )
             .map_err(R::from_gles_error),
+            CosmicMappedRenderElement::WindowEffect(elem) => RenderElement::<GlowRenderer>::draw(
+                elem,
+                R::glow_frame_mut(frame),
+                src,
+                dst,
+                damage,
+                opaque_regions,
+                cache,
+            )
+            .map_err(R::from_gles_error),
             #[cfg(feature = "debug")]
             CosmicMappedRenderElement::Egui(elem) => {
                 let glow_frame = R::glow_frame_mut(frame);
@@ -1764,6 +1794,9 @@ where
                 elem.underlying_storage(renderer)
             }
             CosmicMappedRenderElement::WindowSnapshot(elem) => {
+                elem.underlying_storage(renderer.glow_renderer_mut())
+            }
+            CosmicMappedRenderElement::WindowEffect(elem) => {
                 elem.underlying_storage(renderer.glow_renderer_mut())
             }
             #[cfg(feature = "debug")]
@@ -1840,6 +1873,16 @@ where
                 elem.capture_framebuffer(frame, src, dst, cache)
             }
             CosmicMappedRenderElement::WindowSnapshot(elem) => {
+                RenderElement::<GlowRenderer>::capture_framebuffer(
+                    elem,
+                    R::glow_frame_mut(frame),
+                    src,
+                    dst,
+                    cache,
+                )
+                .map_err(R::from_gles_error)
+            }
+            CosmicMappedRenderElement::WindowEffect(elem) => {
                 RenderElement::<GlowRenderer>::capture_framebuffer(
                     elem,
                     R::glow_frame_mut(frame),

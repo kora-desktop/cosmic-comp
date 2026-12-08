@@ -14,7 +14,7 @@ use smithay::{
     input::Seat,
     output::Output,
     reexports::wayland_server::{Resource, backend::ClientId, protocol::wl_surface::WlSurface},
-    utils::Rectangle,
+    utils::{Point, Rectangle},
     wayland::shell::wlr_layer::Layer,
     wayland::xdg_activation::{
         XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
@@ -81,7 +81,25 @@ impl State {
             Some(map.layer_geometry(layer)?.as_local().to_global(output))
         })
     }
+
+    /// The pointer, when it is on the shell surface (a panel, the launcher) asking for a launch:
+    /// the icon the person clicked, for the new window to grow out of.
+    fn launch_point(&self, surface: &WlSurface) -> Option<Point<i32, Global>> {
+        let shell = self.common.shell.read();
+        let pointer = shell.seats.last_active().get_pointer()?.current_location();
+        let pointer = pointer.to_i32_round::<i32>().as_global();
+        shell.outputs().find_map(|output| {
+            let map = layer_map_for_output(output);
+            let layer = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)?;
+            let geometry = map.layer_geometry(layer)?.as_local().to_global(output);
+            geometry.contains(pointer).then_some(pointer)
+        })
+    }
 }
+
+/// The click a shell surface's launch came from.
+#[derive(Debug, Clone, Copy)]
+struct LaunchPoint(Point<i32, Global>);
 
 impl XdgActivationHandler for State {
     fn activation_state(&mut self) -> &mut XdgActivationState {
@@ -91,6 +109,8 @@ impl XdgActivationHandler for State {
     fn token_created(&mut self, token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
         if let Some(from) = data.surface.as_ref().and_then(|s| self.desktop_widget(s)) {
             data.user_data.insert_if_missing(move || SummonFrom(from));
+        } else if let Some(point) = data.surface.as_ref().and_then(|s| self.launch_point(s)) {
+            data.user_data.insert_if_missing(move || LaunchPoint(point));
         }
 
         // Privileged clients always get valid tokens
@@ -201,6 +221,10 @@ impl XdgActivationHandler for State {
         };
         if let Some(SummonFrom(from)) = token_data.user_data.get::<SummonFrom>().copied() {
             summon::remember(&surface, from);
+            self.common.shell.write().summon_if_just_mapped(&surface);
+        } else if let Some(LaunchPoint(point)) = token_data.user_data.get::<LaunchPoint>().copied()
+        {
+            crate::shell::window_motion::remember_launch(&surface, point);
             self.common.shell.write().summon_if_just_mapped(&surface);
         }
 

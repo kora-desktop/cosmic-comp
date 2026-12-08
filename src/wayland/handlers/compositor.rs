@@ -214,6 +214,21 @@ impl CompositorHandler for State {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         add_pre_commit_hook::<Self, _>(surface, move |state, _dh, surface| {
+            // A window unmapping with a null buffer still shows its last frame until this
+            // commit applies: keep that for its close.
+            let unmapping = with_states(surface, |states| {
+                crate::shell::window_motion::unmaps(
+                    states
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .pending()
+                        .buffer
+                        .as_ref(),
+                )
+            });
+            if unmapping {
+                crate::shell::window_motion::capture_close(state, surface);
+            }
             let mut acquire_point = None;
             let maybe_dmabuf = with_states(surface, |surface_data| {
                 acquire_point = surface_data
@@ -297,6 +312,11 @@ impl CompositorHandler for State {
                 data.last_commit = Some(now);
             });
         });
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        // A client that quit without unmapping: its buffer is still there until this returns.
+        crate::shell::window_motion::capture_close(self, surface);
     }
 
     fn commit(&mut self, surface: &WlSurface) {
