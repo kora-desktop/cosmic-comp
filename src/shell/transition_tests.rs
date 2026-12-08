@@ -159,7 +159,47 @@ fn a_shortcut_back_mid_slide_turns_around_where_it_is() {
         };
         assert!(
             onward.elapsed() < run / 10,
-            "a slide onward starts from the start"
+            "past the desktop it left, a new slide starts"
         );
+    });
+}
+
+/// Going on past the desktop a slide heads to lets the slide arrive, then carries on
+/// from there, instead of starting over from the desktop it was leaving.
+#[test]
+fn a_shortcut_onward_mid_slide_carries_on_from_where_it_is() {
+    with_workspaces(4, |set, state, _| {
+        let run = set.theme.motion.animation;
+        let started = Instant::now() - run.mul_f32(0.4);
+        set.activate(1, WorkspaceDelta::Shortcut(started), &mut state.update())
+            .unwrap();
+        set.activate(2, WorkspaceDelta::new_shortcut(), &mut state.update())
+            .unwrap();
+        assert_eq!(set.active, 2);
+        assert!(
+            matches!(set.previously_active, Some((0, WorkspaceDelta::Shortcut(s))) if s == started)
+        );
+        assert_eq!(set.shown(), 1);
+
+        // Back to the desktop it heads to: the slide just carries on there.
+        set.activate(1, WorkspaceDelta::new_shortcut(), &mut state.update())
+            .unwrap();
+        assert!(
+            matches!(set.previously_active, Some((0, WorkspaceDelta::Shortcut(s))) if s == started)
+        );
+        assert_eq!(set.shown(), 1);
+
+        // Once the first slide arrives, the next starts where it ended.
+        set.activate(2, WorkspaceDelta::new_shortcut(), &mut state.update())
+            .unwrap();
+        let arrived = Instant::now() - run.mul_f32(1.2);
+        set.previously_active = Some((0, WorkspaceDelta::Shortcut(arrived)));
+        set.onward = Some((1, arrived));
+        set.carry_on();
+        // The next leg runs in full from now, however late the arrival was noticed.
+        assert!(
+            matches!(set.previously_active, Some((1, WorkspaceDelta::Shortcut(s))) if s.elapsed() < run / 10)
+        );
+        assert_eq!(set.shown(), 2);
     });
 }

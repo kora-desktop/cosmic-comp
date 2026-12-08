@@ -81,8 +81,11 @@ pub struct Motion {
     pub overview: Duration,
     /// Its curve, `--ease-out-quart`.
     pub overview_ease_cp: [f32; 4],
-    /// Panel show/hide slide + width resize (was 420ms). `slower`.
+    /// Panel slide in + width resize: the design's `slow` (420 ms), icetron's `slower`.
     pub panel_slide: Duration,
+    /// Panel slide out of sight: the design's `slower` (780 ms), icetron's `slowest`,
+    /// so a hiding panel leaves gently.
+    pub panel_hide: Duration,
     /// Panel slide / width-resize ease-out control points (design
     /// `--ease-out-expo`). A smooth ease-out with no overshoot — NOT the theme's
     /// `ease_spring` (which is a bounce curve; springy motion uses the physics
@@ -152,6 +155,7 @@ impl Motion {
             overview: ms(theme.duration_slow()),
             overview_ease_cp: theme.ease_out_quart(),
             panel_slide: ms(theme.duration_slower()),
+            panel_hide: ms(theme.duration_slowest()),
             panel_ease_cp: theme.ease_out_expo(),
             ease_in_out_cp: theme.ease_in_out(),
             screenshot_flash: ms(theme.duration_slower()),
@@ -171,6 +175,15 @@ impl Motion {
             Duration::ZERO
         } else {
             self.panel_slide
+        }
+    }
+
+    /// How long a panel takes to slide out of sight; reduced motion hides it at once.
+    pub fn panel_hide_travel(&self) -> Duration {
+        if self.reduced {
+            Duration::ZERO
+        } else {
+            self.panel_hide
         }
     }
 
