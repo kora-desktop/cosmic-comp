@@ -50,6 +50,11 @@ impl SessionLockHandler for State {
         shell.start_unlock_fade();
         shell.clear_lock_fade_in();
 
+        let seats = shell.seats.iter().cloned().collect::<Vec<_>>();
+        for seat in &seats {
+            self.common.idle_notifier_state.notify_activity(seat);
+        }
+
         for output in shell.outputs() {
             self.backend.schedule_render(output);
         }

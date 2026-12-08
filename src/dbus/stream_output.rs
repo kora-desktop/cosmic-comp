@@ -7,6 +7,7 @@ use std::{
     collections::HashSet,
     os::fd::AsRawFd,
     sync::{Mutex, OnceLock},
+    time::Duration,
 };
 
 use calloop::{LoopHandle, channel::Sender};
@@ -14,11 +15,15 @@ use futures_channel::oneshot;
 use futures_executor::ThreadPool;
 use futures_util::StreamExt;
 use tracing::{debug, info, warn};
+use zbus::object_server::SignalEmitter;
 
 use crate::{backend::virtual_output::StreamMode, state::State};
 
 pub const NAME: &str = "inc.kora.StreamOutput1";
 pub const PATH: &str = "/inc/kora/StreamOutput1";
+/// What `Version` says, for a client that may meet an older compositor, which has no such
+/// property. 2: `StreamOutputGameDrawn`.
+const VERSION: u32 = 2;
 
 pub enum Command {
     Create {
@@ -160,6 +165,22 @@ impl Interface {
 
 #[zbus::interface(name = "inc.kora.StreamOutput1")]
 impl Interface {
+    /// Which of these methods and signals there are: one without the property has no signal.
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn version(&self) -> u32 {
+        VERSION
+    }
+
+    /// The game last placed on stream output `name` is in a captured picture for the first
+    /// time: the one whose presentation time is `presented_ns`, and every one after it. Sent
+    /// once for each `PlaceOnStreamOutput`, only to the connection that called it.
+    #[zbus(signal)]
+    async fn stream_output_game_drawn(
+        emitter: &SignalEmitter<'_>,
+        name: &str,
+        presented_ns: u64,
+    ) -> zbus::Result<()>;
+
     /// Add an output of `width`x`height` at `refresh_mhz` that shows on no screen,
     /// removed when the caller's connection closes. Returns its name.
     async fn create_stream_output(
@@ -314,7 +335,26 @@ impl Interface {
 }
 
 /// Kept for the session: dropping it would give the name up.
-static CONNECTION: OnceLock<zbus::Connection> = OnceLock::new();
+static CONNECTION: OnceLock<(zbus::Connection, ThreadPool)> = OnceLock::new();
+
+/// Tell `owner` that the game it placed on its stream output `name` is in the picture
+/// presented at `presented`.
+pub fn game_drawn(owner: &str, name: &str, presented: Duration) {
+    let Some((conn, executor)) = CONNECTION.get() else {
+        return;
+    };
+    let (conn, owner, name) = (conn.clone(), owner.to_owned(), name.to_owned());
+    executor.spawn_ok(async move {
+        let sent = async {
+            let emitter = SignalEmitter::new(&conn, PATH)?
+                .set_destination(zbus::names::BusName::try_from(owner)?);
+            Interface::stream_output_game_drawn(&emitter, &name, presented.as_nanos() as u64).await
+        };
+        if let Err(err) = sent.await {
+            warn!(%name, ?err, "Cannot say that the game has drawn");
+        }
+    });
+}
 
 pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool) {
     let (tx, rx) = calloop::channel::channel();
@@ -336,6 +376,7 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool) {
         executor: executor.clone(),
         watched: Mutex::new(HashSet::new()),
     };
+    let pool = executor.clone();
     executor.spawn_ok(async move {
         let served = async {
             let conn = zbus::connection::Builder::session()?
@@ -347,7 +388,7 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool) {
         };
         match served.await {
             Ok(conn) => {
-                let _ = CONNECTION.set(conn);
+                let _ = CONNECTION.set((conn, pool));
                 debug!("Serving {NAME}");
             }
             Err(err) => warn!(?err, "Failed to serve {NAME}; no stream outputs"),
@@ -391,6 +432,7 @@ impl State {
                         let shell = self.common.shell.clone();
                         let mut shell = shell.write();
                         shell.stream_places.place(&unit, &name);
+                        self.common.virtual_outputs.await_game(&name, &unit);
                         // Windows the unit already has move now, not only the ones it opens.
                         if let Some(stream) = stream {
                             shell.move_unit_to_stream(
