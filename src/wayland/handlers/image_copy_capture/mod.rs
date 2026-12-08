@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{borrow::Borrow, collections::HashMap, sync::Mutex, time::Duration};
+use std::{borrow::Borrow, sync::Mutex, time::Duration};
 
 use calloop::{
     LoopHandle, RegistrationToken,
     timer::{TimeoutAction, Timer},
 };
+
+use indexmap::IndexMap;
 
 use smithay::{
     backend::{
@@ -441,6 +443,25 @@ pub fn capture_frame(state: &mut State, session: &SessionRef, frame: Frame) {
                 return;
             };
 
+            // Constraints were sent for the mode the session started on; after a mode
+            // change, send the new ones so the client reallocates.
+            if workspace_capture_size(&output, None)
+                != smithay::backend::renderer::buffer_dimensions(&frame.buffer())
+            {
+                let Some(constraints) = constraints_for_output(&output, &mut state.backend) else {
+                    output.remove_session(session);
+                    frame.fail(CaptureFailureReason::Stopped);
+                    return;
+                };
+                session.update_constraints(constraints);
+                if let Some(data) = session.user_data().get::<SessionData>() {
+                    *data.lock().unwrap() =
+                        SessionUserData::new(OutputDamageTracker::from_output(&output));
+                }
+                frame.fail(CaptureFailureReason::BufferConstraints);
+                return;
+            }
+
             output.add_frame(session.clone(), frame);
             state.backend.schedule_render(&output);
             if let Some(name) = crate::backend::virtual_output::waiting_commit(&output) {
@@ -649,23 +670,28 @@ fn constraints_for_renderer(
         .ok()
         .and_then(|device| device.try_get_render_node().ok().flatten())
     {
-        constraints.dma = Some(DmabufConstraints {
-            node,
-            formats: renderer
-                .egl_context()
-                .dmabuf_render_formats()
-                .iter()
-                .fold(
-                    HashMap::<Fourcc, Vec<Modifier>>::new(),
-                    |mut map, format| {
-                        map.entry(format.code).or_default().push(format.modifier);
-                        map
-                    },
-                )
-                .into_iter()
-                .collect::<Vec<_>>(),
-        });
+        let mut formats = renderer
+            .egl_context()
+            .dmabuf_render_formats()
+            .iter()
+            .fold(
+                IndexMap::<Fourcc, Vec<Modifier>>::new(),
+                |mut map, format| {
+                    map.entry(format.code).or_default().push(format.modifier);
+                    map
+                },
+            )
+            .into_iter()
+            .collect::<Vec<_>>();
+        formats.sort_by_key(|(code, _)| !is_preferred_capture_format(*code));
+        constraints.dma = Some(DmabufConstraints { node, formats });
     }
 
     constraints
+}
+
+/// Formats most screencast consumers handle natively, offered first. WebRTC, for
+/// example, swaps RGBA frames to BGRA on the CPU for every captured frame.
+fn is_preferred_capture_format(code: Fourcc) -> bool {
+    matches!(code, Fourcc::Argb8888 | Fourcc::Xrgb8888)
 }
