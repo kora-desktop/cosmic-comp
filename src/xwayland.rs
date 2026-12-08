@@ -1008,6 +1008,9 @@ impl XwmHandler for State {
             class = %window.class(),
             "x11 window destroyed"
         );
+        if !window.is_override_redirect() {
+            crate::shell::window_motion::capture_close(self, &window);
+        }
         let mut shell = self.common.shell.write();
         shell
             .pending_windows
@@ -1328,6 +1331,9 @@ impl XwmHandler for State {
             override_redirect = window.is_override_redirect(),
             "x11 window unmapped"
         );
+        if !window.is_override_redirect() {
+            crate::shell::window_motion::capture_close(self, &window);
+        }
         let mut shell = self.common.shell.write();
         if window.is_override_redirect() {
             shell.override_redirect_windows.retain(|or| or != &window);

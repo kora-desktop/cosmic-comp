@@ -3,8 +3,8 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -36,8 +36,10 @@ use smithay::{
     wayland::seat::WaylandFocus,
 };
 
-use crate::backend::render::animations::motion::{Spring, SpringParams};
+use crate::backend::render::animations::motion::Spring;
+use crate::backend::render::window_effect::{self, Look};
 use crate::shell::element::surface::PopupShadow;
+use crate::shell::window_motion::{self, Effect, Timing};
 use crate::{
     backend::render::{
         BackdropShader, IndicatorShader, Key, Usage, element::AsGlowRenderer, workspace_preview,
@@ -62,6 +64,7 @@ use crate::{
     wayland::handlers::xdg_shell::popup::get_popup_toplevel,
     wayland::protocols::backdrop_color::get_surface_backdrop_color,
 };
+use smithay::backend::renderer::utils::CommitCounter;
 
 mod grabs;
 pub use self::grabs::*;
@@ -178,9 +181,6 @@ pub struct FloatingLayout {
     /// on e.g. maximized editors. Until the swap, the snapshot stays hidden:
     /// the live (old) buffer is still on screen and shows identical pixels.
     slide_snapshots: Mutex<HashMap<CosmicMapped, SlideSnapshot>>,
-    /// The last look of windows asked to close, for their exit once the client is gone.
-    closing_looks:
-        Mutex<HashMap<CosmicMapped, (TextureRenderBuffer<GlesTexture>, Size<f64, Logical>)>>,
     /// Closed windows still fading out.
     exits: Mutex<Vec<Exit>>,
     /// Windows whose old content must be snapshotted on the very next render
@@ -220,40 +220,15 @@ struct SlideSnapshot {
     fade_start: Option<Instant>,
 }
 
-/// A closed window's last look, shrinking a little and sinking as it fades (design window exit).
+/// A closed window's last look, playing its exit (`window_motion::close_pose`).
 #[derive(Debug)]
 struct Exit {
-    texture: TextureRenderBuffer<GlesTexture>,
-    src_size: Size<f64, Logical>,
-    geometry: Rectangle<i32, Local>,
+    look: Look,
+    at: Rectangle<f64, Logical>,
     start: Instant,
-}
-
-impl Exit {
-    /// Where it is drawn and how opaque, `None` once it is gone.
-    fn frame(&self, spring: SpringParams) -> Option<(Rectangle<f64, Logical>, f32)> {
-        let spring = Spring {
-            from: 0.0,
-            to: 1.0,
-            initial_velocity: 0.0,
-            params: spring,
-        };
-        let elapsed = self.start.elapsed();
-        if elapsed >= spring.duration() {
-            return None;
-        }
-        let p = spring.value_at(elapsed);
-        let size = self
-            .geometry
-            .size
-            .as_logical()
-            .to_f64()
-            .upscale(1.0 - 0.02 * p);
-        let full = self.geometry.size.as_logical().to_f64();
-        let loc = self.geometry.loc.as_logical().to_f64()
-            + Point::from(((full.w - size.w) / 2.0, (full.h - size.h) / 2.0 + 4.0 * p));
-        Some((Rectangle::new(loc, size), (1.0 - p).clamp(0.0, 1.0) as f32))
-    }
+    timing: Timing,
+    effect: Effect,
+    frames: usize,
 }
 
 #[derive(Debug)]
@@ -300,6 +275,15 @@ enum Animation {
         geometry: Rectangle<i32, Local>,
         from: Rectangle<i32, Local>,
     },
+    /// A new app window opening (`window_motion::open_pose`), out of `from` when it was
+    /// launched from there. It is drawn from a look taken each frame so the effect covers it whole.
+    Open {
+        start: Instant,
+        geometry: Rectangle<i32, Local>,
+        from: Option<Rectangle<i32, Local>>,
+        look: Arc<Mutex<Option<Look>>>,
+        frames: Arc<AtomicUsize>,
+    },
 }
 
 impl Animation {
@@ -328,6 +312,7 @@ impl Animation {
             Animation::Unminimize { start, .. } => start,
             Animation::MapFadeIn { start, .. } => start,
             Animation::Summon { start, .. } => start,
+            Animation::Open { start, .. } => start,
         }
     }
 
@@ -335,7 +320,8 @@ impl Animation {
         match self {
             Animation::Tiled { .. }
             | Animation::ClientPipelinedResize { .. }
-            | Animation::Summon { .. } => 1.0,
+            | Animation::Summon { .. }
+            | Animation::Open { .. } => 1.0,
             Animation::Minimize { start, .. } => {
                 let percentage = Instant::now()
                     .duration_since(*start)
@@ -386,7 +372,9 @@ impl Animation {
             Animation::Unminimize {
                 previous_geometry, ..
             } => previous_geometry,
-            Animation::MapFadeIn { geometry, .. } | Animation::Summon { geometry, .. } => geometry,
+            Animation::MapFadeIn { geometry, .. }
+            | Animation::Summon { geometry, .. }
+            | Animation::Open { geometry, .. } => geometry,
         }
     }
 
@@ -413,7 +401,9 @@ impl Animation {
             | Animation::Unminimize {
                 target_geometry, ..
             } => (motion.minimize, *target_geometry),
-            Animation::MapFadeIn { geometry, .. } | Animation::Summon { geometry, .. } => {
+            Animation::MapFadeIn { geometry, .. }
+            | Animation::Summon { geometry, .. }
+            | Animation::Open { geometry, .. } => {
                 // MapFadeIn doesn't change geometry, just alpha.
                 // Return the target geometry immediately.
                 return *geometry;
@@ -943,14 +933,14 @@ impl FloatingLayout {
 
         if animate {
             if fade_in_only {
-                // Pure fade-in: window starts at full size, just animate alpha
-                self.animations.insert(
-                    mapped.clone(),
+                let animation = self.open_animation(&mapped, target_geometry).unwrap_or(
+                    // Pure fade-in: window starts at full size, just animate alpha
                     Animation::MapFadeIn {
                         start: Instant::now(),
                         geometry: target_geometry,
                     },
                 );
+                self.animations.insert(mapped.clone(), animation);
             } else {
                 self.update_or_insert_tiled_animation(&mapped, previous_geometry, target_geometry);
             }
@@ -1174,6 +1164,7 @@ impl FloatingLayout {
                 | Animation::Tiled { .. }
                 | Animation::MapFadeIn { .. }
                 | Animation::Summon { .. }
+                | Animation::Open { .. }
                 | Animation::ClientPipelinedResize { .. } => {}
             }
         } else {
@@ -1248,7 +1239,6 @@ impl FloatingLayout {
         // (Re)mapping means this window is an active layout participant again, so it
         // is no longer "closing" — clear any stale flag left by an ignored close.
         mapped.closing.store(false, Ordering::SeqCst);
-        self.closing_looks.lock().unwrap().remove(&mapped);
         let mut win_geo = mapped.geometry().as_local();
 
         let output = self.space.outputs().next().unwrap().clone();
@@ -1524,11 +1514,13 @@ impl FloatingLayout {
                     geometry: current_geometry,
                     from: from.to_local(&output),
                 },
-                // Fade in newly mapped windows
-                None => Animation::MapFadeIn {
-                    start: Instant::now(),
-                    geometry: current_geometry,
-                },
+                None => self.open_animation(&mapped, current_geometry).unwrap_or(
+                    // Fade in windows mapped again
+                    Animation::MapFadeIn {
+                        start: Instant::now(),
+                        geometry: current_geometry,
+                    },
+                ),
             };
             self.animations.insert(mapped.clone(), animation);
         }
@@ -1592,19 +1584,6 @@ impl FloatingLayout {
         to: Option<Rectangle<i32, Local>>,
     ) -> Option<Rectangle<i32, Local>> {
         let mut mapped_geometry = self.space.element_geometry(window).map(RectExt::as_local)?;
-        let look = self.closing_looks.lock().unwrap().remove(window);
-        if let Some((texture, src_size)) = look
-            && to.is_none()
-            && window.closing.load(Ordering::SeqCst)
-            && !self.theme.reduced_motion
-        {
-            self.exits.lock().unwrap().push(Exit {
-                texture,
-                src_size,
-                geometry: mapped_geometry,
-                start: Instant::now(),
-            });
-        }
         // Settle before the `is_maximized` checks below — an unmaximize dropped here
         // would otherwise leave the flag set and skip the `last_geometry` save.
         let interrupted = self.animations.remove(window);
@@ -1616,7 +1595,11 @@ impl FloatingLayout {
             self.animations.insert(
                 window.clone(),
                 Animation::Minimize {
-                    start: Animation::reversal_start(interrupted.as_ref(), false, self.theme.motion),
+                    start: Animation::reversal_start(
+                        interrupted.as_ref(),
+                        false,
+                        self.theme.motion,
+                    ),
                     previous_geometry: if window.is_maximized(false) {
                         let output = self.space.outputs().next().unwrap();
                         let layers = layer_map_for_output(output);
@@ -3351,6 +3334,10 @@ impl FloatingLayout {
                 Animation::Summon { start, .. } => {
                     now.duration_since(*start) < summon_spring(self.theme.motion).duration()
                 }
+                Animation::Open { start, .. } => {
+                    now.duration_since(*start)
+                        < Timing::open(&self.theme.motion, self.theme.reduced_motion).duration()
+                }
                 _ => now.duration_since(*anim.start()) < self.theme.motion.minimize,
             }
         });
@@ -3583,19 +3570,19 @@ impl FloatingLayout {
         let output_scale = output.current_scale().fractional_scale();
         let mut lower_elements = SmallVec::<[_; 4]>::new_const();
 
-        self.exits.lock().unwrap().retain(|exit| {
-            let Some((rect, fade)) = exit.frame(self.theme.motion.close_spring) else {
+        self.exits.lock().unwrap().retain_mut(|exit| {
+            let Some(p) = exit.timing.progress(exit.start.elapsed()) else {
                 return false;
             };
-            let elem = TextureRenderElement::from_texture_render_buffer(
-                rect.loc.to_physical(output_scale),
-                &exit.texture,
-                Some(alpha * fade),
-                Some(Rectangle::from_size(exit.src_size)),
-                Some(rect.size.to_i32_round()),
-                Kind::Unspecified,
-            );
-            push_out(CosmicMappedRenderElement::WindowSnapshot(elem).into());
+            let mut pose = window_motion::close_pose(p, exit.at, exit.timing.reduced());
+            pose.alpha *= alpha;
+            exit.frames += 1;
+            let commit = CommitCounter::from(exit.frames);
+            if let Some(elem) =
+                window_effect::element(renderer, &exit.look, pose, exit.effect, true, commit)
+            {
+                push_out(elem.into());
+            }
             true
         });
 
@@ -3657,13 +3644,24 @@ impl FloatingLayout {
             {
                 continue;
             }
-            if elem.closing.load(Ordering::SeqCst) && !self.theme.reduced_motion {
-                let mut looks = self.closing_looks.lock().unwrap();
-                if !looks.contains_key(elem)
-                    && let Some(look) = Self::capture_slide_snapshot(renderer, elem, output_scale)
-                {
-                    looks.insert(elem.clone(), look);
-                }
+            if let Some(Animation::Open {
+                start,
+                from,
+                look,
+                frames,
+                ..
+            }) = anim_opt
+                && self.push_open(
+                    renderer,
+                    elem,
+                    (*start, *from, look, frames),
+                    alpha,
+                    output_scale,
+                    scanout_node,
+                    push_out,
+                )
+            {
+                continue;
             }
             let push = &mut |e: CosmicMappedRenderElement<R>| push_out(e.into());
             let (mut geometry, alpha) = anim_opt
@@ -4169,6 +4167,136 @@ impl FloatingLayout {
     /// Draws one frame of `elem` growing out of its widget, `(start, from, to)`, cut to the
     /// part shown. Shadow and border join once it lands. `false` when it cannot be cut.
     #[allow(clippy::too_many_arguments)]
+    /// The open a new window plays, unless it is one that must appear at once.
+    fn open_animation(
+        &self,
+        mapped: &CosmicMapped,
+        geometry: Rectangle<i32, Local>,
+    ) -> Option<Animation> {
+        if !mapped.open_motion.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        let output = self.space.outputs().next()?;
+        let from = mapped
+            .active_window()
+            .wl_surface()
+            .and_then(|surface| window_motion::take_launch(&surface))
+            .filter(|_| !self.theme.reduced_motion)
+            .map(|point| launch_from(point, output));
+        Some(Animation::Open {
+            start: Instant::now(),
+            geometry,
+            from,
+            look: Arc::default(),
+            frames: Arc::default(),
+        })
+    }
+
+    /// A window whose launch arrived just after it mapped still grows out of where it came from.
+    pub fn launch_late(&mut self, mapped: &CosmicMapped, surface: &WlSurface) {
+        let Some(Animation::Open { start, from, .. }) = self.animations.get_mut(mapped) else {
+            return;
+        };
+        if from.is_some() || start.elapsed() > summon::LATE_ACTIVATION || self.theme.reduced_motion
+        {
+            return;
+        }
+        let Some(point) = window_motion::take_launch(surface) else {
+            return;
+        };
+        let output = self.space.outputs().next().unwrap();
+        *from = Some(launch_from(point, output));
+        *start = Instant::now();
+    }
+
+    /// Starts the exit of a window that is closing, from its last look at `at`.
+    pub fn push_exit(&mut self, look: Look, at: Rectangle<i32, Local>) {
+        let reduced = self.theme.reduced_motion;
+        self.exits.lock().unwrap().push(Exit {
+            look,
+            at: at.as_logical().to_f64(),
+            start: Instant::now(),
+            timing: Timing::close(&self.theme.motion, reduced),
+            effect: if reduced {
+                Effect::None
+            } else {
+                Effect::from_env()
+            },
+            frames: 0,
+        });
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// Draws an opening window from its look in its open pose. The live window is drawn
+    /// unseen beneath it, so the client keeps its frame callbacks and input lands in place.
+    fn push_open<R>(
+        &self,
+        renderer: &mut R,
+        elem: &CosmicMapped,
+        (start, from, look, frames): (
+            Instant,
+            Option<Rectangle<i32, Local>>,
+            &Mutex<Option<Look>>,
+            &AtomicUsize,
+        ),
+        alpha: f32,
+        output_scale: f64,
+        scanout_node: Option<DrmNode>,
+        push: &mut dyn FnMut(WorkspaceRenderElement<R>),
+    ) -> bool
+    where
+        R: AsGlowRenderer,
+        R::TextureId: Send + Clone + 'static,
+        CosmicMappedRenderElement<R>: RenderElement<R>,
+    {
+        let timing = Timing::open(&self.theme.motion, self.theme.reduced_motion);
+        let Some(p) = timing.progress(start.elapsed()) else {
+            return false;
+        };
+        let Some(to) = self.space.element_geometry(elem).map(RectExt::as_local) else {
+            return false;
+        };
+        let mut look = look.lock().unwrap();
+        let Some(now) = window_effect::capture(renderer, elem, output_scale, look.take()) else {
+            return false;
+        };
+        let mut pose = window_motion::open_pose(
+            p,
+            to.as_logical().to_f64(),
+            from.map(|from| from.as_logical().to_f64()),
+            timing.reduced(),
+        );
+        pose.alpha *= alpha;
+        let effect = if timing.reduced() {
+            Effect::None
+        } else {
+            Effect::from_env()
+        };
+        let commit = CommitCounter::from(frames.fetch_add(1, Ordering::Relaxed) + 1);
+        if let Some(e) = window_effect::element(renderer, &now, pose, effect, false, commit) {
+            push(e.into());
+        }
+        *look = Some(now);
+        let location =
+            (to.loc.as_logical() - elem.geometry().loc).to_physical_precise_round(output_scale);
+        let (mut parts, mut below) = (Vec::new(), Vec::new());
+        elem.push_render_elements(
+            renderer,
+            location,
+            None,
+            output_scale.into(),
+            0.0,
+            None,
+            scanout_node,
+            &mut |e| parts.push(e),
+            &mut |e| below.push(e),
+        );
+        for e in parts.into_iter().chain(below) {
+            push(e.into());
+        }
+        true
+    }
+
     fn push_summon<R>(
         &self,
         renderer: &mut R,
@@ -4284,6 +4412,11 @@ impl FloatingLayout {
     }
 }
 
+fn launch_from(point: Point<i32, Global>, output: &Output) -> Rectangle<i32, Local> {
+    let local = point.to_local(output);
+    window_motion::launch_rect(local.as_logical()).as_local()
+}
+
 fn summon_spring(motion: crate::backend::render::animations::motion::Motion) -> Spring {
     Spring {
         from: 0.0,
@@ -4369,8 +4502,11 @@ mod tests {
                     let ((g1, a1), (g2, a2)) = (at_cut(&first), at_cut(&second));
                     let label = format!("reduced={reduced} at {fraction} restoring={restoring}");
                     assert!((a1 - a2).abs() < 0.05, "{label}: opacity {a1} -> {a2}");
-                    for (p, q) in [(g1.loc.x, g2.loc.x), (g1.loc.y, g2.loc.y), (g1.size.w, g2.size.w)]
-                    {
+                    for (p, q) in [
+                        (g1.loc.x, g2.loc.x),
+                        (g1.loc.y, g2.loc.y),
+                        (g1.size.w, g2.size.w),
+                    ] {
                         assert!((p - q).abs() <= 8, "{label}: {g1:?} -> {g2:?}");
                     }
                 }

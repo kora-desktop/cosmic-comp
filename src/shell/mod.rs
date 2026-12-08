@@ -117,6 +117,7 @@ pub mod notification_banners;
 pub mod overview;
 mod seats;
 pub mod summon;
+pub mod window_motion;
 mod workspace;
 pub mod zoom;
 pub use self::element::{CosmicMapped, CosmicMappedRenderElement, CosmicSurface, X11Key};
@@ -6678,6 +6679,7 @@ impl Shell {
         };
         if let Some(workspace) = self.space_for_mut(&mapped) {
             workspace.floating_layer.summon_late(&mapped, surface);
+            workspace.floating_layer.launch_late(&mapped, surface);
         }
     }
 
@@ -10391,6 +10393,9 @@ impl Shell {
         } = self.pending_windows.remove(pos);
 
         self.tag_game_surface(&window);
+        // Games, and anything in a game's workspace, appear at once.
+        let open_motion = !self.in_game_mode_workspace(&window)
+            && !crate::dbus::game_mode::is_game_window(&window);
         // A placed game's windows open on its stream output, never on a screen first.
         let streamed = self.stream_output_for(&window);
         if let Some(stream) = &streamed {
@@ -10841,6 +10846,10 @@ impl Shell {
             self.theme.clone(),
             self.appearance_conf,
         ));
+        mapped.open_motion.store(
+            open_motion && !quick_access && !pending_game && game_child_at.is_none(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         #[cfg(feature = "debug")]
         {
             mapped.set_debug(self.debug_active);

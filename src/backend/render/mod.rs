@@ -106,6 +106,7 @@ pub mod overview;
 pub mod perf_badge;
 pub mod shadow;
 pub mod shatter;
+pub mod window_effect;
 pub mod workspace_preview;
 // MERGE: our `blur` + `clipped_surface` modules are replaced by upstream's
 // `wayland::{blur_effect, clipped_surface}` (PR #2179 frosted glass).
@@ -777,6 +778,7 @@ pub fn init_shaders(renderer: &mut GlesRenderer) -> Result<(), GlesError> {
         if user_data.get::<IndicatorShader>().is_some()
             && user_data.get::<BackdropShader>().is_some()
             && user_data.get::<shatter::ShatterShader>().is_some()
+            && user_data.get::<window_effect::WindowEffectShader>().is_some()
             && user_data.get::<PostprocessShader>().is_some()
             && user_data
                 .get::<wayland::washed_surface::DesktopWashShader>()
@@ -807,6 +809,7 @@ pub fn init_shaders(renderer: &mut GlesRenderer) -> Result<(), GlesError> {
             UniformName::new("seed", UniformType::_1f),
         ],
     )?;
+    let window_effect_shader = window_effect::compile(renderer)?;
     let postprocess_shader = renderer.compile_custom_texture_shader(
         POSTPROCESS_SHADER,
         &[
@@ -894,6 +897,7 @@ pub fn init_shaders(renderer: &mut GlesRenderer) -> Result<(), GlesError> {
     user_data.insert_if_missing(|| IndicatorShader(outline_shader));
     user_data.insert_if_missing(|| BackdropShader(rectangle_shader));
     user_data.insert_if_missing(|| shatter::ShatterShader(shatter_shader));
+    user_data.insert_if_missing(|| window_effect::WindowEffectShader(window_effect_shader));
     user_data.insert_if_missing(|| PostprocessShader(postprocess_shader));
     user_data.insert_if_missing(|| ClippingShader(clipping_shader));
     user_data.insert_if_missing(|| wayland::washed_surface::DesktopWashShader(desktop_wash_shader));

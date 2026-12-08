@@ -364,6 +364,7 @@ impl XdgShellHandler for State {
             }
         }
 
+        crate::shell::window_motion::capture_close(self, surface.wl_surface());
         let (output, clients) = {
             let mut shell = self.common.shell.write();
 
