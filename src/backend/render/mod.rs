@@ -2220,24 +2220,7 @@ where
                 }
             }
             Stage::StickyPopups(layout) => {
-                let alpha = match &overview.0 {
-                    OverviewMode::Started(_, started) => {
-                        (1.0 - (Instant::now().duration_since(*started).as_millis()
-                            / theme.motion.animation.as_millis())
-                            as f32)
-                            .max(0.0)
-                            * 0.4
-                            + 0.6
-                    }
-                    OverviewMode::Ended(_, ended) => {
-                        ((Instant::now().duration_since(*ended).as_millis()
-                            / theme.motion.animation.as_millis()) as f32)
-                            * 0.4
-                            + 0.6
-                    }
-                    OverviewMode::Active(_) => 0.6,
-                    OverviewMode::None => 1.0,
-                };
+                let alpha = overview.0.dim(theme.motion.animation);
 
                 layout.render_popups(renderer, alpha, scanout_node, &mut |elem| {
                     if let Some(elem) = crop_to_output(elem.into()) {
@@ -2246,24 +2229,7 @@ where
                 });
             }
             Stage::Sticky(layout) => {
-                let alpha = match &overview.0 {
-                    OverviewMode::Started(_, started) => {
-                        (1.0 - (Instant::now().duration_since(*started).as_millis()
-                            / theme.motion.animation.as_millis())
-                            as f32)
-                            .max(0.0)
-                            * 0.4
-                            + 0.6
-                    }
-                    OverviewMode::Ended(_, ended) => {
-                        ((Instant::now().duration_since(*ended).as_millis()
-                            / theme.motion.animation.as_millis()) as f32)
-                            * 0.4
-                            + 0.6
-                    }
-                    OverviewMode::Active(_) => 0.6,
-                    OverviewMode::None => 1.0,
-                };
+                let alpha = overview.0.dim(theme.motion.animation);
 
                 let current_focus = (!move_active && is_active_space)
                     .then_some(last_active_seat)
