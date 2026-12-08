@@ -52,6 +52,8 @@ impl ClientData for ClientState {
 #[derive(Default)]
 struct Client {
     dmabuf: Option<ZwpLinuxDmabufV1>,
+    /// Version to bind the dma-buf global at.
+    version: u32,
     main_device: Option<libc::dev_t>,
     /// Target device of each tranche, in the order they arrived.
     tranches: Vec<libc::dev_t>,
@@ -77,7 +79,7 @@ impl wayland_client::Dispatch<WlRegistry, ()> for Client {
         } = event
             && interface == "zwp_linux_dmabuf_v1"
         {
-            state.dmabuf = Some(registry.bind(name, 4, qh, ()));
+            state.dmabuf = Some(registry.bind(name, state.version, qh, ()));
         }
     }
 }
@@ -115,7 +117,7 @@ fn formats(modifiers: &[Modifier]) -> FormatSet {
 }
 
 /// Feedback as a client receives it: (main device, tranche targets in order).
-fn received(others: Vec<(libc::dev_t, FormatSet)>) -> (libc::dev_t, Vec<libc::dev_t>) {
+fn received(version: u32, others: Vec<(libc::dev_t, FormatSet)>) -> (Option<libc::dev_t>, Vec<libc::dev_t>) {
     let mut display = Display::<Server>::new().unwrap();
     let dh = display.handle();
     let mut server = Server {
@@ -136,7 +138,10 @@ fn received(others: Vec<(libc::dev_t, FormatSet)>) -> (libc::dev_t, Vec<libc::de
     let conn = Connection::from_socket(ours).unwrap();
     let mut queue: EventQueue<Client> = conn.new_event_queue();
     conn.display().get_registry(&queue.handle(), ());
-    let mut client = Client::default();
+    let mut client = Client {
+        version,
+        ..Client::default()
+    };
     for _ in 0..10 {
         if let Some(dmabuf) = client.dmabuf.take() {
             dmabuf.get_default_feedback(&queue.handle(), ());
@@ -153,13 +158,12 @@ fn received(others: Vec<(libc::dev_t, FormatSet)>) -> (libc::dev_t, Vec<libc::de
         }
     }
     assert!(client.done, "no feedback done event");
-    (client.main_device.unwrap(), client.tranches)
+    (client.main_device, client.tranches)
 }
 
 #[test]
 fn the_primary_gpus_tranche_comes_before_a_second_gpus() {
-    let (main, tranches) = received(vec![(DGPU, formats(&[Modifier::Linear]))]);
-    assert_eq!(main, IGPU);
+    let (_, tranches) = received(6, vec![(DGPU, formats(&[Modifier::Linear]))]);
     assert_eq!(tranches.first(), Some(&IGPU), "tranches: {tranches:x?}");
     let dgpu = tranches
         .iter()
@@ -170,11 +174,20 @@ fn the_primary_gpus_tranche_comes_before_a_second_gpus() {
 
 #[test]
 fn one_gpu_still_gets_its_tranche() {
-    let (main, tranches) = received(Vec::new());
-    assert_eq!(main, IGPU);
+    let (_, tranches) = received(6, Vec::new());
     assert!(!tranches.is_empty());
     assert!(
         tranches.iter().all(|&d| d == IGPU),
+        "tranches: {tranches:x?}"
+    );
+}
+
+#[test]
+fn an_older_client_only_gets_the_primary_gpus_tranche() {
+    let (main, tranches) = received(5, vec![(DGPU, formats(&[Modifier::Linear]))]);
+    assert_eq!(main, Some(IGPU));
+    assert!(
+        !tranches.is_empty() && tranches.iter().all(|&d| d == IGPU),
         "tranches: {tranches:x?}"
     );
 }

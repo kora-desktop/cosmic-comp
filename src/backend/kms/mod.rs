@@ -881,7 +881,8 @@ impl State {
 }
 
 /// Clients allocate from the first tranche they can, so the primary GPU's goes first: with
-/// another GPU's first they pick modifiers both share, often only LINEAR.
+/// another GPU's first they pick modifiers both share, often only LINEAR. Clients older than
+/// version 6 get the primary GPU's tranche only.
 fn default_dmabuf_feedback(
     primary: libc::dev_t,
     primary_formats: FormatSet,
@@ -890,7 +891,7 @@ fn default_dmabuf_feedback(
     let mut feedback = DmabufFeedbackBuilder::new(primary, primary_formats.clone())
         .add_preference_tranche(primary, TrancheFlags::Sampling, primary_formats, 3..=6);
     for (device, formats) in others {
-        feedback = feedback.add_preference_tranche(device, TrancheFlags::Sampling, formats, 3..=6);
+        feedback = feedback.add_preference_tranche(device, TrancheFlags::Sampling, formats, 6..=6);
     }
     feedback.build().unwrap()
 }
