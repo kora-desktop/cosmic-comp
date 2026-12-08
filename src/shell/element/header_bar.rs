@@ -25,7 +25,11 @@ pub use crate::shell::element::window::runs::{HaloRun, RunState};
 
 /// Fullscreen Halo sits 10 px inside the output in the prototype, excluding both
 /// the raster's shadow padding and the widget's own top inset.
+/// The integrated header lies along the output's top edge.
 pub(crate) fn fullscreen_header_offset(theme: &CompTheme) -> f64 {
+    if uses_integrated_header(theme) {
+        return 0.0;
+    }
     10.0 - f64::from(halo_shadow_padding(theme).top + theme.halo_style().top_inset)
 }
 
@@ -60,6 +64,29 @@ pub(crate) fn halo_visibility(theme: &CompTheme, visible: bool) -> crate::utils:
         opacity_curve: [0.4, 0.0, 0.2, 1.0],
         translation_curve: theme.ease_out_expo(),
         hidden_offset: iced_core::Vector::new(0.0, 3.0),
+        hidden_scale: 1.0,
+        animate_initial: false,
+        kit: None,
+    }
+}
+
+/// The integrated header over a fullscreen window drops in from above the output.
+/// `duration_slow` is the design's 200ms `--duration-moderate`.
+pub(crate) fn fullscreen_integrated_visibility(
+    theme: &CompTheme,
+    visible: bool,
+) -> crate::utils::iced::Visibility {
+    let standard = halo_visibility(theme, visible).opacity_curve;
+    crate::utils::iced::Visibility {
+        visible,
+        duration: if theme.reduced_motion {
+            std::time::Duration::ZERO
+        } else {
+            crate::backend::render::animations::motion::ms(theme.duration_slow())
+        },
+        opacity_curve: standard,
+        translation_curve: standard,
+        hidden_offset: iced_core::Vector::new(0.0, -(ssd_header_render_height(theme) as f32)),
         hidden_scale: 1.0,
         animate_initial: false,
         kit: None,
@@ -178,6 +205,11 @@ pub fn uses_integrated_header(theme: &CompTheme) -> bool {
     theme.window_header_style() == WindowHeaderStyle::Integrated
 }
 
+/// Whether the top edge can reveal this header over a fullscreen window.
+pub fn reveals_over_fullscreen(theme: &CompTheme) -> bool {
+    uses_halo_header(theme) || uses_integrated_header(theme)
+}
+
 /// Whether Super+F10 can walk the header's controls: the Halo and the integrated header ring them.
 pub fn header_takes_keyboard(theme: &CompTheme) -> bool {
     uses_halo_header(theme) || uses_integrated_header(theme)
@@ -221,6 +253,9 @@ impl HaloBand {
 
 /// A fullscreen window's pill hangs from the output's top edge instead.
 pub(crate) fn fullscreen_pill_bottom(theme: &CompTheme) -> i32 {
+    if uses_integrated_header(theme) {
+        return ssd_header_height(theme) as i32;
+    }
     let metrics = theme.halo_style();
     let pill_top = fullscreen_header_offset(theme)
         + f64::from(halo_shadow_padding(theme).top + metrics.top_inset);

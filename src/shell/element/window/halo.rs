@@ -22,6 +22,37 @@ pub(super) fn fullscreen_hit(
             && pill
                 .is_some_and(|pill| over_pill(pill) && point.y < f64::from(pill.y + pill.height)))
 }
+
+/// How close to the top edge the pointer reveals the integrated header.
+pub(super) const FULLSCREEN_HOT_ZONE: f64 = 16.0;
+
+/// [`fullscreen_hit`] for the integrated header, which spans the output's top edge.
+pub(super) fn fullscreen_integrated_hit(
+    point: Point<f64, Logical>,
+    width: f64,
+    height: f64,
+    revealed: bool,
+    top_edge_shared: bool,
+) -> bool {
+    if point.x < 0.0 || point.x >= width || point.y < 0.0 {
+        return false;
+    }
+    if revealed {
+        return point.y < height;
+    }
+    let (from, to) = integrated_reveal_span(width, false);
+    point.y < FULLSCREEN_HOT_ZONE && (!top_edge_shared || (point.x >= from && point.x < to))
+}
+
+/// The stretch of a top edge the integrated header keeps from a bar that auto-hides
+/// there: the middle third, so one push never reveals both, then all of it once out.
+pub(super) fn integrated_reveal_span(width: f64, revealed: bool) -> (f64, f64) {
+    if revealed {
+        (0.0, width)
+    } else {
+        (width / 3.0, width * 2.0 / 3.0)
+    }
+}
 use crate::{
     fl,
     shell::{
@@ -70,6 +101,20 @@ pub(super) fn palette_origin(
         below.min(lowest).max(top)
     };
     Point::from((x, y))
+}
+
+/// The part of `output` a fullscreen window's palette may cover: it opens right
+/// under the integrated header, which stays out while the palette is up.
+fn fullscreen_palette_area(
+    theme: &crate::comp_theme::CompTheme,
+    mut output: Rectangle<i32, Global>,
+) -> Rectangle<i32, Global> {
+    if header_bar::uses_integrated_header(theme) {
+        let rows = header_bar::fullscreen_pill_bottom(theme) - PALETTE_EDGE_MARGIN;
+        output.loc.y += rows;
+        output.size.h -= rows;
+    }
+    output
 }
 
 /// Seat queries must run after PointerTarget/TouchTarget dispatch releases its
@@ -495,7 +540,11 @@ pub(super) fn open_commands(
         let output = output.geometry();
         (
             fullscreen.halo.0.clone(),
-            Some((output, header_bar::fullscreen_pill_bottom(&theme), output)),
+            Some((
+                output,
+                header_bar::fullscreen_pill_bottom(&theme),
+                fullscreen_palette_area(&theme, output),
+            )),
         )
     };
     let open = ui.with_program(|p| p.commands_open.clone());
@@ -638,6 +687,21 @@ mod tests {
 
     use smithay::input::SeatState;
 
+    #[test]
+    fn a_fullscreen_palette_opens_under_the_integrated_header() {
+        let mut theme = icetron_p::icetron_themes::dynamic::DEFAULT_THEME_PAIR.load(false);
+        theme.window_header_style = icetron_p::icetron_themes::WindowHeaderStyle::Integrated;
+        let theme = crate::comp_theme::CompTheme::new(std::sync::Arc::new(theme), false);
+        let output = Rectangle::<i32, Global>::new((100, 50).into(), (1920, 1080).into());
+        let place = |card| {
+            let area = fullscreen_palette_area(&theme, output);
+            let header = header_bar::fullscreen_pill_bottom(&theme);
+            palette_origin(&theme, output, header, area, Size::from(card)).y
+        };
+        assert_eq!(place((430, 300)), 50 + 40);
+        assert_eq!(place((430, 2000)), 50 + 40);
+    }
+
     /// The palette is the window's: centred on it, hanging under its pill, and
     /// kept off the output's edges rather than following the click.
     #[test]
@@ -747,6 +811,40 @@ mod tests {
             hit(100.0, None),
             "no measured pill: the whole edge, as before"
         );
+    }
+
+    /// The whole top edge reveals the integrated header, 16px deep; once out it takes its 40px.
+    #[test]
+    fn the_integrated_header_reveals_along_the_top_edge_then_stays_under_the_pointer() {
+        let hit = |x, y, revealed| {
+            fullscreen_integrated_hit((x, y).into(), 1920.0, 40.0, revealed, false)
+        };
+        for x in [0.0, 960.0, 1919.9] {
+            assert!(hit(x, 0.0, false));
+            assert!(hit(x, 15.9, false));
+            assert!(!hit(x, 16.0, false), "the app's");
+            assert!(hit(x, 16.0, true));
+            assert!(hit(x, 39.9, true));
+            assert!(!hit(x, 40.0, true), "back in the app");
+        }
+        for revealed in [false, true] {
+            assert!(!hit(-1.0, 0.0, revealed));
+            assert!(!hit(1920.0, 0.0, revealed));
+            assert!(!hit(960.0, -1.0, revealed));
+        }
+    }
+
+    /// A top bar that auto-hides takes the sides; a header already out keeps the whole edge.
+    #[test]
+    fn a_shared_top_edge_reveals_the_integrated_header_in_its_middle_third() {
+        let hit = |x, revealed| {
+            fullscreen_integrated_hit((x, 0.0).into(), 1920.0, 40.0, revealed, true)
+        };
+        assert_eq!(integrated_reveal_span(1920.0, false), (640.0, 1280.0));
+        assert_eq!(integrated_reveal_span(1920.0, true), (0.0, 1920.0));
+        assert!(hit(640.0, false) && hit(1279.9, false));
+        assert!(!hit(639.9, false) && !hit(1280.0, false), "the bar's");
+        assert!(hit(0.0, true) && hit(1919.9, true), "its controls");
     }
 
     #[test]

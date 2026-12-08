@@ -32,7 +32,11 @@ use smithay::{
         calloop::{Dispatcher, EventLoop, LoopHandle},
         drm::{
             Device as _,
-            control::{Device as _, connector::Interface, crtc, plane},
+            control::{
+                Device as _,
+                connector::{Interface, State as ConnectorState},
+                crtc, plane,
+            },
         },
         input::{self, Libinput},
         wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
@@ -40,7 +44,7 @@ use smithay::{
     },
     utils::{Clock, DevPath, Monotonic, Size},
     wayland::{
-        dmabuf::{DmabufFeedbackBuilder, DmabufGlobal},
+        dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal},
         drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd},
         relative_pointer::RelativePointerManagerState,
     },
@@ -451,13 +455,18 @@ fn determine_primary_gpu(
 
     // try to find builtin display
     for dev in drm_devices.values() {
-        if dev.inner.surfaces.values().any(|s| {
-            if let Ok(conn_info) = dev.drm.device().get_connector(s.connector, false) {
-                let i = conn_info.interface();
-                i == Interface::EmbeddedDisplayPort || i == Interface::LVDS || i == Interface::DSI
-            } else {
-                false
-            }
+        let drm = dev.drm.device();
+        let res_handles = drm.resource_handles()?;
+        let connectors = res_handles.connectors();
+        if connectors.iter().any(|conn| {
+            let Ok(conn_info) = drm.get_connector(*conn, false) else {
+                return false;
+            };
+            let i = conn_info.interface();
+            conn_info.state() == ConnectorState::Connected
+                && (i == Interface::EmbeddedDisplayPort
+                    || i == Interface::LVDS
+                    || i == Interface::DSI)
         }) {
             return Ok(Some(dev.inner.render_node));
         }
@@ -851,21 +860,14 @@ impl State {
                 .texture_formats
                 .clone();
 
-            let mut feedback =
-                DmabufFeedbackBuilder::new(primary_node.dev_id(), primary_formats.clone());
-            for dev in kms
-                .drm_devices
-                .values()
-                .filter(|dev| dev.inner.render_node != primary_node)
-            {
-                feedback = feedback.add_preference_tranche(
-                    dev.inner.render_node.dev_id(),
-                    Some(TrancheFlags::Sampling),
-                    dev.texture_formats.iter().cloned(),
-                );
-            }
-
-            let default_feedback = feedback.build().unwrap();
+            let default_feedback = default_dmabuf_feedback(
+                primary_node.dev_id(),
+                primary_formats,
+                kms.drm_devices
+                    .values()
+                    .filter(|dev| dev.inner.render_node != primary_node)
+                    .map(|dev| (dev.inner.render_node.dev_id(), dev.texture_formats.clone())),
+            );
             self.common.dmabuf_state.set_default_feedback(
                 kms.dmabuf_global
                     .as_ref()
@@ -875,6 +877,25 @@ impl State {
         }
     }
 }
+
+/// Clients allocate from the first tranche they can, so the primary GPU's goes first: with
+/// another GPU's first they pick modifiers both share, often only LINEAR.
+fn default_dmabuf_feedback(
+    primary: libc::dev_t,
+    primary_formats: FormatSet,
+    others: impl IntoIterator<Item = (libc::dev_t, FormatSet)>,
+) -> DmabufFeedback {
+    let mut feedback = DmabufFeedbackBuilder::new(primary, primary_formats.clone())
+        .add_preference_tranche(primary, Some(TrancheFlags::Sampling), primary_formats);
+    for (device, formats) in others {
+        feedback = feedback.add_preference_tranche(device, Some(TrancheFlags::Sampling), formats);
+    }
+    feedback.build().unwrap()
+}
+
+#[cfg(test)]
+#[path = "default_feedback_tests.rs"]
+mod default_feedback_tests;
 
 impl KmsState {
     /// Per-output shared performance accumulators (output name → handle), for the
@@ -1224,17 +1245,6 @@ impl KmsGuard<'_> {
             // TODO: Right now we always keep crtcs of already enabled outputs,
             //  even if another configuration could potentially enable more outputs
 
-            let res_handles = device.drm.device().resource_handles()?;
-            let free_crtcs = res_handles
-                .crtcs()
-                .iter()
-                .filter(|crtc| {
-                    !device.inner.surfaces.contains_key(crtc)
-                    // TODO: We can't do this. See https://github.com/Smithay/smithay/pull/1820
-                    //.is_some_and(|surface| surface.output.is_enabled())
-                })
-                .copied()
-                .collect::<HashSet<crtc::Handle>>();
             let open_conns = outputs
                 .iter()
                 .filter(|output| {
@@ -1247,7 +1257,25 @@ impl KmsGuard<'_> {
                         .outputs
                         .iter()
                         .find_map(|(conn, o)| (output == o).then_some(*conn))
-                });
+                })
+                .collect::<Vec<_>>();
+            // Any ioctl wakes a sleeping GPU, about a second on the event loop: ask only one
+            // that has an output to turn on.
+            let resources = if open_conns.is_empty() {
+                None
+            } else {
+                Some(device.drm.device().resource_handles()?)
+            };
+            let free_crtcs = resources
+                .iter()
+                .flat_map(|res_handles| res_handles.crtcs())
+                .filter(|crtc| {
+                    !device.inner.surfaces.contains_key(crtc)
+                    // TODO: We can't do this. See https://github.com/Smithay/smithay/pull/1820
+                    //.is_some_and(|surface| surface.output.is_enabled())
+                })
+                .copied()
+                .collect::<HashSet<crtc::Handle>>();
 
             for conn in open_conns {
                 let conn_info = device
@@ -1265,7 +1293,10 @@ impl KmsGuard<'_> {
                     .iter()
                     .flat_map(|encoder_handle| device.drm.device().get_encoder(*encoder_handle))
                 {
-                    for crtc in res_handles.filter_crtcs(encoder_info.possible_crtcs()) {
+                    for crtc in resources
+                        .iter()
+                        .flat_map(|res| res.filter_crtcs(encoder_info.possible_crtcs()))
+                    {
                         if free_crtcs.contains(&crtc) {
                             new_pairings.insert(conn, crtc);
                             break 'outer;
@@ -1386,8 +1417,11 @@ impl KmsGuard<'_> {
                     })
                     // and then select the closest refresh rate (e.g. to match 59.98 as 60)
                     .min_by_key(|mode| {
-                        let refresh_rate = drm_helpers::calculate_refresh_rate(**mode);
-                        (output_config.0.mode.1.unwrap() as i32 - refresh_rate as i32).abs()
+                        let refresh_rate = drm_helpers::calculate_refresh_rate(**mode) as i32;
+                        match output_config.0.mode.1 {
+                            Some(wanted) => (wanted as i32 - refresh_rate).abs(),
+                            None => -refresh_rate,
+                        }
                     })
                     .ok_or(anyhow::anyhow!("Unable to find matching mode"))?;
 

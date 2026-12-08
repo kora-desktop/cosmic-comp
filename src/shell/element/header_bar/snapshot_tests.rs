@@ -1797,6 +1797,31 @@ fn integrated_theme(dark: bool) -> CompTheme {
     CompTheme::new(Arc::new(tokens), dark)
 }
 
+/// Over a fullscreen window the same row drops in along the output's top edge.
+#[test]
+fn the_integrated_header_drops_in_over_a_fullscreen_window() {
+    let mut theme = integrated_theme(true);
+    assert!(super::reveals_over_fullscreen(&theme));
+    assert_eq!(super::fullscreen_header_offset(&theme), 0.0);
+    assert_eq!(super::fullscreen_pill_bottom(&theme), 40);
+
+    let hidden = super::fullscreen_integrated_visibility(&theme, false);
+    assert!(!hidden.visible);
+    assert_eq!(hidden.hidden_offset, iced_core::Vector::new(0.0, -40.0));
+    assert_eq!(hidden.duration, std::time::Duration::from_millis(200));
+    assert_eq!(hidden.opacity_curve, [0.4, 0.0, 0.2, 1.0]);
+    assert_eq!(hidden.translation_curve, hidden.opacity_curve);
+
+    theme.reduced_motion = true;
+    let instant = super::fullscreen_integrated_visibility(&theme, true);
+    assert_eq!(instant.duration, std::time::Duration::ZERO);
+
+    let mut tokens = DEFAULT_THEME_PAIR.load(true);
+    tokens.window_header_style = WindowHeaderStyle::Bar;
+    let bar = CompTheme::new(Arc::new(tokens), true);
+    assert!(!super::reveals_over_fullscreen(&bar));
+}
+
 /// Design #308: an opaque 40px row inside the frame, its top corners the window's,
 /// a 20px glyph in the text colour and 28px controls, and no ⋯ at any width.
 #[test]

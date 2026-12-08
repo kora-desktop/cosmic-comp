@@ -326,7 +326,7 @@ struct X11ClientPid(Option<u32>);
 
 impl CosmicSurface {
     pub fn title(&self) -> String {
-        match self.0.underlying_surface() {
+        let title = match self.0.underlying_surface() {
             WindowSurface::Wayland(toplevel) => with_states(toplevel.wl_surface(), |states| {
                 states
                     .data_map
@@ -339,7 +339,8 @@ impl CosmicSurface {
                     .unwrap_or_default()
             }),
             WindowSurface::X11(surface) => surface.title().replace('\0', ""),
-        }
+        };
+        one_paragraph(&title)
     }
 
     /// Whether this surface asked for a blurred backdrop.
@@ -1813,6 +1814,28 @@ fn x11_wants_halo(
     asks_for_title
         && !override_redirect
         && window_type.is_none_or(|t| matches!(t, WmWindowType::Normal | WmWindowType::Dialog))
+}
+
+/// Client titles may hold paragraph separators the text shaper does not split lines on: one
+/// left-to-right and one right-to-left paragraph in a line makes it panic.
+fn one_paragraph(title: &str) -> String {
+    title.replace(['\u{2029}', '\u{85}', '\u{1c}', '\u{1d}', '\u{1e}'], " ")
+}
+
+#[cfg(test)]
+mod title_tests {
+    use cosmic_text::BidiParagraphs;
+
+    // The shaper asserts that every bidi paragraph of a line has the line's direction.
+    #[test]
+    fn a_title_mixing_directions_across_a_separator_stays_one_paragraph() {
+        for sep in ['\u{2029}', '\u{85}', '\u{1c}', '\u{1d}', '\u{1e}'] {
+            let raw = format!("abc{sep}\u{5e9}\u{5dc}\u{5d5}\u{5dd}");
+            assert_eq!(BidiParagraphs::new(&raw).count(), 2, "{sep:?} splits the raw title");
+            let title = super::one_paragraph(&raw);
+            assert_eq!(BidiParagraphs::new(&title).count(), 1, "{sep:?} survived");
+        }
+    }
 }
 
 #[cfg(test)]
