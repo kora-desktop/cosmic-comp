@@ -517,6 +517,9 @@ pub enum BackendData {
     // TODO
     // Wayland(WaylandState),
     Unset,
+    /// A bare renderer in a backend's place, to test what a backend hands out.
+    #[cfg(test)]
+    Test(smithay::backend::renderer::glow::GlowRenderer),
 }
 
 pub enum LockedBackend<'a> {
@@ -631,6 +634,8 @@ impl BackendData {
             }
             BackendData::Winit(winit) => RendererRef::Glow(winit.backend.renderer()),
             BackendData::X11(x11) => RendererRef::Glow(&mut x11.renderer),
+            #[cfg(test)]
+            BackendData::Test(renderer) => RendererRef::Glow(renderer),
             _ => unreachable!("No backend set when getting offscreen renderer"),
         };
         renderer.with_shaders().map_err(GlMultiError::Render)

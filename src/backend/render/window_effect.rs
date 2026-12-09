@@ -324,7 +324,13 @@ pub fn compile(renderer: &mut GlesRenderer) -> Result<GlesTexProgram, GlesError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::render::{IndicatorShader, RendererRef};
+    use crate::{
+        backend::{
+            kms::KmsState,
+            render::{IndicatorShader, RendererRef},
+        },
+        state::BackendData,
+    };
     use smithay::backend::renderer::{ExportMem, element::Id};
 
     /// A closing window's look on the renderer a machine without a GPU draws it with. It
@@ -332,7 +338,10 @@ mod tests {
     #[test]
     #[ignore = "requires Mesa's software EGL device (llvmpipe)"]
     fn gles_a_closing_window_look_draws_on_the_software_renderer() -> anyhow::Result<()> {
-        let mut software = crate::backend::kms::software_renderer()?;
+        let mut backend = BackendData::Test(crate::backend::kms::software_renderer()?);
+        let BackendData::Test(software) = &mut backend else {
+            unreachable!()
+        };
         let window = Size::<i32, Physical>::from((120, 80));
         let key = Id::new();
         let outline = |glow: &mut GlowRenderer| {
@@ -351,12 +360,14 @@ mod tests {
         };
 
         assert!(
-            draw(&mut software, window, 1.0, None, outline).is_none(),
+            draw(software, window, 1.0, None, outline).is_none(),
             "without shaders the effect is skipped"
         );
 
-        // As `BackendData::offscreen_renderer` hands it out.
-        let RendererRef::Glow(glow) = RendererRef::Glow(&mut software).with_shaders()? else {
+        // As the close effect gets it with no GPU.
+        let no_gpu = |_: &mut KmsState| None::<smithay::backend::drm::DrmNode>;
+        let renderer = backend.offscreen_renderer(no_gpu);
+        let RendererRef::Glow(glow) = renderer.map_err(|err| anyhow::anyhow!("{err}"))? else {
             unreachable!()
         };
         let mut look = draw(glow, window, 1.0, None, outline).expect("a look with shaders");
