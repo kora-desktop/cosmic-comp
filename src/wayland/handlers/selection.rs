@@ -3,6 +3,7 @@
 use crate::state::State;
 use smithay::{
     input::Seat,
+    reexports::wayland_server::{Client, Resource, protocol::wl_surface::WlSurface},
     wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget},
     xwayland::xwm::XwmId,
 };
@@ -113,6 +114,11 @@ impl SelectionHandler for State {
             }
         }
 
+        if target == SelectionTarget::Primary {
+            let client = source.as_ref().and_then(SelectionSource::client);
+            self.common.primary_selection_owner = focused_surface_of(&seat, client.as_ref());
+        }
+
         self.bridge_selection_to_xwayland(target, source.as_ref().map(|s| s.mime_types()));
     }
 
@@ -135,4 +141,26 @@ impl SelectionHandler for State {
             }
         }
     }
+}
+
+/// The surface with the keyboard focus, when `client` owns it.
+pub fn focused_surface_of(seat: &Seat<State>, client: Option<&Client>) -> Option<WlSurface> {
+    let client = client?;
+    let focus = seat.get_keyboard()?.current_focus()?;
+    let surface = smithay::wayland::seat::WaylandFocus::wl_surface(&focus)?.into_owned();
+    surface
+        .client()
+        .is_some_and(|owner| owner.id() == client.id())
+        .then_some(surface)
+}
+
+/// Whether the window with the keyboard focus set the primary selection now held.
+pub fn focused_owns_primary_selection(state: &State, seat: &Seat<State>) -> bool {
+    let Some(owner) = state.common.primary_selection_owner.as_ref() else {
+        return false;
+    };
+    let focused = owner
+        .client()
+        .and_then(|client| focused_surface_of(seat, Some(&client)));
+    focused.as_ref() == Some(owner)
 }

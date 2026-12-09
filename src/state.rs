@@ -437,6 +437,8 @@ pub struct Common {
     pub output_power_state: OutputPowerState,
     pub presentation_state: PresentationState,
     pub primary_selection_state: PrimarySelectionState,
+    /// The window that held the keyboard when its client set the primary selection.
+    pub primary_selection_owner: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
     pub ext_data_control_state: ExtDataControlState,
     pub wlr_data_control_state: WlrDataControlState,
     pub cosmic_image_capture_source_state: CosmicImageCaptureSourceState,
@@ -1097,6 +1099,7 @@ impl State {
                 overlap_notify_state,
                 presentation_state,
                 primary_selection_state,
+                primary_selection_owner: None,
                 ext_data_control_state,
                 wlr_data_control_state,
                 viewporter_state,

@@ -1194,7 +1194,14 @@ impl State {
             // Gets the configured command for a given system action.
             Action::System(system) => {
                 if let Some(command) = self.common.config.system_actions.get(&system) {
-                    self.spawn_command(command.clone());
+                    let command = command.clone();
+                    // The Chat shortcut asks about the selection only when the focused window set it.
+                    let selection = system == shortcuts::action::System::ChatPanel
+                        && crate::wayland::handlers::selection::focused_owns_primary_selection(
+                            self, seat,
+                        );
+                    let env = selection.then_some(("KORA_FOCUSED_SELECTION", "1"));
+                    self.spawn_command_with_env(command, env);
                 }
             }
 
@@ -1307,6 +1314,10 @@ impl State {
     }
 
     pub fn spawn_command(&mut self, command: String) {
+        self.spawn_command_with_env(command, None);
+    }
+
+    pub fn spawn_command_with_env(&mut self, command: String, env: Option<(&str, &str)>) {
         let mut shell = self.common.shell.write();
 
         let (token, data) = self.common.xdg_activation_state.create_external_token(None);
@@ -1336,6 +1347,9 @@ impl State {
             .env("XDG_ACTIVATION_TOKEN", &*token)
             .env("DESKTOP_STARTUP_ID", &*token)
             .env_remove("COSMIC_SESSION_SOCK");
+        if let Some((key, value)) = env {
+            cmd.env(key, value);
+        }
         unsafe {
             cmd.pre_exec(|| {
                 crate::utils::rlimit::restore_nofile_limit();
