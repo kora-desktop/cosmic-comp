@@ -65,6 +65,7 @@ pub mod dbus;
 pub mod debug;
 pub mod display_grants;
 pub mod frametrace;
+pub mod handed_files;
 pub mod hooks;
 pub mod input;
 pub mod launch_scope;

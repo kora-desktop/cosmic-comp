@@ -108,7 +108,15 @@ impl SelectionHandler for State {
         {
             match source.as_ref() {
                 Some(source) => {
-                    crate::clipboard::on_new_clipboard(self, seat.clone(), source.mime_types())
+                    let from = source
+                        .client()
+                        .and_then(|client| crate::handed_files::pid_of(&client));
+                    crate::clipboard::on_new_clipboard(
+                        self,
+                        seat.clone(),
+                        source.mime_types(),
+                        from,
+                    )
                 }
                 None => crate::clipboard::on_clipboard_cleared(self),
             }
@@ -127,11 +135,13 @@ impl SelectionHandler for State {
         target: SelectionTarget,
         mime_type: String,
         fd: OwnedFd,
-        _seat: Seat<State>,
+        seat: Seat<State>,
         user_data: &Self::SelectionUserData,
     ) {
         match user_data {
-            SelectionUserData::Persisted => crate::clipboard::serve(self, &mime_type, fd),
+            SelectionUserData::Persisted => {
+                crate::clipboard::serve_paste(self, &seat, &mime_type, fd)
+            }
             SelectionUserData::Xwayland(xwm_id) => {
                 if let Some(xwm) = self.common.xwm_for(*xwm_id)
                     && let Err(err) = xwm.send_selection(target, mime_type, fd)

@@ -76,6 +76,11 @@ pub struct ClipboardState {
     active: Option<Snapshot>,
     /// The promoted selection currently being served from memory.
     cache: HashMap<String, Arc<[u8]>>,
+    /// The pid of the program that copied what is being snapshotted, then of what is cached.
+    incoming_from: Option<u32>,
+    from: Option<u32>,
+    /// A data-control client is reading: no paste the person made.
+    for_data_control: bool,
 }
 
 #[derive(Debug)]
@@ -111,10 +116,16 @@ struct PendingRead {
 /// A client set the regular clipboard and persistence is enabled: schedule an
 /// async snapshot of the new selection. Deferred to a loop idle so the new
 /// source is the current selection by the time we read it.
-pub fn on_new_clipboard(state: &mut State, seat: Seat<State>, mimes: Vec<String>) {
+pub fn on_new_clipboard(
+    state: &mut State,
+    seat: Seat<State>,
+    mimes: Vec<String>,
+    from: Option<u32>,
+) {
     if mimes.is_empty() {
         return;
     }
+    state.common.clipboard_state.incoming_from = from;
     // Supersede any snapshot that is still in flight.
     if let Some(old) = state.common.clipboard_state.active.take() {
         old.cancel(&state.common.event_loop_handle);
@@ -138,6 +149,7 @@ pub fn on_clipboard_cleared(state: &mut State) {
     state.common.clipboard_state.generation =
         state.common.clipboard_state.generation.wrapping_add(1);
     state.common.clipboard_state.cache.clear();
+    state.common.clipboard_state.from = None;
 }
 
 /// Offer `bytes` as `mime` on the regular clipboard straight from compositor
@@ -158,9 +170,41 @@ pub fn set_compositor_clipboard(
     set_data_device_selection(&dh, seat, vec![mime.clone()], SelectionUserData::Persisted);
     state.common.clipboard_state.cache =
         HashMap::from([(mime.clone(), Arc::from(bytes.into_boxed_slice()))]);
+    state.common.clipboard_state.from = None;
     // A compositor-owned selection never passes through
     // `SelectionHandler::new_selection`, so Xwayland is told here.
     state.bridge_selection_to_xwayland(SelectionTarget::Clipboard, Some(vec![mime]));
+}
+
+/// Run `read`, a data-control client's request, so a read it makes is not taken for a paste.
+pub fn for_data_control(state: &mut State, read: impl FnOnce(&mut State)) {
+    let was = std::mem::replace(&mut state.common.clipboard_state.for_data_control, true);
+    read(state);
+    state.common.clipboard_state.for_data_control = was;
+}
+
+/// [`serve`] a Wayland client's read. A file list pasted into the app with the keyboard focus
+/// is handed over first, so the app opens the files without asking.
+pub fn serve_paste(state: &State, seat: &Seat<State>, mime_type: &str, fd: OwnedFd) {
+    let clipboard = &state.common.clipboard_state;
+    let ends = if crate::handed_files::is_file_list(mime_type) && !clipboard.for_data_control {
+        let to = seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .and_then(|focus| {
+                smithay::wayland::seat::WaylandFocus::wl_surface(&focus).map(|s| s.into_owned())
+            })
+            .and_then(|surface| smithay::reexports::wayland_server::Resource::client(&surface));
+        to.and_then(|to| crate::handed_files::ends(clipboard.from, &to))
+    } else {
+        None
+    };
+    match (ends, clipboard.cache.get(mime_type)) {
+        (Some(ends), Some(bytes)) => {
+            crate::handed_files::serve(ends, mime_type, bytes.to_vec(), fd)
+        }
+        _ => serve(state, mime_type, fd),
+    }
 }
 
 /// Write cached bytes for `mime_type` to `fd` on a detached thread. Used when a
@@ -405,6 +449,7 @@ fn promote(state: &mut State, snapshot: Snapshot) {
     let mimes: Vec<String> = snapshot.collected.keys().cloned().collect();
     let dh = state.common.display_handle.clone();
     set_data_device_selection(&dh, &snapshot.seat, mimes, SelectionUserData::Persisted);
+    state.common.clipboard_state.from = state.common.clipboard_state.incoming_from;
     state.common.clipboard_state.cache = snapshot
         .collected
         .into_iter()

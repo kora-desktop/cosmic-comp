@@ -9,7 +9,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::os::fd::OwnedFd;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -30,6 +30,7 @@ use smithay::{
 };
 
 use crate::{
+    handed_files::Ends,
     shell::{Shell, focus::target::KeyboardFocusTarget},
     state::State,
     utils::prelude::*,
@@ -48,6 +49,10 @@ struct Hover {
     dragging: bool,
     pending: Option<Pending>,
     naming: Option<Naming>,
+    /// The pid of the program the drag started in.
+    from: Option<u32>,
+    /// Where the drop landed, for the source to hand its file list over.
+    handed: Option<Arc<Mutex<Option<Ends>>>>,
 }
 
 /// A capture drag's ghost label and the channel that carries it to the preview.
@@ -84,6 +89,7 @@ pub struct Watched<S> {
     inner: S,
     accepted: Arc<AtomicBool>,
     ping: Option<Ping>,
+    handed: Arc<Mutex<Option<Ends>>>,
 }
 
 impl<S: IsAlive> IsAlive for Watched<S> {
@@ -114,7 +120,16 @@ impl<S: Source> Source for Watched<S> {
     }
 
     fn send(&self, mime_type: &str, fd: OwnedFd) {
-        self.inner.send(mime_type, fd);
+        // A file list read before the drop is a peek: only a dropped one is handed over.
+        let ends = crate::handed_files::is_file_list(mime_type)
+            .then(|| *self.handed.lock().unwrap())
+            .flatten();
+        match ends {
+            Some(ends) => crate::handed_files::relay(ends, mime_type, fd, |source| {
+                self.inner.send(mime_type, source)
+            }),
+            None => self.inner.send(mime_type, fd),
+        }
     }
 
     fn drop_performed(&self) {
@@ -143,8 +158,14 @@ fn with<R>(seat: &Seat<State>, f: impl FnOnce(&mut Hover) -> R) -> R {
     f(&mut cell.borrow_mut())
 }
 
-/// A drag began on `seat`. A capture's drag is watched so the preview can name its target.
-pub fn started<S: Source>(state: &mut State, seat: &Seat<State>, source: S) -> Watched<S> {
+/// A drag began on `seat`, in the program with pid `from`. A capture's drag is watched so the
+/// preview can name its target.
+pub fn started<S: Source>(
+    state: &mut State,
+    seat: &Seat<State>,
+    source: S,
+    from: Option<u32>,
+) -> Watched<S> {
     let accepted = Arc::new(AtomicBool::new(false));
     let capture = source
         .metadata()
@@ -153,8 +174,11 @@ pub fn started<S: Source>(state: &mut State, seat: &Seat<State>, source: S) -> W
     let naming = capture
         .then(|| watch(state, seat, &accepted, &mut ping))
         .flatten();
+    let handed = Arc::new(Mutex::new(None));
     let old = with(seat, |hover| {
         hover.dragging = true;
+        hover.from = from;
+        hover.handed = Some(handed.clone());
         std::mem::replace(&mut hover.naming, naming)
     });
     if let Some(old) = old {
@@ -164,7 +188,17 @@ pub fn started<S: Source>(state: &mut State, seat: &Seat<State>, source: S) -> W
         inner: source,
         accepted,
         ping,
+        handed,
     }
+}
+
+/// The drop on `seat` landed on a surface of `to`: the file list it reads is handed over.
+pub fn dropped_on(seat: &Seat<State>, to: &smithay::reexports::wayland_server::Client) {
+    with(seat, |hover| {
+        if let Some(handed) = &hover.handed {
+            *handed.lock().unwrap() = crate::handed_files::ends(hover.from, to);
+        }
+    });
 }
 
 fn watch(
@@ -405,6 +439,7 @@ mod tests {
             inner: Fake(heard.clone()),
             accepted: Arc::new(AtomicBool::new(false)),
             ping: Some(ping),
+            handed: Arc::default(),
         };
         watched.accepted(Some(CAPTURE_MIME.to_owned()));
         assert!(heard.load(Ordering::Relaxed));
@@ -412,5 +447,55 @@ mod tests {
         watched.accepted(None);
         assert!(!heard.load(Ordering::Relaxed));
         assert!(!watched.accepted.load(Ordering::Relaxed));
+    }
+
+    /// A source that writes one file list.
+    struct Lists;
+
+    impl IsAlive for Lists {
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+
+    impl Source for Lists {
+        fn metadata(&self) -> Option<SourceMetadata> {
+            None
+        }
+        fn accepted(&self, _: Option<String>) {}
+        fn choose_action(&self, _: DndAction) {}
+        fn send(&self, _: &str, fd: OwnedFd) {
+            use std::io::Write;
+            std::fs::File::from(fd).write_all(b"file:///a\n").unwrap();
+        }
+        fn drop_performed(&self) {}
+        fn cancel(&self) {}
+        fn finished(&self) {}
+    }
+
+    /// After the drop the list goes by way of the registry, and still reaches the target whole.
+    #[test]
+    fn a_dropped_file_list_reaches_the_target() {
+        use smithay::reexports::rustix::pipe::{PipeFlags, pipe_with};
+        use std::io::Read;
+        let read = |watched: &Watched<Lists>| {
+            let (read, write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+            watched.send("text/uri-list", write);
+            let mut got = String::new();
+            std::fs::File::from(read).read_to_string(&mut got).unwrap();
+            got
+        };
+        let watched = Watched {
+            inner: Lists,
+            accepted: Arc::default(),
+            ping: None,
+            handed: Arc::default(),
+        };
+        assert_eq!(read(&watched), "file:///a\n", "before the drop");
+        *watched.handed.lock().unwrap() = Some(Ends {
+            from: u32::MAX,
+            to: u32::MAX,
+        });
+        assert_eq!(read(&watched), "file:///a\n", "after it");
     }
 }

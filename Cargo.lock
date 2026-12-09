@@ -3798,7 +3798,7 @@ dependencies = [
 [[package]]
 name = "kora-workspaces-client"
 version = "0.1.0"
-source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=a739baf795d2707388b804926686a259d3b8826f#a739baf795d2707388b804926686a259d3b8826f"
+source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=935f7ab74d155821f8c5e38c9f55e7c9f8b29465#935f7ab74d155821f8c5e38c9f55e7c9f8b29465"
 dependencies = [
  "futures-util",
  "zbus",

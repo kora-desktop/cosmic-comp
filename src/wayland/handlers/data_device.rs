@@ -11,12 +11,14 @@ use smithay::{
         dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType},
         pointer::{CursorImageStatus, CursorImageSurfaceData, Focus},
     },
-    reexports::wayland_server::protocol::{
-        wl_data_device_manager::DndAction as WlDndAction, wl_surface::WlSurface,
+    reexports::wayland_server::{
+        Resource,
+        protocol::{wl_data_device_manager::DndAction as WlDndAction, wl_surface::WlSurface},
     },
     utils::{IsAlive, Logical, Point, Rectangle},
     wayland::{
         compositor::{self, SurfaceAttributes},
+        seat::WaylandFocus,
         selection::data_device::{
             DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, default_action_chooser,
         },
@@ -136,7 +138,10 @@ impl WaylandDndGrabHandler for State {
         serial: smithay::utils::Serial,
         type_: GrabType,
     ) {
-        let source = crate::input::dnd_hover::started(self, &seat, source);
+        let from = drag_origin(&seat, type_)
+            .and_then(|surface| surface.client())
+            .and_then(|client| crate::handed_files::pid_of(&client));
+        let source = crate::input::dnd_hover::started(self, &seat, source, from);
         let user_data = seat.user_data();
         user_data.insert_if_missing_threadsafe::<Mutex<Option<DnDIcon>>, _>(Default::default);
 
@@ -194,6 +199,14 @@ impl DndGrabHandler for State {
         location: Point<f64, Logical>,
     ) {
         clear_dnd_icon(&seat);
+        let to = match &target {
+            Some(DndTarget::Pointer(focus) | DndTarget::Touch(focus)) => focus.wl_surface(),
+            None => None,
+        }
+        .and_then(|surface| surface.client());
+        if let (true, Some(to)) = (validated, to) {
+            crate::input::dnd_hover::dropped_on(&seat, &to);
+        }
         if validated && target.is_some() {
             crate::input::dnd_hover::dropped(self, &seat, location.as_global());
         } else {
@@ -220,6 +233,15 @@ impl DndGrabHandler for State {
             self.backend.schedule_render(&output);
         }
     }
+}
+
+/// The surface a drag started on: its client is the one offering the data.
+fn drag_origin(seat: &Seat<State>, type_: GrabType) -> Option<WlSurface> {
+    let focus = match type_ {
+        GrabType::Pointer => seat.get_pointer()?.grab_start_data()?.focus?.0,
+        GrabType::Touch => seat.get_touch()?.grab_start_data()?.focus?.0,
+    };
+    focus.wl_surface().map(std::borrow::Cow::into_owned)
 }
 
 fn clear_dnd_icon(seat: &Seat<State>) {
