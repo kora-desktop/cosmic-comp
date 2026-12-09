@@ -117,6 +117,8 @@
 
     (modifiers: [Super]): System(AppLibrary),
     (modifiers: [Super], key: "c"): System(ChatPanel),
+    // Super+C opens Chat; with Shift it asks Chat about the selected text.
+    (modifiers: [Super, Shift], key: "c"): System(AskSelection),
     (modifiers: [Super], key: "w"): System(WorkspaceOverview),
     (modifiers: [Super], key: "slash"): System(Launcher),
     (modifiers: [Super], key: "x"): System(StartMenu),

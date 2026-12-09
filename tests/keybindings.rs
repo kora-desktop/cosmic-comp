@@ -78,6 +78,20 @@ fn super_opens_the_app_library() {
     assert_eq!(action_for(&shortcuts, "Super+Shift+x"), Action::SwapWindow);
 }
 
+/// Chat on Super+C, and asking it about the selected text on Super+Shift+C.
+#[test]
+fn ask_selection_sits_next_to_chat() {
+    let shortcuts = defaults();
+    assert_eq!(
+        action_for(&shortcuts, "Super+c"),
+        Action::System(System::ChatPanel)
+    );
+    assert_eq!(
+        action_for(&shortcuts, "Super+Shift+c"),
+        Action::System(System::AskSelection)
+    );
+}
+
 #[test]
 fn input_source_switch_uses_space_without_replacing_spotlight() {
     let shortcuts = defaults();
