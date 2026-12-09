@@ -136,6 +136,8 @@
     (modifiers: [Super, Shift], key: "5"): CaptureToolbar,
     (modifiers: [Super, Shift], key: "6"): PickColor,
     (modifiers: [], key: "Print"): CaptureToolbar,
+    // The screenshot key Windows users know, listed beside Print in Settings.
+    (modifiers: [Super, Shift], key: "s"): CaptureToolbar,
     (modifiers: [Super], key: "F23"): CaptureToolbar,
     (modifiers: [Super, Shift], key: "F23"): CaptureToolbar,
     (modifiers: [], key: "XF86AudioRaiseVolume"): System(VolumeRaise),
