@@ -604,33 +604,36 @@ impl BackendData {
     /// Get an offscreen renderer for screen capture / screenshot rendering
     ///
     /// `kms_node_cb` callback use used to determine nodes to render with when using kms backend.
-    /// If this returns `None`, it will attempt to use llvmpipe, then panic if no renderer is
-    /// found.
+    /// If this returns `None`, it will attempt to use llvmpipe, and fail if there is none.
+    ///
+    /// The renderer comes with the custom shaders compiled for this thread: the software
+    /// renderer starts without them, and windows cannot be drawn without them.
     pub fn offscreen_renderer<N: Into<KmsNodes>, F: FnOnce(&mut KmsState) -> Option<N>>(
         &mut self,
         kms_node_cb: F,
     ) -> Result<RendererRef<'_>, GlMultiError> {
-        match self {
+        let renderer = match self {
             BackendData::Kms(kms) => {
                 if let Some(nodes) = kms_node_cb(kms) {
                     let nodes = nodes.into();
-                    Ok(RendererRef::GlMulti(kms.api.renderer(
+                    RendererRef::GlMulti(kms.api.renderer(
                         &nodes.render_node,
                         &nodes.target_node,
                         nodes.copy_format,
-                    )?))
+                    )?)
                 } else {
-                    Ok(RendererRef::Glow(
+                    RendererRef::Glow(
                         kms.software_renderer
                             .as_mut()
-                            .expect("No Software Rendering"),
-                    ))
+                            .ok_or(GlMultiError::DeviceMissing)?,
+                    )
                 }
             }
-            BackendData::Winit(winit) => Ok(RendererRef::Glow(winit.backend.renderer())),
-            BackendData::X11(x11) => Ok(RendererRef::Glow(&mut x11.renderer)),
+            BackendData::Winit(winit) => RendererRef::Glow(winit.backend.renderer()),
+            BackendData::X11(x11) => RendererRef::Glow(&mut x11.renderer),
             _ => unreachable!("No backend set when getting offscreen renderer"),
-        }
+        };
+        renderer.with_shaders().map_err(GlMultiError::Render)
     }
 
     pub fn update_screen_filter(&mut self, screen_filter: &ScreenFilter) -> anyhow::Result<()> {

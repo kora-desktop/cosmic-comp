@@ -364,7 +364,7 @@ where
     };
     use std::sync::atomic::Ordering;
 
-    let (mapped, handle, geometry, scale) = {
+    let (mapped, handle, geometry, scale, output) = {
         let shell = state.common.shell.read();
         let Some(mapped) = shell.element_for_surface(surface).cloned() else {
             return;
@@ -391,18 +391,21 @@ where
         let Some(geometry) = workspace.element_geometry(&mapped) else {
             return;
         };
-        let scale = workspace.output().current_scale().fractional_scale();
-        (mapped, workspace.handle, geometry, scale)
+        let output = workspace.output().clone();
+        let scale = output.current_scale().fractional_scale();
+        (mapped, workspace.handle, geometry, scale, output)
     };
     tracing::debug!(
         ?geometry,
         alive = mapped.alive(),
         "keeping a closing window's look"
     );
-    let look = match state
-        .backend
-        .offscreen_renderer(|kms| *kms.primary_node.read().unwrap())
-    {
+    // With no GPU the output's own device draws the look: no output can draw a texture of
+    // the standalone software renderer.
+    let look = match state.backend.offscreen_renderer(|kms| {
+        let primary = *kms.primary_node.read().unwrap();
+        primary.or_else(|| kms.target_node_for_output(&output))
+    }) {
         Ok(RendererRef::Glow(renderer)) => window_effect::capture(renderer, &mapped, scale, None),
         Ok(RendererRef::GlMulti(mut renderer)) => {
             window_effect::capture(&mut renderer, &mapped, scale, None)
