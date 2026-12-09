@@ -644,6 +644,7 @@ fn init_wayland_display(
             let client_state = crate::state::ClientState {
                 pid,
                 workspace,
+                on_machine: crate::workspace_tag::on_machine(pid),
                 launched_app: pid.and_then(crate::launch_scope::of_pid),
                 socket: crate::client_socket::ClientSocket::new(&client_stream),
                 ..state.new_client_state()

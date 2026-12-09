@@ -201,6 +201,8 @@ pub struct ClientState {
     /// Resolved at connect rather than per surface: a process cannot change the
     /// cgroup it was launched into, so the answer never changes.
     pub workspace: Option<String>,
+    /// Its cgroup was read at connect and names no workspace. False when it could not be read.
+    pub on_machine: bool,
     /// The app its process was launched as, from its systemd unit: what a window
     /// of a client that sets no app id is reported as.
     pub launched_app: Option<String>,
@@ -1285,6 +1287,7 @@ impl State {
             security_context: None,
             // Filled in by the socket sources, which have the peer credentials.
             workspace: None,
+            on_machine: false,
             launched_app: None,
             socket: Default::default(),
         }

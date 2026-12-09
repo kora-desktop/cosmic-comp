@@ -9,7 +9,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::os::fd::OwnedFd;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -20,6 +20,7 @@ use calloop::{
     timer::{TimeoutAction, Timer},
 };
 use futures_channel::mpsc::UnboundedSender;
+use smithay::reexports::wayland_server::Client;
 use smithay::{
     input::{
         Seat,
@@ -30,7 +31,7 @@ use smithay::{
 };
 
 use crate::{
-    handed_files::Ends,
+    handed_files::{Dragged, Hander},
     shell::{Shell, focus::target::KeyboardFocusTarget},
     state::State,
     utils::prelude::*,
@@ -49,10 +50,8 @@ struct Hover {
     dragging: bool,
     pending: Option<Pending>,
     naming: Option<Naming>,
-    /// The pid of the program the drag started in.
-    from: Option<u32>,
-    /// Where the drop landed, for the source to hand its file list over.
-    handed: Option<Arc<Mutex<Option<Ends>>>>,
+    /// The drag's file list, when it has one to hand over at the drop.
+    list: Option<List>,
 }
 
 /// A capture drag's ghost label and the channel that carries it to the preview.
@@ -84,12 +83,21 @@ impl DropLabel {
     }
 }
 
+/// A drag's file list: who wrote it, and how to ask its source for it at the drop.
+struct List {
+    from: Hander,
+    writer: Client,
+    mime: &'static str,
+    fetch: Box<dyn Fn(OwnedFd)>,
+    dragged: Arc<Dragged>,
+}
+
 /// The drag's source, which also hears whether the target under the pointer accepts it.
 pub struct Watched<S> {
-    inner: S,
+    inner: Arc<S>,
     accepted: Arc<AtomicBool>,
     ping: Option<Ping>,
-    handed: Arc<Mutex<Option<Ends>>>,
+    dragged: Arc<Dragged>,
 }
 
 impl<S: IsAlive> IsAlive for Watched<S> {
@@ -120,15 +128,10 @@ impl<S: Source> Source for Watched<S> {
     }
 
     fn send(&self, mime_type: &str, fd: OwnedFd) {
-        // A file list read before the drop is a peek: only a dropped one is handed over.
-        let ends = crate::handed_files::is_file_list(mime_type)
-            .then(|| *self.handed.lock().unwrap())
-            .flatten();
-        match ends {
-            Some(ends) => crate::handed_files::relay(ends, mime_type, fd, |source| {
-                self.inner.send(mime_type, source)
-            }),
-            None => self.inner.send(mime_type, fd),
+        if crate::handed_files::is_file_list(mime_type) {
+            crate::handed_files::read(&self.dragged, fd, |fd| self.inner.send(mime_type, fd));
+        } else {
+            self.inner.send(mime_type, fd);
         }
     }
 
@@ -158,47 +161,78 @@ fn with<R>(seat: &Seat<State>, f: impl FnOnce(&mut Hover) -> R) -> R {
     f(&mut cell.borrow_mut())
 }
 
-/// A drag began on `seat`, in the program with pid `from`. A capture's drag is watched so the
-/// preview can name its target.
+/// A drag began on `seat`. `writer` is the client whose file list it carries, when the press
+/// landed on it. A capture's drag is watched so the preview can name its target.
 pub fn started<S: Source>(
     state: &mut State,
     seat: &Seat<State>,
     source: S,
-    from: Option<u32>,
+    writer: Option<Client>,
 ) -> Watched<S> {
     let accepted = Arc::new(AtomicBool::new(false));
-    let capture = source
-        .metadata()
-        .is_some_and(|meta| meta.mime_types.iter().any(|mime| mime == CAPTURE_MIME));
+    let metadata = source.metadata();
+    let capture = metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.mime_types.iter().any(|m| m == CAPTURE_MIME));
     let mut ping = None;
     let naming = capture
         .then(|| watch(state, seat, &accepted, &mut ping))
         .flatten();
-    let handed = Arc::new(Mutex::new(None));
+    let inner = Arc::new(source);
+    let dragged = Arc::new(Dragged::default());
+    let list = writer.and_then(|writer| {
+        let mime = crate::handed_files::file_list_of(&metadata?.mime_types)?;
+        let source = inner.clone();
+        Some(List {
+            from: crate::handed_files::hander_of(&writer)?,
+            writer,
+            mime,
+            fetch: Box::new(move |fd| source.send(mime, fd)),
+            dragged: dragged.clone(),
+        })
+    });
     let old = with(seat, |hover| {
         hover.dragging = true;
-        hover.from = from;
-        hover.handed = Some(handed.clone());
+        hover.list = list;
         std::mem::replace(&mut hover.naming, naming)
     });
     if let Some(old) = old {
         state.common.event_loop_handle.remove(old.token);
     }
     Watched {
-        inner: source,
+        inner,
         accepted,
         ping,
-        handed,
+        dragged,
     }
 }
 
-/// The drop on `seat` landed on a surface of `to`: the file list it reads is handed over.
-pub fn dropped_on(seat: &Seat<State>, to: &smithay::reexports::wayland_server::Client) {
-    with(seat, |hover| {
-        if let Some(handed) = &hover.handed {
-            *handed.lock().unwrap() = crate::handed_files::ends(hover.from, to);
-        }
-    });
+/// The drag on `seat` ended, with a drop on a surface of `to` or on nothing. A dropped file
+/// list is handed over from what the source offers. A target that read it while the drag hovered opens the files as the drop
+/// arrives, so its drop waits a moment for the registry.
+pub fn dropped_on(state: &mut State, seat: &Seat<State>, to: Option<&Client>) {
+    let Some(list) = with(seat, |hover| hover.list.take()) else {
+        return;
+    };
+    // An app dropping on itself gains nothing.
+    let Some(to) = to.filter(|to| to.id() != list.writer.id()) else {
+        return;
+    };
+    let Some(ends) = crate::handed_files::ends(Some(&list.from), to) else {
+        return;
+    };
+    let peeked = crate::handed_files::at_drop(
+        ends,
+        list.mime,
+        &list.dragged,
+        &list.fetch,
+        crate::handed_files::tell_registry,
+    );
+    if peeked {
+        let mut backend = state.common.display_handle.backend_handle();
+        let _ = backend.flush(Some(list.writer.id()));
+        list.dragged.wait(crate::handed_files::DROP_HOLD);
+    }
 }
 
 fn watch(
@@ -436,10 +470,10 @@ mod tests {
         let heard = Arc::new(AtomicBool::new(false));
         let (ping, _answers) = make_ping().unwrap();
         let watched = Watched {
-            inner: Fake(heard.clone()),
+            inner: Arc::new(Fake(heard.clone())),
             accepted: Arc::new(AtomicBool::new(false)),
             ping: Some(ping),
-            handed: Arc::default(),
+            dragged: Arc::default(),
         };
         watched.accepted(Some(CAPTURE_MIME.to_owned()));
         assert!(heard.load(Ordering::Relaxed));
@@ -473,29 +507,21 @@ mod tests {
         fn finished(&self) {}
     }
 
-    /// After the drop the list goes by way of the registry, and still reaches the target whole.
+    /// A file list read while the drag hovers goes straight from the source to the target.
     #[test]
-    fn a_dropped_file_list_reaches_the_target() {
+    fn a_hovering_drags_file_list_reaches_the_target() {
         use smithay::reexports::rustix::pipe::{PipeFlags, pipe_with};
         use std::io::Read;
-        let read = |watched: &Watched<Lists>| {
-            let (read, write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
-            watched.send("text/uri-list", write);
-            let mut got = String::new();
-            std::fs::File::from(read).read_to_string(&mut got).unwrap();
-            got
-        };
         let watched = Watched {
-            inner: Lists,
+            inner: Arc::new(Lists),
             accepted: Arc::default(),
             ping: None,
-            handed: Arc::default(),
+            dragged: Arc::default(),
         };
-        assert_eq!(read(&watched), "file:///a\n", "before the drop");
-        *watched.handed.lock().unwrap() = Some(Ends {
-            from: u32::MAX,
-            to: u32::MAX,
-        });
-        assert_eq!(read(&watched), "file:///a\n", "after it");
+        let (read, write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        watched.send("text/uri-list", write);
+        let mut got = String::new();
+        std::fs::File::from(read).read_to_string(&mut got).unwrap();
+        assert_eq!(got, "file:///a\n");
     }
 }

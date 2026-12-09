@@ -110,7 +110,7 @@ impl SelectionHandler for State {
                 Some(source) => {
                     let from = source
                         .client()
-                        .and_then(|client| crate::handed_files::pid_of(&client));
+                        .and_then(|client| crate::handed_files::hander_of(&client));
                     crate::clipboard::on_new_clipboard(
                         self,
                         seat.clone(),
@@ -130,8 +130,9 @@ impl SelectionHandler for State {
         self.bridge_selection_to_xwayland(target, source.as_ref().map(|s| s.mime_types()));
     }
 
-    fn send_selection(
+    fn send_selection_to(
         &mut self,
+        reader: Option<&smithay::reexports::wayland_server::Client>,
         target: SelectionTarget,
         mime_type: String,
         fd: OwnedFd,
@@ -140,7 +141,7 @@ impl SelectionHandler for State {
     ) {
         match user_data {
             SelectionUserData::Persisted => {
-                crate::clipboard::serve_paste(self, &seat, &mime_type, fd)
+                crate::clipboard::serve_paste(self, &seat, reader, &mime_type, fd)
             }
             SelectionUserData::Xwayland(xwm_id) => {
                 if let Some(xwm) = self.common.xwm_for(*xwm_id)

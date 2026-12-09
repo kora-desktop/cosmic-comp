@@ -44,7 +44,9 @@ use smithay::{
             timer::{TimeoutAction, Timer},
         },
         rustix,
+        wayland_server::{Client, Resource, backend::ClientId, protocol::wl_surface::WlSurface},
     },
+    wayland::seat::WaylandFocus,
     wayland::selection::{
         SelectionTarget,
         data_device::{
@@ -55,7 +57,7 @@ use smithay::{
 };
 use tracing::debug;
 
-use crate::{state::State, wayland::handlers::selection::SelectionUserData};
+use crate::{handed_files::Hander, state::State, wayland::handlers::selection::SelectionUserData};
 
 /// Give up snapshotting a selection after this long, so a client that never
 /// finishes writing cannot pin the read sources / buffers indefinitely.
@@ -76,11 +78,9 @@ pub struct ClipboardState {
     active: Option<Snapshot>,
     /// The promoted selection currently being served from memory.
     cache: HashMap<String, Arc<[u8]>>,
-    /// The pid of the program that copied what is being snapshotted, then of what is cached.
-    incoming_from: Option<u32>,
-    from: Option<u32>,
-    /// A data-control client is reading: no paste the person made.
-    for_data_control: bool,
+    /// Who copied what is being snapshotted, then what is cached.
+    incoming_from: Option<Hander>,
+    from: Option<Hander>,
 }
 
 #[derive(Debug)]
@@ -120,7 +120,7 @@ pub fn on_new_clipboard(
     state: &mut State,
     seat: Seat<State>,
     mimes: Vec<String>,
-    from: Option<u32>,
+    from: Option<Hander>,
 ) {
     if mimes.is_empty() {
         return;
@@ -176,35 +176,60 @@ pub fn set_compositor_clipboard(
     state.bridge_selection_to_xwayland(SelectionTarget::Clipboard, Some(vec![mime]));
 }
 
-/// Run `read`, a data-control client's request, so a read it makes is not taken for a paste.
-pub fn for_data_control(state: &mut State, read: impl FnOnce(&mut State)) {
-    let was = std::mem::replace(&mut state.common.clipboard_state.for_data_control, true);
-    read(state);
-    state.common.clipboard_state.for_data_control = was;
-}
-
-/// [`serve`] a Wayland client's read. A file list pasted into the app with the keyboard focus
-/// is handed over first, so the app opens the files without asking.
-pub fn serve_paste(state: &State, seat: &Seat<State>, mime_type: &str, fd: OwnedFd) {
+/// [`serve`] `reader`'s read. A copied file list the person pastes into the focused app is
+/// handed over first, so the app opens the files without asking; any other read is not.
+pub fn serve_paste(
+    state: &State,
+    seat: &Seat<State>,
+    reader: Option<&Client>,
+    mime_type: &str,
+    fd: OwnedFd,
+) {
     let clipboard = &state.common.clipboard_state;
-    let ends = if crate::handed_files::is_file_list(mime_type) && !clipboard.for_data_control {
-        let to = seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
-            .and_then(|focus| {
-                smithay::wayland::seat::WaylandFocus::wl_surface(&focus).map(|s| s.into_owned())
-            })
-            .and_then(|surface| smithay::reexports::wayland_server::Resource::client(&surface));
-        to.and_then(|to| crate::handed_files::ends(clipboard.from, &to))
-    } else {
-        None
-    };
+    let ends = crate::handed_files::is_file_list(mime_type)
+        .then(|| pasted_into(seat, reader))
+        .flatten()
+        .and_then(|to| crate::handed_files::ends(clipboard.from.as_ref(), &to));
     match (ends, clipboard.cache.get(mime_type)) {
         (Some(ends), Some(bytes)) => {
             crate::handed_files::serve(ends, mime_type, bytes.to_vec(), fd)
         }
         _ => serve(state, mime_type, fd),
     }
+}
+
+/// When a key is pressed in a client's window, for telling a paste from any other read.
+#[derive(Default)]
+struct LastKeyPress(std::sync::Mutex<Option<(ClientId, std::time::Instant)>>);
+
+/// A key press went to `focus` on `seat`.
+pub fn key_pressed(seat: &Seat<State>, focus: Option<&WlSurface>) {
+    let pressed = focus
+        .and_then(Resource::client)
+        .map(|client| (client.id(), std::time::Instant::now()));
+    let data = seat.user_data();
+    data.insert_if_missing_threadsafe(LastKeyPress::default);
+    *data.get::<LastKeyPress>().unwrap().0.lock().unwrap() = pressed;
+}
+
+/// The focused client, when `reader`'s read is the person pasting into it.
+fn pasted_into(seat: &Seat<State>, reader: Option<&Client>) -> Option<Client> {
+    use crate::handed_files::Party;
+    let focused = seat
+        .get_keyboard()?
+        .current_focus()
+        .and_then(|focus| WaylandFocus::wl_surface(&focus).map(|s| s.into_owned()))
+        .and_then(|surface| surface.client())?;
+    let key = seat
+        .user_data()
+        .get::<LastKeyPress>()
+        .and_then(|last| last.0.lock().unwrap().clone());
+    let paste = crate::handed_files::is_paste(
+        reader.map(Party::of).as_ref(),
+        &Party::of(&focused),
+        key.as_ref().map(|(client, at)| (client, at.elapsed())),
+    );
+    paste.then_some(focused)
 }
 
 /// Write cached bytes for `mime_type` to `fd` on a detached thread. Used when a
@@ -449,7 +474,7 @@ fn promote(state: &mut State, snapshot: Snapshot) {
     let mimes: Vec<String> = snapshot.collected.keys().cloned().collect();
     let dh = state.common.display_handle.clone();
     set_data_device_selection(&dh, &snapshot.seat, mimes, SelectionUserData::Persisted);
-    state.common.clipboard_state.from = state.common.clipboard_state.incoming_from;
+    state.common.clipboard_state.from = state.common.clipboard_state.incoming_from.clone();
     state.common.clipboard_state.cache = snapshot
         .collected
         .into_iter()

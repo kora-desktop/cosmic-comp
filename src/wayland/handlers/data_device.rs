@@ -13,7 +13,10 @@ use smithay::{
     },
     reexports::wayland_server::{
         Resource,
-        protocol::{wl_data_device_manager::DndAction as WlDndAction, wl_surface::WlSurface},
+        protocol::{
+            wl_data_device_manager::DndAction as WlDndAction, wl_data_source::WlDataSource,
+            wl_surface::WlSurface,
+        },
     },
     utils::{IsAlive, Logical, Point, Rectangle},
     wayland::{
@@ -138,10 +141,17 @@ impl WaylandDndGrabHandler for State {
         serial: smithay::utils::Serial,
         type_: GrabType,
     ) {
-        let from = drag_origin(&seat, type_)
-            .and_then(|surface| surface.client())
-            .and_then(|client| crate::handed_files::pid_of(&client));
-        let source = crate::input::dnd_hover::started(self, &seat, source, from);
+        // The list is its writer's only when the press landed on that client too.
+        let offered = (&source as &dyn std::any::Any)
+            .downcast_ref::<WlDataSource>()
+            .and_then(Resource::client);
+        let pressed = drag_origin(&seat, type_).and_then(|surface| surface.client());
+        let writer = crate::handed_files::drag_writer(
+            offered.as_ref().map(|client| client.id()),
+            pressed.as_ref().map(|client| client.id()),
+        )
+        .and(offered);
+        let source = crate::input::dnd_hover::started(self, &seat, source, writer);
         let user_data = seat.user_data();
         user_data.insert_if_missing_threadsafe::<Mutex<Option<DnDIcon>>, _>(Default::default);
 
@@ -204,9 +214,8 @@ impl DndGrabHandler for State {
             None => None,
         }
         .and_then(|surface| surface.client());
-        if let (true, Some(to)) = (validated, to) {
-            crate::input::dnd_hover::dropped_on(&seat, &to);
-        }
+        let to = to.filter(|_| validated);
+        crate::input::dnd_hover::dropped_on(self, &seat, to.as_ref());
         if validated && target.is_some() {
             crate::input::dnd_hover::dropped(self, &seat, location.as_global());
         } else {
@@ -235,7 +244,7 @@ impl DndGrabHandler for State {
     }
 }
 
-/// The surface a drag started on: its client is the one offering the data.
+/// The surface the press that began a drag landed on.
 fn drag_origin(seat: &Seat<State>, type_: GrabType) -> Option<WlSurface> {
     let focus = match type_ {
         GrabType::Pointer => seat.get_pointer()?.grab_start_data()?.focus?.0,

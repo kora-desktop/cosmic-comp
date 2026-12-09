@@ -552,9 +552,7 @@ impl Held {
 
     fn run(self, state: &mut State) {
         match self {
-            Held::Request(pending) => {
-                crate::clipboard::for_data_control(state, |state| pending.run(state))
-            }
+            Held::Request(pending) => pending.run(state),
             Held::Frame(session, frame) => {
                 crate::wayland::handlers::image_copy_capture::capture_frame(state, &session, frame)
             }

@@ -441,6 +441,12 @@ impl State {
                                 let result = Self::filter_keyboard_input(
                                     data, &event, &seat, modifiers, handle, serial,
                                 );
+                                if matches!(result, FilterResult::Forward)
+                                    && state == KeyState::Pressed
+                                {
+                                    let to = current_focus.as_ref().and_then(|f| f.wl_surface());
+                                    crate::clipboard::key_pressed(&seat, to.as_deref());
+                                }
 
                                 if (matches!(result, FilterResult::Forward)
                                     && !seat.get_keyboard().unwrap().is_grabbed()

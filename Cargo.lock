@@ -3798,7 +3798,7 @@ dependencies = [
 [[package]]
 name = "kora-workspaces-client"
 version = "0.1.0"
-source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=935f7ab74d155821f8c5e38c9f55e7c9f8b29465#935f7ab74d155821f8c5e38c9f55e7c9f8b29465"
+source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=302e8df2556353c9b66bb694d4e448985bdf0dca#302e8df2556353c9b66bb694d4e448985bdf0dca"
 dependencies = [
  "futures-util",
  "zbus",
@@ -6651,7 +6651,7 @@ checksum = "ba467056f1b547ed52077911161fc86985becbc60e8e1857c8a144dab0def891"
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/playtron-os/smithay.git?rev=2845f7da31e2e8f0cfb16953fb4295b9a5153271#2845f7da31e2e8f0cfb16953fb4295b9a5153271"
+source = "git+https://github.com/playtron-os/smithay.git?rev=9cfd44d1d3609a2969d9995f83b36295411c869c#9cfd44d1d3609a2969d9995f83b36295411c869c"
 dependencies = [
  "aliasable",
  "appendlist",
