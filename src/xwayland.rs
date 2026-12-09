@@ -1808,6 +1808,11 @@ impl XwmHandler for State {
                 SelectionUserData::Xwayland(xwm),
             ),
         }
+        if selection == SelectionTarget::Primary {
+            let client = self.common.xwayland_for(xwm).map(|x| x.client.clone());
+            self.common.primary_selection_owner =
+                crate::wayland::handlers::selection::focused_surface_of(&seat, client.as_ref());
+        }
         // Setting it here tells no handler, so the other X servers hear it now.
         self.bridge_selection_to_other_xwayland(selection, Some(mime_types), Some(xwm));
     }
@@ -1815,6 +1820,7 @@ impl XwmHandler for State {
     fn cleared_selection(&mut self, xwm: XwmId, selection: SelectionTarget) {
         let shell = self.common.shell.read();
         let mut cleared = false;
+        let mut owner_cleared = false;
         for seat in shell.seats.iter() {
             match selection {
                 SelectionTarget::Clipboard => {
@@ -1831,11 +1837,15 @@ impl XwmHandler for State {
                     {
                         clear_primary_selection(&self.common.display_handle, seat);
                         cleared = true;
+                        owner_cleared = true;
                     }
                 }
             }
         }
         drop(shell);
+        if owner_cleared {
+            self.common.primary_selection_owner = None;
+        }
         if cleared {
             self.bridge_selection_to_other_xwayland(selection, None, Some(xwm));
         }
