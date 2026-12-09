@@ -156,6 +156,11 @@ impl<T> OverlayKeys<T> {
 pub struct ModifiersShortcutQueue(RefCell<Option<shortcuts::Binding>>);
 
 impl SupressedKeys {
+    /// Stops withholding `code`: its release goes where its press now went.
+    pub(crate) fn forget(&self, code: Keycode) {
+        self.0.borrow_mut().retain(|(key, _)| *key != code);
+    }
+
     fn add(&self, keysym: &KeysymHandle, token: impl Into<Option<RegistrationToken>>) {
         self.0.borrow_mut().push((keysym.raw_code(), token.into()));
     }
@@ -406,6 +411,9 @@ impl State {
                             .input_forward_bypassing_grab(self, keycode, state, serial, time, true);
                         return;
                     }
+
+                    // A Speech to Text press this key cuts short goes to the app first.
+                    self.end_speech_wait(&seat, keycode, state == KeyState::Pressed);
 
                     if let Some((action, pattern)) = keyboard
                         .input(

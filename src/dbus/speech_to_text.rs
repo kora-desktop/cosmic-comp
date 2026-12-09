@@ -8,17 +8,65 @@
 //! host's, through input-method-v2. With no host on the bus the binding is not ours:
 //! the key goes to the focused app. A hold over an app that claimed its holds goes to
 //! that app alone, which dictates into its own field.
+//!
+//! The binding is also an app shortcut (Ctrl+Space completes in editors), so a press is
+//! a hold only once it has lasted `HOLD_AFTER`. Until then it waits, and a shorter one
+//! goes to the focused app as the press and release it was.
 
-use calloop::LoopHandle;
+use std::time::Duration;
+
+use calloop::{
+    LoopHandle,
+    timer::{TimeoutAction, Timer},
+};
 use cosmic_settings_config::shortcuts;
 use futures_executor::ThreadPool;
 use futures_util::StreamExt;
 use kora_stt_client::{Announcer, BUS_NAME, HOST_NAME, Hold, Inline, InlineClaims, OBJECT_PATH};
-use smithay::input::keyboard::{Keysym, ModifiersState};
+use smithay::{
+    backend::input::{InputTime, KeyState},
+    input::{
+        Seat,
+        keyboard::{Keycode, Keysym, ModifiersState},
+    },
+    utils::SERIAL_COUNTER,
+};
 use tracing::{debug, warn};
 use zbus::object_server::SignalEmitter;
 
-use crate::state::State;
+use crate::{
+    shell::{SeatExt, focus::target::KeyboardFocusTarget},
+    state::State,
+};
+
+/// How long the binding is down before it is a hold. A shorter press is the focused
+/// app's, and a hold is heard from this much later.
+pub const HOLD_AFTER: Duration = Duration::from_millis(250);
+
+/// The binding's key going down, kept from the app until it is a hold or a tap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Press {
+    pub code: Keycode,
+    pub time: InputTime,
+}
+
+/// What a key or the timer means to a press that waits to be a hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waited {
+    /// Nothing to hand over: no press waits, it goes on waiting, or it became a hold.
+    Kept,
+    /// It was a tap: this press goes to the focused app, ahead of the key that ended it.
+    Tap(Press),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Waiting {
+    /// Which wait this is, so the timer of an earlier press starts nothing.
+    id: u32,
+    press: Press,
+    binding: shortcuts::Binding,
+    app_id: String,
+}
 
 /// What the keyboard filter does with a key pressed or released during a hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +89,8 @@ struct Held {
 #[derive(Debug)]
 pub struct SpeechToText {
     events: futures_channel::mpsc::UnboundedSender<Step>,
+    waiting: Option<Waiting>,
+    last_wait: u32,
     hold: Option<Held>,
     last_session: u32,
     /// Whether a dictation host owns its name, so the binding is ours to take.
@@ -107,6 +157,8 @@ impl SpeechToText {
     ) -> Self {
         Self {
             events,
+            waiting: None,
+            last_wait: 0,
             hold: None,
             last_session: 0,
             host: false,
@@ -136,8 +188,58 @@ impl SpeechToText {
         self.hold.as_ref().map(|hold| hold.key)
     }
 
-    /// The binding was pressed over `app_id`. A binding without a key cannot be held,
-    /// and nothing is held without a host, even over an app that claimed its holds.
+    /// The binding went down over `app_id`. Returns the wait to time: `held` makes it a
+    /// hold, a key before that a tap. `None` when nothing can be held, as in `start`.
+    pub fn press(
+        &mut self,
+        binding: &shortcuts::Binding,
+        app_id: String,
+        press: Press,
+    ) -> Option<u32> {
+        if binding.key.is_none() || self.hold.is_some() || self.waiting.is_some() || !self.host {
+            return None;
+        }
+        self.last_wait = self.last_wait.wrapping_add(1);
+        self.waiting = Some(Waiting {
+            id: self.last_wait,
+            press,
+            binding: binding.clone(),
+            app_id,
+        });
+        Some(self.last_wait)
+    }
+
+    /// A key while a press waits. Any but a repeat of the waiting key makes it a tap:
+    /// its release, a modifier let go, another key.
+    pub fn waiting_key(&mut self, code: Keycode, pressed: bool) -> Waited {
+        match self.waiting.take() {
+            Some(waiting) if pressed && waiting.press.code == code => {
+                self.waiting = Some(waiting);
+                Waited::Kept
+            }
+            Some(waiting) => Waited::Tap(waiting.press),
+            None => Waited::Kept,
+        }
+    }
+
+    /// `HOLD_AFTER` passed for wait `id`: the hold starts. A host gone in between
+    /// leaves the key to the app.
+    pub fn held(&mut self, id: u32) -> Waited {
+        if self.waiting.as_ref().is_none_or(|waiting| waiting.id != id) {
+            return Waited::Kept;
+        }
+        let Some(waiting) = self.waiting.take() else {
+            return Waited::Kept;
+        };
+        if !self.host {
+            return Waited::Tap(waiting.press);
+        }
+        self.start(&waiting.binding, waiting.app_id);
+        Waited::Kept
+    }
+
+    /// A hold starts over `app_id`. A binding without a key cannot be held, and nothing
+    /// is held without a host, even over an app that claimed its holds.
     pub fn start(&mut self, binding: &shortcuts::Binding, app_id: String) {
         let Some(key) = binding.key else {
             return;
@@ -210,6 +312,80 @@ impl SpeechToText {
     fn send(&self, hold: Hold) {
         let inline = self.hold.as_ref().is_some_and(|held| held.inline);
         let _ = self.events.unbounded_send(Step { hold, inline });
+    }
+}
+
+impl State {
+    /// The binding went down: it is a hold if it is still down after `HOLD_AFTER`.
+    pub fn speech_binding_pressed(
+        &mut self,
+        seat: &Seat<State>,
+        binding: &shortcuts::Binding,
+        time: InputTime,
+    ) {
+        let keyboard = seat.get_keyboard().unwrap();
+        let app_id = match keyboard.current_focus() {
+            Some(KeyboardFocusTarget::Element(mapped)) => mapped.active_window().app_id(),
+            Some(KeyboardFocusTarget::Fullscreen(surface)) => surface.app_id(),
+            _ => String::new(),
+        };
+        // The key that matched the binding, as the keyboard filter matches it.
+        let code = binding.key.and_then(|key| {
+            keyboard.with_pressed_keysyms(|keys| {
+                keys.iter()
+                    .find(|pressed| {
+                        pressed.raw_syms().contains(&key)
+                            || pressed.raw_latin_sym_or_raw_current_sym() == Some(key)
+                    })
+                    .map(|pressed| pressed.raw_code())
+            })
+        });
+        let Some(code) = code else {
+            self.common.speech_to_text.start(binding, app_id);
+            return;
+        };
+        let speech = &mut self.common.speech_to_text;
+        let Some(wait) = speech.press(binding, app_id, Press { code, time }) else {
+            return;
+        };
+        let timer = Timer::from_duration(HOLD_AFTER);
+        let timed = self
+            .common
+            .event_loop_handle
+            .insert_source(timer, move |_, _, state| {
+                if let Waited::Tap(press) = state.common.speech_to_text.held(wait) {
+                    let seat = state.common.shell.read().seats.last_active().clone();
+                    state.give_speech_press_to_app(&seat, press);
+                }
+                TimeoutAction::Drop
+            });
+        if let Err(err) = timed {
+            warn!(?err, "Cannot time the Speech to Text hold, starting it now");
+            self.common.speech_to_text.held(wait);
+        }
+    }
+
+    /// A key arrived: a press still waiting was a tap, and reaches the app ahead of it.
+    pub fn end_speech_wait(&mut self, seat: &Seat<State>, code: Keycode, pressed: bool) {
+        if let Waited::Tap(press) = self.common.speech_to_text.waiting_key(code, pressed) {
+            self.give_speech_press_to_app(seat, press);
+        }
+    }
+
+    /// The keyboard already counts the key as down, so only the app is told, and the
+    /// key's release then follows its press.
+    fn give_speech_press_to_app(&mut self, seat: &Seat<State>, press: Press) {
+        seat.supressed_keys().forget(press.code);
+        let serial = SERIAL_COUNTER.next_serial();
+        let keyboard = seat.get_keyboard().unwrap();
+        keyboard.input_forward(
+            self,
+            press.code,
+            KeyState::Pressed,
+            serial,
+            press.time,
+            false,
+        );
     }
 }
 
@@ -491,5 +667,154 @@ mod tests {
         speech.start(&ctrl_space(), "inc.kora.Game".into());
         assert!(!speech.is_holding());
         assert!(sent(&mut queue).is_empty());
+    }
+
+    const SPACE: u32 = 65;
+    const CTRL: u32 = 37;
+
+    fn space_down() -> Press {
+        Press {
+            code: Keycode::new(SPACE),
+            time: InputTime::from_millis(100),
+        }
+    }
+
+    fn key(code: u32) -> Keycode {
+        Keycode::new(code)
+    }
+
+    /// Ctrl+Space tapped in an editor: the app gets the press, then the release, once
+    /// each, and nobody is told to listen.
+    #[test]
+    fn a_short_press_goes_to_the_app_and_starts_nothing() {
+        let (mut speech, mut queue) = speech();
+        assert!(
+            speech
+                .press(&ctrl_space(), "dev.zed.Zed".into(), space_down())
+                .is_some()
+        );
+        assert!(!speech.is_holding(), "a press is not yet a hold");
+
+        // Its release: the press is handed over first, and the release is no hold's.
+        assert_eq!(
+            speech.waiting_key(key(SPACE), false),
+            Waited::Tap(space_down())
+        );
+        assert_eq!(
+            speech.key(false, true, Keysym::space, &ctrl(true)),
+            KeyOutcome::Pass
+        );
+        assert_eq!(speech.waiting_key(key(CTRL), false), Waited::Kept);
+        assert!(sent(&mut queue).is_empty());
+    }
+
+    /// Held past the wait: the hold starts, and the app is handed neither the press nor
+    /// anything after it.
+    #[test]
+    fn a_press_held_long_enough_starts_a_hold_the_app_never_sees() {
+        let (mut speech, mut queue) = speech();
+        let wait = speech
+            .press(&ctrl_space(), "inc.kora.Mail".into(), space_down())
+            .unwrap();
+        assert_eq!(speech.held(wait), Waited::Kept);
+        assert!(speech.is_holding());
+        assert_eq!(speech.waiting_key(key(SPACE), false), Waited::Kept);
+        speech.key(false, true, Keysym::space, &ctrl(true));
+        assert_eq!(
+            sent(&mut queue),
+            [
+                Hold::Started {
+                    session: 1,
+                    app_id: "inc.kora.Mail".into()
+                },
+                Hold::Finished(1)
+            ]
+        );
+    }
+
+    /// A repeat of the key is neither a tap while it waits nor anything during the hold.
+    #[test]
+    fn a_repeat_of_the_key_never_reaches_the_app() {
+        let (mut speech, mut queue) = speech();
+        let wait = speech
+            .press(&ctrl_space(), String::new(), space_down())
+            .unwrap();
+        assert_eq!(speech.waiting_key(key(SPACE), true), Waited::Kept);
+        assert!(sent(&mut queue).is_empty());
+        assert_eq!(
+            speech.held(wait),
+            Waited::Kept,
+            "the repeat kept it waiting"
+        );
+        assert_eq!(speech.waiting_key(key(SPACE), true), Waited::Kept);
+        assert_eq!(
+            speech.key(true, true, Keysym::space, &ctrl(true)),
+            KeyOutcome::Swallow
+        );
+        assert_eq!(sent(&mut queue).len(), 1, "one hold, started once");
+    }
+
+    /// Ctrl let go before Space, or another key typed: the press goes to the app ahead
+    /// of that key, so the app sees them in the order they were typed.
+    #[test]
+    fn a_modifier_let_go_or_another_key_hands_the_press_over_first() {
+        let (mut speech, mut queue) = speech();
+        speech.press(&ctrl_space(), String::new(), space_down());
+        assert_eq!(
+            speech.waiting_key(key(CTRL), false),
+            Waited::Tap(space_down())
+        );
+        let wait = speech.press(&ctrl_space(), String::new(), space_down());
+        assert_eq!(speech.waiting_key(key(38), true), Waited::Tap(space_down()));
+        // The first press's timer must not start a hold for a press already handed over.
+        assert_eq!(speech.held(wait.unwrap()), Waited::Kept);
+        assert!(!speech.is_holding());
+        assert!(sent(&mut queue).is_empty());
+    }
+
+    #[test]
+    fn the_timer_of_an_earlier_press_does_not_start_the_next_one() {
+        let (mut speech, mut queue) = speech();
+        let first = speech
+            .press(&ctrl_space(), String::new(), space_down())
+            .unwrap();
+        speech.waiting_key(key(SPACE), false);
+        let second = speech
+            .press(&ctrl_space(), String::new(), space_down())
+            .unwrap();
+        assert_eq!(speech.held(first), Waited::Kept);
+        assert!(!speech.is_holding());
+        assert_eq!(speech.held(second), Waited::Kept);
+        assert!(speech.is_holding());
+        assert_eq!(sent(&mut queue).len(), 1);
+    }
+
+    /// The key was withheld for a host that then left: it must not be lost.
+    #[test]
+    fn the_host_leaving_during_the_wait_leaves_the_press_to_the_app() {
+        let (mut speech, mut queue) = speech();
+        let wait = speech
+            .press(&ctrl_space(), String::new(), space_down())
+            .unwrap();
+        speech.set_host(false);
+        assert_eq!(speech.held(wait), Waited::Tap(space_down()));
+        assert!(!speech.is_holding());
+        assert!(sent(&mut queue).is_empty());
+    }
+
+    #[test]
+    fn nothing_waits_without_a_host_or_during_a_hold() {
+        let (mut speech, _queue) = without_host();
+        assert_eq!(
+            speech.press(&ctrl_space(), String::new(), space_down()),
+            None
+        );
+        speech.set_host(true);
+        speech.start(&ctrl_space(), String::new());
+        assert_eq!(
+            speech.press(&ctrl_space(), String::new(), space_down()),
+            None
+        );
+        assert_eq!(speech.waiting_key(key(SPACE), false), Waited::Kept);
     }
 }
