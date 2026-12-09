@@ -438,14 +438,14 @@ impl State {
                                 });
                                 let sym = handle.modified_sym();
 
+                                let pastes = state == KeyState::Pressed
+                                    && crate::clipboard::is_paste_key(modifiers, &handle);
                                 let result = Self::filter_keyboard_input(
                                     data, &event, &seat, modifiers, handle, serial,
                                 );
-                                if matches!(result, FilterResult::Forward)
-                                    && state == KeyState::Pressed
-                                {
+                                if pastes && matches!(result, FilterResult::Forward) {
                                     let to = current_focus.as_ref().and_then(|f| f.wl_surface());
-                                    crate::clipboard::key_pressed(&seat, to.as_deref());
+                                    crate::clipboard::paste_pressed(&seat, to.as_deref());
                                 }
 
                                 if (matches!(result, FilterResult::Forward)

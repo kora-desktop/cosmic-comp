@@ -7,7 +7,7 @@
 //! Both ends are named by what the compositor holds for a client since it connected: its
 //! workspace and app, or the machine. A drop is handed over from the list its source offers,
 //! whatever the target read while the drag hovered. A read of a copied list is handed over
-//! only when it is a paste: see [`is_paste`].
+//! only when it is a paste: see [`is_paste`] and [`is_paste_chord`].
 
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -15,7 +15,10 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 pub use kora_workspaces_client::display::{Handed, Hander};
-use smithay::reexports::{rustix, wayland_server::Client};
+use smithay::{
+    input::keyboard::Keysym,
+    reexports::{rustix, wayland_server::Client},
+};
 use tracing::debug;
 
 use crate::{display_grants::Subject, state::ClientState};
@@ -31,9 +34,12 @@ const MOST: usize = 1 << 20;
 /// How long a read of the list waits on the registry before the app gets the list anyway.
 const WAIT: Duration = Duration::from_secs(2);
 
-/// How long a drop is held back for the registry when the target read the list while the drag
-/// hovered: such an app does not read again, and opens the files as the drop arrives.
+/// The longest a drop is kept from a target that read the list while the drag hovered: such an
+/// app opens the files as the drop arrives, so the registry must hear first.
 pub const DROP_HOLD: Duration = Duration::from_millis(150);
+
+/// The V key's place on the keyboard, as xkb numbers it.
+const V_KEY: u32 = 47 + 8;
 
 /// The program the files come from, and the boxed app they go to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,10 +138,38 @@ impl Party<smithay::reexports::wayland_server::backend::ClientId> {
     }
 }
 
+/// What is held down with a key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct With {
+    pub ctrl: bool,
+    pub shift: bool,
+    /// Alt or the logo key: neither belongs to a paste.
+    pub other: bool,
+}
+
+/// Whether a key press is a paste chord: Ctrl+V, Ctrl+Shift+V or Shift+Insert. A paste from a
+/// menu or a middle click has none, so its files still ask.
+///
+/// V is the key that types it in the layout in use (`syms`) or in another one (`latin`), so a
+/// non-Latin layout pastes too; where no layout has a Latin letter on the key, V by its place.
+pub fn is_paste_chord(with: With, syms: &[Keysym], latin: Option<Keysym>, code: u32) -> bool {
+    if with.other {
+        return false;
+    }
+    let types = |sym: Keysym| syms.contains(&sym) || latin == Some(sym);
+    let unlettered = !syms
+        .iter()
+        .chain(&latin)
+        .any(|sym| sym.key_char().is_some_and(|typed| typed.is_ascii()));
+    let v = types(Keysym::v) || types(Keysym::V) || (unlettered && code == V_KEY);
+    let insert = types(Keysym::Insert) || types(Keysym::KP_Insert);
+    (with.ctrl && v) || (with.shift && !with.ctrl && insert)
+}
+
 /// Whether a read of the copied file list is the person pasting into the focused app: the
 /// app with the keyboard reads it, on its window's connection or another of the same process
-/// (a toolkit's data control), just after a key press went to its own window. A copy alone
-/// hands nothing over: a read with no key press, or by anyone else, is not a paste.
+/// (a toolkit's data control), just after a paste chord went to its own window. A copy alone
+/// hands nothing over: a read with no paste chord, or by anyone else, is not a paste.
 pub fn is_paste<C: PartialEq>(
     reader: Option<&Party<C>>,
     focused: &Party<C>,
@@ -228,14 +262,15 @@ impl Dragged {
 }
 
 /// A drop landed on the app at `ends`: ask the source for its list through `fetch` and have
-/// `tell` hand its files over, whatever the target read earlier. Whether the target read the
-/// list before the drop, so it will open the files without reading again.
+/// `tell` hand its files over, whatever the target read earlier, then run `then`. Whether the
+/// target read the list before the drop, so it will open the files without reading again.
 pub fn at_drop(
     ends: Ends,
     mime: &'static str,
     dragged: &Arc<Dragged>,
     fetch: impl FnOnce(OwnedFd),
     tell: impl FnOnce(&Ends, Vec<String>, Handed) + Send + 'static,
+    then: impl FnOnce() + Send + 'static,
 ) -> bool {
     let Ok((read, write)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) else {
         return false;
@@ -250,6 +285,7 @@ pub fn at_drop(
                 tell(&ends, uris, Handed::Dropped);
             }
             hearing.told();
+            then();
         });
     if let Err(err) = spawned {
         debug!(?err, "could not hand a dropped file list over");
@@ -283,14 +319,14 @@ pub fn read(dragged: &Arc<Dragged>, fd: OwnedFd, send: impl FnOnce(OwnedFd)) {
     }
 }
 
-/// Give `fd` the pasted file list `bytes`, once the registry heard of its files.
-pub fn serve(ends: Ends, mime: &str, bytes: Vec<u8>, fd: OwnedFd) {
+/// Give `fd` the pasted file list `bytes`, once the registry heard of its files on `bus`.
+pub fn serve(bus: Option<zbus::Connection>, ends: Ends, mime: &str, bytes: Vec<u8>, fd: OwnedFd) {
     let mime = mime.to_string();
     let spawned = std::thread::Builder::new()
         .name("handed-files".into())
         .spawn(move || {
             if let Some(uris) = listed(&mime, &bytes) {
-                tell_registry(&ends, uris, Handed::Pasted);
+                tell_registry(bus, &ends, uris, Handed::Pasted);
             }
             if let Err(err) = std::fs::File::from(fd).write_all(&bytes) {
                 debug!(?err, "could not hand an app its file list");
@@ -301,14 +337,18 @@ pub fn serve(ends: Ends, mime: &str, bytes: Vec<u8>, fd: OwnedFd) {
     }
 }
 
-/// Tell the registry of the files handed over, and wait for it [`WAIT`] at the longest.
-pub fn tell_registry(ends: &Ends, uris: Vec<String>, how: Handed) {
+/// Tell the registry of the files handed over on `bus`, the compositor's own session
+/// connection, and wait for it [`WAIT`] at the longest. Never called on the main thread.
+pub fn tell_registry(bus: Option<zbus::Connection>, ends: &Ends, uris: Vec<String>, how: Handed) {
+    let Some(bus) = bus else {
+        return debug!("no session bus to tell the registry on; the gate may ask");
+    };
     let (told, heard) = mpsc::channel();
     let ends = ends.clone();
     let asked = std::thread::Builder::new()
         .name("handed-files-tell".into())
         .spawn(move || {
-            let _ = told.send(futures_executor::block_on(tell(&ends, &uris, how)));
+            let _ = told.send(futures_executor::block_on(tell(&bus, &ends, &uris, how)));
         });
     match asked.map(|_| heard.recv_timeout(WAIT)) {
         Ok(Ok(Ok(count))) => debug!(count, ?how, "the registry heard of the files handed over"),
@@ -317,10 +357,14 @@ pub fn tell_registry(ends: &Ends, uris: Vec<String>, how: Handed) {
     }
 }
 
-async fn tell(ends: &Ends, uris: &[String], how: Handed) -> zbus::Result<u32> {
-    let conn = zbus::Connection::session().await?;
+async fn tell(
+    bus: &zbus::Connection,
+    ends: &Ends,
+    uris: &[String],
+    how: Handed,
+) -> zbus::Result<u32> {
     kora_workspaces_client::display::hand_files(
-        &conn,
+        bus,
         &ends.from,
         &ends.workspace,
         &ends.app,
@@ -430,10 +474,124 @@ mod tests {
         assert_eq!(hander(true, None, tagged("slate"), None), None);
     }
 
-    /// A copy alone opens nothing: the focused app must read the list just after a key press
-    /// in its own window.
+    const CTRL: With = With {
+        ctrl: true,
+        shift: false,
+        other: false,
+    };
+    const SHIFT: With = With {
+        ctrl: false,
+        shift: true,
+        other: false,
+    };
+    const CTRL_SHIFT: With = With {
+        ctrl: true,
+        shift: true,
+        other: false,
+    };
+    // Keys by their place, as xkb numbers them.
+    const A_KEY: u32 = 30 + 8;
+    const INSERT_KEY: u32 = 110 + 8;
+    const PERIOD_KEY: u32 = 52 + 8;
+
     #[test]
-    fn a_read_is_a_paste_only_after_a_key_press_in_the_focused_app() {
+    fn ctrl_v_is_a_paste_chord() {
+        assert!(is_paste_chord(CTRL, &[Keysym::v], Some(Keysym::v), V_KEY));
+        // Caps Lock on.
+        assert!(is_paste_chord(CTRL, &[Keysym::V], Some(Keysym::V), V_KEY));
+    }
+
+    /// A terminal's paste.
+    #[test]
+    fn ctrl_shift_v_is_a_paste_chord() {
+        assert!(is_paste_chord(
+            CTRL_SHIFT,
+            &[Keysym::v],
+            Some(Keysym::v),
+            V_KEY
+        ));
+    }
+
+    #[test]
+    fn shift_insert_is_a_paste_chord() {
+        let insert = [Keysym::Insert];
+        assert!(is_paste_chord(
+            SHIFT,
+            &insert,
+            Some(Keysym::Insert),
+            INSERT_KEY
+        ));
+        let keypad = [Keysym::KP_Insert];
+        assert!(is_paste_chord(SHIFT, &keypad, Some(Keysym::KP_Insert), 90));
+        // Insert alone, and Ctrl+Insert, which copies.
+        let alone = With::default();
+        assert!(!is_paste_chord(
+            alone,
+            &insert,
+            Some(Keysym::Insert),
+            INSERT_KEY
+        ));
+        assert!(!is_paste_chord(
+            CTRL,
+            &insert,
+            Some(Keysym::Insert),
+            INSERT_KEY
+        ));
+        assert!(!is_paste_chord(
+            CTRL_SHIFT,
+            &insert,
+            Some(Keysym::Insert),
+            INSERT_KEY
+        ));
+    }
+
+    /// Typing in an app hands it nothing: the review's case of one letter after a copy.
+    #[test]
+    fn a_plain_letter_is_not_a_paste_chord() {
+        let alone = With::default();
+        assert!(!is_paste_chord(alone, &[Keysym::a], Some(Keysym::a), A_KEY));
+        assert!(!is_paste_chord(alone, &[Keysym::v], Some(Keysym::v), V_KEY));
+        assert!(!is_paste_chord(SHIFT, &[Keysym::v], Some(Keysym::v), V_KEY));
+        // Another shortcut, and V with Alt or the logo key.
+        assert!(!is_paste_chord(CTRL, &[Keysym::a], Some(Keysym::a), A_KEY));
+        let other = With {
+            other: true,
+            ..CTRL
+        };
+        assert!(!is_paste_chord(other, &[Keysym::v], Some(Keysym::v), V_KEY));
+    }
+
+    /// On a Russian layout the V key types a Cyrillic letter: it pastes by what it types on
+    /// the Latin layout beside it, or by its place when there is no Latin layout at all.
+    #[test]
+    fn a_non_latin_layout_pastes_with_the_key_that_is_v() {
+        let em = [Keysym::Cyrillic_em];
+        assert!(is_paste_chord(CTRL, &em, Some(Keysym::v), V_KEY));
+        assert!(is_paste_chord(CTRL_SHIFT, &em, Some(Keysym::v), V_KEY));
+        assert!(is_paste_chord(CTRL, &em, Some(Keysym::Cyrillic_em), V_KEY));
+        // Another Cyrillic key, with and without a Latin layout.
+        let ef = [Keysym::Cyrillic_ef];
+        assert!(!is_paste_chord(CTRL, &ef, Some(Keysym::a), A_KEY));
+        assert!(!is_paste_chord(CTRL, &ef, Some(Keysym::Cyrillic_ef), A_KEY));
+    }
+
+    /// Where a Latin layout moves its letters, the key that types V pastes, not V's place.
+    #[test]
+    fn a_latin_layout_pastes_with_the_key_that_types_v() {
+        // Dvorak: V is on the period key, and K on the V key.
+        assert!(is_paste_chord(
+            CTRL,
+            &[Keysym::v],
+            Some(Keysym::v),
+            PERIOD_KEY
+        ));
+        assert!(!is_paste_chord(CTRL, &[Keysym::k], Some(Keysym::k), V_KEY));
+    }
+
+    /// A copy alone opens nothing: the focused app must read the list just after a paste
+    /// chord in its own window.
+    #[test]
+    fn a_read_is_a_paste_only_after_a_paste_chord_in_the_focused_app() {
         let party = |client: u8, process: Option<u32>| Party {
             client,
             process: process.map(|pid| (pid, "work".to_string(), "chat".to_string())),
@@ -441,9 +599,9 @@ mod tests {
         let focused = party(1, Some(40));
         let just = Duration::from_millis(20);
         assert!(is_paste(Some(&focused), &focused, Some((&1, just))));
-        // Clicked only, or focused only: no key press.
+        // Clicked only, focused only, or typed in: no paste chord.
         assert!(!is_paste(Some(&focused), &focused, None));
-        // A key press long ago, or in another app's window.
+        // A paste chord long ago, or in another app's window.
         let late = PASTE_FOLLOWS_KEY_WITHIN + Duration::from_millis(1);
         assert!(!is_paste(Some(&focused), &focused, Some((&1, late))));
         assert!(!is_paste(Some(&focused), &focused, Some((&2, just))));
@@ -481,14 +639,16 @@ mod tests {
         let dragged = Arc::new(Dragged::default());
         assert_eq!(read_all(&dragged, list), list, "the peek");
         let (told, heard) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
         let peeked = at_drop(
             slate(),
             "text/uri-list",
             &dragged,
             source(list.to_vec()),
             move |ends, uris, how| told.send((ends.clone(), uris, how)).unwrap(),
+            move || done.send(()).unwrap(),
         );
-        assert!(peeked, "the drop is held for the registry");
+        assert!(peeked, "the drop is kept for the registry");
         assert_eq!(
             heard.recv_timeout(WAIT).unwrap(),
             (
@@ -497,7 +657,8 @@ mod tests {
                 Handed::Dropped
             )
         );
-        dragged.wait(WAIT);
+        // The kept drop is sent on from here, after the registry heard.
+        finished.recv_timeout(WAIT).unwrap();
         assert_eq!(read_all(&dragged, list), list, "a read after the drop");
     }
 
@@ -518,6 +679,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
                 *hearing.lock().unwrap() = true;
             },
+            || (),
         );
         assert!(!peeked);
         assert_eq!(read_all(&dragged, list), list);
@@ -540,6 +702,7 @@ mod tests {
             &dragged,
             source(list.clone()),
             move |_, uris, _| told.send(uris).unwrap(),
+            || (),
         );
         let got = read_all(&dragged, &list);
         assert_eq!(got.len(), list.len());

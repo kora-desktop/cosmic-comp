@@ -36,7 +36,10 @@ use std::{
 };
 
 use smithay::{
-    input::Seat,
+    input::{
+        Seat,
+        keyboard::{KeysymHandle, ModifiersState},
+    },
     reexports::{
         calloop::{
             Interest, LoopHandle, Mode, PostAction, RegistrationToken,
@@ -191,25 +194,45 @@ pub fn serve_paste(
         .flatten()
         .and_then(|to| crate::handed_files::ends(clipboard.from.as_ref(), &to));
     match (ends, clipboard.cache.get(mime_type)) {
-        (Some(ends), Some(bytes)) => {
-            crate::handed_files::serve(ends, mime_type, bytes.to_vec(), fd)
-        }
+        (Some(ends), Some(bytes)) => crate::handed_files::serve(
+            state.common.dbus_state.session(),
+            ends,
+            mime_type,
+            bytes.to_vec(),
+            fd,
+        ),
         _ => serve(state, mime_type, fd),
     }
 }
 
-/// When a key is pressed in a client's window, for telling a paste from any other read.
+/// When a paste chord is pressed in a client's window, for telling a paste from any other
+/// read.
 #[derive(Default)]
-struct LastKeyPress(std::sync::Mutex<Option<(ClientId, std::time::Instant)>>);
+struct LastPasteChord(std::sync::Mutex<Option<(ClientId, std::time::Instant)>>);
 
-/// A key press went to `focus` on `seat`.
-pub fn key_pressed(seat: &Seat<State>, focus: Option<&WlSurface>) {
+/// Whether `key`, pressed with `modifiers` held, is a paste chord.
+pub fn is_paste_key(modifiers: &ModifiersState, key: &KeysymHandle<'_>) -> bool {
+    let with = crate::handed_files::With {
+        ctrl: modifiers.ctrl,
+        shift: modifiers.shift,
+        other: modifiers.alt || modifiers.logo,
+    };
+    crate::handed_files::is_paste_chord(
+        with,
+        &key.raw_syms(),
+        key.raw_latin_sym_or_raw_current_sym(),
+        key.raw_code().raw(),
+    )
+}
+
+/// A paste chord went to `focus` on `seat`.
+pub fn paste_pressed(seat: &Seat<State>, focus: Option<&WlSurface>) {
     let pressed = focus
         .and_then(Resource::client)
         .map(|client| (client.id(), std::time::Instant::now()));
     let data = seat.user_data();
-    data.insert_if_missing_threadsafe(LastKeyPress::default);
-    *data.get::<LastKeyPress>().unwrap().0.lock().unwrap() = pressed;
+    data.insert_if_missing_threadsafe(LastPasteChord::default);
+    *data.get::<LastPasteChord>().unwrap().0.lock().unwrap() = pressed;
 }
 
 /// The focused client, when `reader`'s read is the person pasting into it.
@@ -222,7 +245,7 @@ fn pasted_into(seat: &Seat<State>, reader: Option<&Client>) -> Option<Client> {
         .and_then(|surface| surface.client())?;
     let key = seat
         .user_data()
-        .get::<LastKeyPress>()
+        .get::<LastPasteChord>()
         .and_then(|last| last.0.lock().unwrap().clone());
     let paste = crate::handed_files::is_paste(
         reader.map(Party::of).as_ref(),
