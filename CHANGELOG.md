@@ -1,3 +1,11 @@
+# [2.12.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.11.0...v2.12.0) (2026-12-09)
+
+
+### Features
+
+* **shell:** show Fill and Restore as two header controls ([097b014](https://github.com/kora-desktop/cosmic-comp/commit/097b01498c74806e21918f53345a4f12cb36f09c))
+* **shortcuts:** tell the Chat shortcut the focused window's selection ([10fbac3](https://github.com/kora-desktop/cosmic-comp/commit/10fbac39d42e95bcdb84a49fbc45c584dde26dbf))
+
 # [2.11.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.10.0...v2.11.0) (2026-12-08)
 
 
