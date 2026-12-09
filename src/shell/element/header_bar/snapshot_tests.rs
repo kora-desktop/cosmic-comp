@@ -184,7 +184,8 @@ fn fill_keeps_its_glyph_and_label_in_every_state_and_emits_its_action() {
     let mut tokens = icetron_p::icetron_themes::dynamic::DynamicTheme::from_theme(&*theme());
     tokens.duration_fast = 0.0;
     let theme = CompTheme::new(Arc::new(tokens), true);
-    let fill = crate::fl!("halo-fill");
+    // A Lucide theme keeps the toggle's one name; Kora's names the half (`kora_artwork`).
+    let fill = crate::fl!("halo-fill-restore");
     for (maximized, fullscreen) in [(false, false), (true, false), (false, true), (true, true)] {
         let expected = fill.as_str();
         let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.0));
@@ -2861,6 +2862,50 @@ mod kora_artwork {
                 if let Some(dir) = snapshot_dir(style) {
                     let name = format!("kora-{}-{}.png", style_name(style), mode(&theme));
                     save(&mut renderer, &viewport, &dir, &name);
+                }
+            }
+        }
+    }
+
+    /// Design #388: Fill shows its own cut and name until the window fills its area or the
+    /// screen, then Restore shows the two-windows cut, since a click there puts it back.
+    #[test]
+    fn fill_turns_to_restore_once_the_window_is_filled() {
+        for style in STYLES {
+            for dark in [true, false] {
+                let theme = kora_theme(style, dark, IconArtwork::Kora);
+                let variant = Variant::for_surface(!dark);
+                let fill = id(WindowControl::FillRestore.icon(variant).bytes);
+                let restore = id(WindowControl::Restore.icon(variant).bytes);
+                for (maximized, fullscreen, name) in [
+                    (false, false, "fill"),
+                    (true, false, "restore"),
+                    (false, true, "restore-fullscreen"),
+                ] {
+                    let (mut renderer, viewport, _cache) = render(&theme, 1200.0, 1.0, |header| {
+                        files_window(header)
+                            .maximized(maximized)
+                            .on_fullscreen((), fullscreen)
+                    });
+                    let drawn: Vec<u64> = vectors(&mut renderer)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    let filled = maximized || fullscreen;
+                    let at = format!("{style:?} dark={dark} {name}");
+                    assert_eq!(drawn.contains(&restore), filled, "{at}: Restore's cut");
+                    assert_eq!(drawn.contains(&fill), !filled, "{at}: Fill's cut");
+                    let label = super::super::fill_label(filled, &theme);
+                    assert_eq!(label, if filled { "Restore" } else { "Fill" }, "{at}");
+                    if let Some(dir) = snapshot_dir(style) {
+                        let file =
+                            format!("kora-{}-{}-{name}.png", style_name(style), mode(&theme));
+                        save(&mut renderer, &viewport, &dir, &file);
+                    }
+                }
+                let lucide = kora_theme(style, dark, IconArtwork::Lucide);
+                for filled in [false, true] {
+                    assert_eq!(super::super::fill_label(filled, &lucide), "Fill / restore");
                 }
             }
         }

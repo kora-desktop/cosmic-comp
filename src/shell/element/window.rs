@@ -2473,6 +2473,7 @@ impl CosmicWindowInternal {
             maximized: win.window.is_maximized(false)
                 || win.fills_output_zone.load(Ordering::Acquire),
             fullscreen: win.fullscreen_output.is_some() || win.window.is_fullscreen(false),
+            kora_artwork: icetron_p::prelude::draws_kora_artwork(&**win.theme.lock().unwrap()),
             resizable: !(min.is_some() && min == win.window.max_size_without_ssd()),
             // A pinned Move to Desktop always opens; the chooser says where it can go.
             on_desktop: true,

@@ -610,6 +610,7 @@ fn the_palette_draws_an_apps_settings_and_recent_files() {
         recording: false,
         maximized: false,
         fullscreen: false,
+        kora_artwork: false,
         resizable: true,
         on_desktop: true,
         app: None,

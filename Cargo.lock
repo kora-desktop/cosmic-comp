@@ -3021,7 +3021,7 @@ dependencies = [
 [[package]]
 name = "icetron-p"
 version = "0.1.0"
-source = "git+ssh://git@github.com/playtron-os/icetron-p.git#93458c5424bb5e2686704515127756b3b2b8156d"
+source = "git+ssh://git@github.com/playtron-os/icetron-p.git#ad195f4a72a63bffba8098f82ec5153ac45f46ad"
 dependencies = [
  "bytemuck",
  "bytes",
@@ -3054,7 +3054,7 @@ source = "git+https://github.com/playtron-os/icetron-paths.git#a6786ad81e88d31ed
 [[package]]
 name = "icetron-themes"
 version = "1.26.0"
-source = "git+ssh://git@github.com/playtron-os/icetron-themes.git#b8e95beafa4d6bd2dacb9b4c46ce8b51099f2337"
+source = "git+ssh://git@github.com/playtron-os/icetron-themes.git#fdf13fbcc93e4b8f5456c2d8253a51716419447c"
 dependencies = [
  "dirs 6.0.0",
  "iced_core 0.15.0-dev",

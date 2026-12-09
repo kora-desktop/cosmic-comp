@@ -38,10 +38,15 @@ fn variant(theme: &CompTheme) -> Variant {
 }
 
 /// A header control's artwork. ⋯ has none in the set, so it keeps its glyph.
-pub(super) fn control_art(control: HaloControl, fullscreen: bool) -> Option<WindowControl> {
+pub(super) fn control_art(
+    control: HaloControl,
+    fullscreen: bool,
+    filled: bool,
+) -> Option<WindowControl> {
     Some(match control {
         HaloControl::NewWindow => WindowControl::NewWindow,
         HaloControl::Minimize => WindowControl::Park,
+        HaloControl::Maximize if filled => WindowControl::Restore,
         HaloControl::Maximize => WindowControl::FillRestore,
         HaloControl::Fullscreen if fullscreen => WindowControl::ExitFullscreen,
         HaloControl::Fullscreen => WindowControl::Fullscreen,
