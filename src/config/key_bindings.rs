@@ -225,6 +225,37 @@ mod tests {
         );
     }
 
+    /// Each app key runs a system action Kora has an app for. Kora ships no calculator,
+    /// so the calculator key stays unbound rather than listed in Settings doing nothing.
+    #[test]
+    fn app_keys_open_apps_kora_ships() {
+        use shortcuts::action::System;
+        use std::str::FromStr;
+
+        let ron = include_str!("../../data/keybindings.ron");
+        let shortcuts: shortcuts::Shortcuts = ron::from_str(ron).unwrap();
+
+        for (combo, want) in [
+            ("Super+t", System::Terminal),
+            ("Super+f", System::HomeFolder),
+            ("Super+b", System::WebBrowser),
+            ("Super+i", System::Settings),
+            ("Super+c", System::ChatPanel),
+            ("Super+space", System::Spotlight),
+            ("Super+slash", System::Launcher),
+        ] {
+            let binding = shortcuts::Binding::from_str(combo).unwrap();
+            let want = shortcuts::Action::System(want);
+            assert_eq!(shortcuts.0.get(&binding), Some(&want), "{combo}");
+        }
+        assert!(
+            !shortcuts
+                .iter()
+                .any(|(_, action)| *action == shortcuts::Action::System(System::Calculator)),
+            "the calculator key is bound, and Kora has no calculator to open"
+        );
+    }
+
     /// Super+Tab is the workspace switch, not a second Alt+Tab.
     #[test]
     fn super_tab_switches_workspaces() {

@@ -127,7 +127,6 @@
     (modifiers: [Super], key: "p"): System(DisplayToggle),
     (modifiers: [Super], key: "i"): System(Settings),
     (modifiers: [Super], key: "l"): System(LockScreen),
-    (modifiers: [], key: "XF86Calculator"): System(Calculator),
 
     // Screenshots and recordings take the Mac's keys.
     (modifiers: [Super, Shift], key: "3"): CaptureScreen,
