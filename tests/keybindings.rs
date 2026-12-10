@@ -56,6 +56,10 @@ fn laptop_function_row() {
         action_for(&shortcuts, "Super+l"),
         Action::System(System::LockScreen)
     );
+    assert_eq!(
+        action_for(&shortcuts, "XF86Calculator"),
+        Action::System(System::Calculator)
+    );
 }
 
 /// Super alone opens the app library; the start menu took Super+X from swap.
