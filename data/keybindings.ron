@@ -112,6 +112,7 @@
     (modifiers: [Super], key: "b"): System(WebBrowser),
     (modifiers: [Super], key: "f"): System(HomeFolder),
     (modifiers: [Super], key: "space"): System(Spotlight),
+    (modifiers: [Super], key: "semicolon"): System(EmojiPicker),
     (modifiers: [Super, Shift], key: "space"): System(InputSourceSwitch),
     (modifiers: [Super], key: "t"): System(Terminal),
 

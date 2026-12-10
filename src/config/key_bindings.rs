@@ -133,6 +133,23 @@ mod tests {
         }
     }
 
+    /// Super+semicolon opens the emoji picker; Super+period stays zoom.
+    #[test]
+    fn super_semicolon_opens_the_emoji_picker() {
+        use shortcuts::action::System;
+        use std::str::FromStr;
+
+        let ron = include_str!("../../data/keybindings.ron");
+        let shortcuts: shortcuts::Shortcuts = ron::from_str(ron).unwrap();
+        let binding = shortcuts::Binding::from_str("Super+semicolon").unwrap();
+        assert_eq!(
+            shortcuts.0.get(&binding),
+            Some(&shortcuts::Action::System(System::EmojiPicker))
+        );
+        let zoom = shortcuts::Binding::from_str("Super+period").unwrap();
+        assert_eq!(shortcuts.0.get(&zoom), Some(&shortcuts::Action::ZoomIn));
+    }
+
     /// The keyboard backlight keys reach the settings daemon's system actions.
     #[test]
     fn the_keyboard_backlight_keys_are_bound() {

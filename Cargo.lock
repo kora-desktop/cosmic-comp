@@ -1140,7 +1140,7 @@ dependencies = [
 [[package]]
 name = "cosmic-settings-config"
 version = "0.1.0"
-source = "git+https://github.com/playtron-os/cosmic-settings-daemon?rev=6d37eb25ac2be68aed5367ac75c2ac0720e74a41#6d37eb25ac2be68aed5367ac75c2ac0720e74a41"
+source = "git+https://github.com/playtron-os/cosmic-settings-daemon?rev=9f1cb97bb955527e1f06397faae74068cfe9503f#9f1cb97bb955527e1f06397faae74068cfe9503f"
 dependencies = [
  "cosmic-config",
  "ron 0.11.0",
