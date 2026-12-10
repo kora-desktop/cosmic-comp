@@ -105,7 +105,7 @@ kora-capture-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", r
 kora-notifications-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
 kora-stt-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
 kora-game-mode-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
-kora-workspaces-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
+kora-workspaces-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "302e8df2556353c9b66bb694d4e448985bdf0dca" }
 kora-window-places-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
 memmap2 = "0.9"
 profiling = { version = "1.0" }
@@ -127,7 +127,7 @@ git = "https://github.com/Drakulix/id-tree.git"
 
 [dependencies.smithay]
 git = "https://github.com/playtron-os/smithay.git"
-rev = "2845f7da31e2e8f0cfb16953fb4295b9a5153271"
+rev = "b5b32fefdfbde7f97c61483ec4da390dd4c71d50"
 default-features = false
 features = [
     "backend_drm",
@@ -245,7 +245,7 @@ iced_widget = { git = "https://github.com/playtron-os/iced.git" }
 cosmic-settings-config = { git = "https://github.com/playtron-os/cosmic-settings-daemon", rev = "6d37eb25ac2be68aed5367ac75c2ac0720e74a41" }
 [patch.crates-io]
 smithay-egui = { git = "https://github.com/Smithay/smithay-egui.git", rev = "6511552" }
-smithay = { git = "https://github.com/playtron-os/smithay.git", rev = "2845f7da31e2e8f0cfb16953fb4295b9a5153271" }
+smithay = { git = "https://github.com/playtron-os/smithay.git", rev = "b5b32fefdfbde7f97c61483ec4da390dd4c71d50" }
 
 #[patch."https://github.com/playtron-os/iced.git"]
 #iced = { path = "../iced" }

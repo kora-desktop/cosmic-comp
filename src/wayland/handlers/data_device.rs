@@ -7,16 +7,21 @@ use crate::{
 use smithay::{
     desktop::utils::bbox_from_surface_tree,
     input::{
-        Seat,
+        Seat, SeatHandler,
         dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType},
         pointer::{CursorImageStatus, CursorImageSurfaceData, Focus},
     },
-    reexports::wayland_server::protocol::{
-        wl_data_device_manager::DndAction as WlDndAction, wl_surface::WlSurface,
+    reexports::wayland_server::{
+        Client, Resource,
+        protocol::{
+            wl_data_device_manager::DndAction as WlDndAction, wl_data_source::WlDataSource,
+            wl_surface::WlSurface,
+        },
     },
     utils::{IsAlive, Logical, Point, Rectangle},
     wayland::{
         compositor::{self, SurfaceAttributes},
+        seat::WaylandFocus,
         selection::data_device::{
             DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, default_action_chooser,
         },
@@ -136,7 +141,8 @@ impl WaylandDndGrabHandler for State {
         serial: smithay::utils::Serial,
         type_: GrabType,
     ) {
-        let source = crate::input::dnd_hover::started(self, &seat, source);
+        let writer = list_writer(&seat, &source, type_);
+        let source = crate::input::dnd_hover::started(self, &seat, source, writer);
         let user_data = seat.user_data();
         user_data.insert_if_missing_threadsafe::<Mutex<Option<DnDIcon>>, _>(Default::default);
 
@@ -194,6 +200,7 @@ impl DndGrabHandler for State {
         location: Point<f64, Logical>,
     ) {
         clear_dnd_icon(&seat);
+        // The target's own drop handed a file list over already: see `DndFocus::drop`.
         if validated && target.is_some() {
             crate::input::dnd_hover::dropped(self, &seat, location.as_global());
         } else {
@@ -220,6 +227,52 @@ impl DndGrabHandler for State {
             self.backend.schedule_render(&output);
         }
     }
+}
+
+/// The client whose file list a drag of `source` carries: the one that offers it, and only
+/// when the press that began the drag landed on a surface of its own.
+pub(crate) fn list_writer<D, S>(seat: &Seat<D>, source: &S, type_: GrabType) -> Option<Client>
+where
+    D: SeatHandler,
+    D::PointerFocus: WaylandFocus,
+    D::TouchFocus: WaylandFocus,
+    S: 'static,
+{
+    let offered = (source as &dyn std::any::Any)
+        .downcast_ref::<WlDataSource>()
+        .and_then(Resource::client);
+    let pressed = drag_origin(seat, type_).and_then(|surface| surface.client());
+    crate::handed_files::drag_writer(
+        offered.as_ref().map(|client| client.id()),
+        pressed.as_ref().map(|client| client.id()),
+    )
+    .and(offered)
+}
+
+/// The surface the press that began a drag landed on.
+fn drag_origin<D>(seat: &Seat<D>, type_: GrabType) -> Option<WlSurface>
+where
+    D: SeatHandler,
+    D::PointerFocus: WaylandFocus,
+    D::TouchFocus: WaylandFocus,
+{
+    let surface = match type_ {
+        GrabType::Pointer => seat
+            .get_pointer()?
+            .grab_start_data()?
+            .focus?
+            .0
+            .wl_surface()?
+            .into_owned(),
+        GrabType::Touch => seat
+            .get_touch()?
+            .grab_start_data()?
+            .focus?
+            .0
+            .wl_surface()?
+            .into_owned(),
+    };
+    Some(surface)
 }
 
 fn clear_dnd_icon(seat: &Seat<State>) {
@@ -347,3 +400,7 @@ mod tests {
         assert_eq!((at.x, at.y), (0, 0));
     }
 }
+
+#[cfg(test)]
+#[path = "data_device_tests.rs"]
+mod drag_tests;
