@@ -519,6 +519,7 @@ impl State {
                 if let Some(seat) = shell.seats.for_device(&event.device()).cloned() {
                     self.common.idle_notifier_state.notify_activity(&seat);
                     notify_cursor_activity(self, &seat);
+                    self.a11y_pointer_moved(&event.device());
                     let current_output = seat.active_output();
 
                     let mut position = seat.get_pointer().unwrap().current_location().as_global();
@@ -950,6 +951,7 @@ impl State {
                 if let Some(seat) = maybe_seat {
                     self.common.idle_notifier_state.notify_activity(&seat);
                     notify_cursor_activity(self, &seat);
+                    self.a11y_pointer_moved(&event.device());
                     let mut output = seat.active_output();
                     // A window holding several outputs reports positions across all of them.
                     let area = match &self.backend {
