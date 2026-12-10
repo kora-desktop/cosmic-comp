@@ -57,6 +57,17 @@ pub fn of_x11(surface: &smithay::xwayland::X11Surface) -> Option<String> {
     of_client(&surface.wl_surface()?.client()?)
 }
 
+/// Whether the process is known to run on the machine: its cgroup was read and names no
+/// workspace. `of_pid` alone cannot tell that from a cgroup nobody could read.
+pub fn on_machine(pid: Option<u32>) -> bool {
+    let cgroup = pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok());
+    names_no_workspace(cgroup.as_deref())
+}
+
+fn names_no_workspace(cgroup: Option<&str>) -> bool {
+    cgroup.is_some_and(|cgroup| cgroup.contains("::/") && of_cgroup(cgroup).is_none())
+}
+
 /// The workspace a pid belongs to, or `None` for machine-plane.
 pub fn of_pid(pid: u32) -> Option<String> {
     let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
@@ -154,6 +165,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cgroup nobody could read must not pass for the machine's.
+    #[test]
+    fn only_a_cgroup_that_was_read_places_a_process_on_the_machine() {
+        assert!(names_no_workspace(Some("0::/user.slice/session.scope\n")));
+        assert!(!names_no_workspace(Some(
+            "0::/user.slice/workspace-work.slice/app.scope\n"
+        )));
+        assert!(!names_no_workspace(Some("")));
+        assert!(!names_no_workspace(None));
+    }
 
     /// Ids stand in for surfaces; only the realm each ground belongs to matters.
     fn grounds<'a>(rows: &[(u32, Option<&'a str>)]) -> Vec<(u32, Option<&'a str>)> {
