@@ -222,7 +222,7 @@ fn only_a_real_pointer_wakes_the_screen_reader() {
     });
     zbus::block_on(async { LocatorProxy::new(&orca).await?.query_pointer().await }).unwrap();
 
-    let path = |p: &str| move || Some(std::path::PathBuf::from(p));
+    let path = |p: &'static str| move || Some(std::path::PathBuf::from(p));
     // A stream's uinput pointer or pad moves without a lookup.
     assert!(
         !compositor
