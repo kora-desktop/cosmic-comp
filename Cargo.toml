@@ -242,7 +242,7 @@ iced_renderer = { git = "https://github.com/playtron-os/iced.git" }
 iced_runtime = { git = "https://github.com/playtron-os/iced.git" }
 iced_widget = { git = "https://github.com/playtron-os/iced.git" }
 [patch."https://github.com/pop-os/cosmic-settings-daemon"]
-cosmic-settings-config = { git = "https://github.com/playtron-os/cosmic-settings-daemon", rev = "c853397c6591a2f4286b328216ae488ad4f06428" }
+cosmic-settings-config = { git = "https://github.com/playtron-os/cosmic-settings-daemon", rev = "9f1cb97bb955527e1f06397faae74068cfe9503f" }
 [patch.crates-io]
 smithay-egui = { git = "https://github.com/Smithay/smithay-egui.git", rev = "6511552" }
 smithay = { git = "https://github.com/playtron-os/smithay.git", rev = "b5b32fefdfbde7f97c61483ec4da390dd4c71d50" }
