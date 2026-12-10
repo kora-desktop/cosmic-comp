@@ -2614,9 +2614,19 @@ fn render_node_for_output(
         return *target_node;
     }
 
-    let Some(workspace) = shell.active_space(output) else {
+    let Some(nodes) = window_nodes(output, shell, None) else {
         return *target_node;
     };
+    render_node_for_windows(&nodes, primary_node, target_node)
+}
+
+/// Where the buffers of the windows drawn on `output` live, without `leaving`'s.
+pub(crate) fn window_nodes(
+    output: &Output,
+    shell: &Shell,
+    leaving: Option<&crate::shell::CosmicMapped>,
+) -> Option<Vec<DrmNode>> {
+    let workspace = shell.active_space(output)?;
     let fullscreens: Vec<_> = workspace
         .get_fullscreen_surfaces()
         .map(|f| f.surface.clone())
@@ -2626,25 +2636,25 @@ fn render_node_for_output(
     } else {
         workspace
             .mapped()
+            .filter(|mapped| leaving != Some(*mapped))
             .map(|mapped| mapped.active_window())
             .collect::<Vec<_>>()
     }
     .into_iter()
     .flat_map(|w| w.wl_surface().and_then(|s| source_node_for_surface(&s)))
     .collect::<Vec<_>>();
-
-    render_node_for_windows(&nodes, primary_node, target_node)
+    Some(nodes)
 }
 
 /// The GPU to draw a workspace on, given where its windows' buffers live: the
 /// output's own unless every window is on the primary, which then imports
 /// nothing. A capture of the workspace must choose the same way, or textures
 /// held for one GPU are asked to draw on the other and the windows drop out.
-pub(crate) fn render_node_for_windows(
-    window_nodes: &[DrmNode],
-    primary_node: &DrmNode,
-    target_node: &DrmNode,
-) -> DrmNode {
+pub(crate) fn render_node_for_windows<N: Copy + PartialEq>(
+    window_nodes: &[N],
+    primary_node: &N,
+    target_node: &N,
+) -> N {
     if target_node == primary_node || window_nodes.contains(target_node) || window_nodes.is_empty()
     {
         *target_node

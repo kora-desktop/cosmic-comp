@@ -687,6 +687,9 @@ impl DndFocus<State> for PointerFocusTarget {
                     None => None,
                     _ => return,
                 };
+                if crate::input::dnd_hover::leaves_after_kept_drop(seat, surface) {
+                    return;
+                }
                 DndFocus::leave(surface, data, offer, seat)
             }
             PointerFocusTarget::X11Surface { surface, .. } => {
@@ -714,6 +717,18 @@ impl DndFocus<State> for PointerFocusTarget {
                     None => None,
                     _ => return,
                 };
+                // A dropped file list is handed over first; the drop may wait for that.
+                let (to, on) = (surface.clone(), seat.clone());
+                let deliver = move |state: &mut State, left: bool| {
+                    <WlSurface as DndFocus<State>>::drop::<S>(&to, state, None, &on);
+                    if left {
+                        <WlSurface as DndFocus<State>>::leave::<S>(&to, state, None, &on);
+                    }
+                };
+                let accepted = offer.as_ref().is_some_and(|offer| offer.validated());
+                if accepted && crate::input::dnd_hover::dropped_on(data, seat, surface, deliver) {
+                    return;
+                }
                 DndFocus::drop(surface, data, offer, seat)
             }
             PointerFocusTarget::X11Surface { surface, .. } => {

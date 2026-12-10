@@ -24,7 +24,7 @@ use smithay::{
 
 use smithay::desktop::space::SpaceElement;
 
-use super::{element::AsGlowRenderer, thread_user_data};
+use super::{element::AsGlowRenderer, has_shaders, thread_user_data};
 use crate::shell::{CosmicMapped, element::CosmicMappedRenderElement, window_motion::Pose};
 
 pub static SHADER: &str = include_str!("./shaders/window_effect.frag");
@@ -66,21 +66,42 @@ where
     let window = geometry.size.to_f64().to_physical(scale).to_i32_round();
     let location =
         (Point::<i32, Logical>::from((0, 0)) - geometry.loc).to_physical_precise_round(scale);
-    let glow = renderer.glow_renderer_mut();
-    let mut elements: Vec<CosmicMappedRenderElement<GlowRenderer>> = Vec::new();
-    let mut below = Vec::new();
-    mapped.push_render_elements(
-        glow,
-        location,
-        None,
-        scale.into(),
-        1.0,
-        None,
-        None,
-        &mut |elem| elements.push(elem),
-        &mut |elem| below.push(elem),
-    );
-    elements.extend(below);
+    draw(renderer.glow_renderer_mut(), window, scale, reuse, |glow| {
+        let mut elements = Vec::new();
+        let mut below = Vec::new();
+        mapped.push_render_elements(
+            glow,
+            location,
+            None,
+            scale.into(),
+            1.0,
+            None,
+            None,
+            &mut |elem| elements.push(elem),
+            &mut |elem| below.push(elem),
+        );
+        elements.extend(below);
+        elements
+    })
+}
+
+/// Draws what `elements` returns, front to back, around a window of `window` pixels.
+fn draw(
+    glow: &mut GlowRenderer,
+    window: Size<i32, Physical>,
+    scale: f64,
+    reuse: Option<Look>,
+    elements: impl FnOnce(&mut GlowRenderer) -> Vec<CosmicMappedRenderElement<GlowRenderer>>,
+) -> Option<Look> {
+    // A window's outline and shadow panic on a renderer without the custom shaders.
+    if !has_shaders(Borrow::<GlesRenderer>::borrow(glow)) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!("Renderer without custom shaders: windows open and close plainly");
+        });
+        return None;
+    }
+    let mut elements = elements(glow);
     // Blur backdrops need the framebuffer behind them, which a scratch texture lacks.
     elements.retain(|elem| !elem.is_framebuffer_effect());
     if elements.is_empty() {
@@ -298,4 +319,71 @@ pub fn compile(renderer: &mut GlesRenderer) -> Result<GlesTexProgram, GlesError>
             UniformName::new("size", UniformType::_2f),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        backend::{
+            kms::KmsState,
+            render::{IndicatorShader, RendererRef},
+        },
+        state::BackendData,
+    };
+    use smithay::backend::renderer::{ExportMem, element::Id};
+
+    /// A closing window's look on the renderer a machine without a GPU draws it with. It
+    /// once ended the compositor at every window close: that renderer had no shaders.
+    #[test]
+    #[ignore = "requires Mesa's software EGL device (llvmpipe)"]
+    fn gles_a_closing_window_look_draws_on_the_software_renderer() -> anyhow::Result<()> {
+        let mut backend = BackendData::Test(crate::backend::kms::software_renderer()?);
+        let BackendData::Test(software) = &mut backend else {
+            unreachable!()
+        };
+        let window = Size::<i32, Physical>::from((120, 80));
+        let key = Id::new();
+        let outline = |glow: &mut GlowRenderer| {
+            vec![CosmicMappedRenderElement::FocusIndicator(
+                IndicatorShader::element(
+                    &*glow,
+                    key.clone(),
+                    Rectangle::from_size((120, 80).into()),
+                    2,
+                    [8; 4],
+                    1.0,
+                    1.0,
+                    [1.0, 0.0, 0.0],
+                ),
+            )]
+        };
+
+        assert!(
+            draw(software, window, 1.0, None, outline).is_none(),
+            "without shaders the effect is skipped"
+        );
+
+        // As the close effect gets it with no GPU.
+        let no_gpu = |_: &mut KmsState| None::<smithay::backend::drm::DrmNode>;
+        let renderer = backend.offscreen_renderer(no_gpu);
+        let RendererRef::Glow(glow) = renderer.map_err(|err| anyhow::anyhow!("{err}"))? else {
+            unreachable!()
+        };
+        let mut look = draw(glow, window, 1.0, None, outline).expect("a look with shaders");
+        let mut drawn = 0;
+        look.texture
+            .render()
+            .draw::<_, GlesError>(|tex| {
+                let size = look.size.to_logical(1).to_buffer(1, Transform::Normal);
+                let mapping =
+                    glow.copy_texture(tex, Rectangle::from_size(size), Fourcc::Abgr8888)?;
+                let bytes = glow.map_texture(&mapping)?;
+                drawn = bytes.chunks_exact(4).filter(|px| px[3] > 0).count();
+                Ok(Vec::new())
+            })
+            .map_err(anyhow::Error::from)?;
+        assert!(drawn > 0, "the outline is in the look");
+        Ok(())
+    }
 }

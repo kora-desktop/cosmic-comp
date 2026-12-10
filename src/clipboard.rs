@@ -36,7 +36,10 @@ use std::{
 };
 
 use smithay::{
-    input::Seat,
+    input::{
+        Seat,
+        keyboard::{KeysymHandle, ModifiersState},
+    },
     reexports::{
         calloop::{
             Interest, LoopHandle, Mode, PostAction, RegistrationToken,
@@ -44,7 +47,9 @@ use smithay::{
             timer::{TimeoutAction, Timer},
         },
         rustix,
+        wayland_server::{Client, Resource, backend::ClientId, protocol::wl_surface::WlSurface},
     },
+    wayland::seat::WaylandFocus,
     wayland::selection::{
         SelectionTarget,
         data_device::{
@@ -55,7 +60,7 @@ use smithay::{
 };
 use tracing::debug;
 
-use crate::{state::State, wayland::handlers::selection::SelectionUserData};
+use crate::{handed_files::Hander, state::State, wayland::handlers::selection::SelectionUserData};
 
 /// Give up snapshotting a selection after this long, so a client that never
 /// finishes writing cannot pin the read sources / buffers indefinitely.
@@ -76,6 +81,9 @@ pub struct ClipboardState {
     active: Option<Snapshot>,
     /// The promoted selection currently being served from memory.
     cache: HashMap<String, Arc<[u8]>>,
+    /// Who copied what is being snapshotted, then what is cached.
+    incoming_from: Option<Hander>,
+    from: Option<Hander>,
 }
 
 #[derive(Debug)]
@@ -111,10 +119,16 @@ struct PendingRead {
 /// A client set the regular clipboard and persistence is enabled: schedule an
 /// async snapshot of the new selection. Deferred to a loop idle so the new
 /// source is the current selection by the time we read it.
-pub fn on_new_clipboard(state: &mut State, seat: Seat<State>, mimes: Vec<String>) {
+pub fn on_new_clipboard(
+    state: &mut State,
+    seat: Seat<State>,
+    mimes: Vec<String>,
+    from: Option<Hander>,
+) {
     if mimes.is_empty() {
         return;
     }
+    state.common.clipboard_state.incoming_from = from;
     // Supersede any snapshot that is still in flight.
     if let Some(old) = state.common.clipboard_state.active.take() {
         old.cancel(&state.common.event_loop_handle);
@@ -138,6 +152,7 @@ pub fn on_clipboard_cleared(state: &mut State) {
     state.common.clipboard_state.generation =
         state.common.clipboard_state.generation.wrapping_add(1);
     state.common.clipboard_state.cache.clear();
+    state.common.clipboard_state.from = None;
 }
 
 /// Offer `bytes` as `mime` on the regular clipboard straight from compositor
@@ -158,9 +173,86 @@ pub fn set_compositor_clipboard(
     set_data_device_selection(&dh, seat, vec![mime.clone()], SelectionUserData::Persisted);
     state.common.clipboard_state.cache =
         HashMap::from([(mime.clone(), Arc::from(bytes.into_boxed_slice()))]);
+    state.common.clipboard_state.from = None;
     // A compositor-owned selection never passes through
     // `SelectionHandler::new_selection`, so Xwayland is told here.
     state.bridge_selection_to_xwayland(SelectionTarget::Clipboard, Some(vec![mime]));
+}
+
+/// [`serve`] `reader`'s read. A copied file list the person pastes into the focused app is
+/// handed over first, so the app opens the files without asking; any other read is not.
+pub fn serve_paste(
+    state: &State,
+    seat: &Seat<State>,
+    reader: Option<&Client>,
+    mime_type: &str,
+    fd: OwnedFd,
+) {
+    let clipboard = &state.common.clipboard_state;
+    let ends = crate::handed_files::is_file_list(mime_type)
+        .then(|| pasted_into(seat, reader))
+        .flatten()
+        .and_then(|to| crate::handed_files::ends(clipboard.from.as_ref(), &to));
+    match (ends, clipboard.cache.get(mime_type)) {
+        (Some(ends), Some(bytes)) => crate::handed_files::serve(
+            state.common.dbus_state.session(),
+            ends,
+            mime_type,
+            bytes.to_vec(),
+            fd,
+        ),
+        _ => serve(state, mime_type, fd),
+    }
+}
+
+/// When a paste chord is pressed in a client's window, for telling a paste from any other
+/// read.
+#[derive(Default)]
+struct LastPasteChord(std::sync::Mutex<Option<(ClientId, std::time::Instant)>>);
+
+/// Whether `key`, pressed with `modifiers` held, is a paste chord.
+pub fn is_paste_key(modifiers: &ModifiersState, key: &KeysymHandle<'_>) -> bool {
+    let with = crate::handed_files::With {
+        ctrl: modifiers.ctrl,
+        shift: modifiers.shift,
+        other: modifiers.alt || modifiers.logo,
+    };
+    crate::handed_files::is_paste_chord(
+        with,
+        &key.raw_syms(),
+        key.raw_latin_sym_or_raw_current_sym(),
+        key.raw_code().raw(),
+    )
+}
+
+/// A paste chord went to `focus` on `seat`.
+pub fn paste_pressed(seat: &Seat<State>, focus: Option<&WlSurface>) {
+    let pressed = focus
+        .and_then(Resource::client)
+        .map(|client| (client.id(), std::time::Instant::now()));
+    let data = seat.user_data();
+    data.insert_if_missing_threadsafe(LastPasteChord::default);
+    *data.get::<LastPasteChord>().unwrap().0.lock().unwrap() = pressed;
+}
+
+/// The focused client, when `reader`'s read is the person pasting into it.
+fn pasted_into(seat: &Seat<State>, reader: Option<&Client>) -> Option<Client> {
+    use crate::handed_files::Party;
+    let focused = seat
+        .get_keyboard()?
+        .current_focus()
+        .and_then(|focus| WaylandFocus::wl_surface(&focus).map(|s| s.into_owned()))
+        .and_then(|surface| surface.client())?;
+    let key = seat
+        .user_data()
+        .get::<LastPasteChord>()
+        .and_then(|last| last.0.lock().unwrap().clone());
+    let paste = crate::handed_files::is_paste(
+        reader.map(Party::of).as_ref(),
+        &Party::of(&focused),
+        key.as_ref().map(|(client, at)| (client, at.elapsed())),
+    );
+    paste.then_some(focused)
 }
 
 /// Write cached bytes for `mime_type` to `fd` on a detached thread. Used when a
@@ -405,6 +497,7 @@ fn promote(state: &mut State, snapshot: Snapshot) {
     let mimes: Vec<String> = snapshot.collected.keys().cloned().collect();
     let dh = state.common.display_handle.clone();
     set_data_device_selection(&dh, &snapshot.seat, mimes, SelectionUserData::Persisted);
+    state.common.clipboard_state.from = state.common.clipboard_state.incoming_from.clone();
     state.common.clipboard_state.cache = snapshot
         .collected
         .into_iter()

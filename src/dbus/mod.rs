@@ -81,6 +81,11 @@ impl DBusState {
         RefMut::filter_map(self.0.a11y_keyboard_monitor.borrow_mut(), |x| x.as_mut()).ok()
     }
 
+    /// The session bus connection, for work that waits on the bus off the main thread.
+    pub fn session(&self) -> Option<zbus::Connection> {
+        self.0.session_conn.as_ref().ok().cloned()
+    }
+
     // TODO Lazy async init when we don't have anything blocking main thread
     async fn session_conn(&self) -> zbus::Result<&zbus::Connection> {
         self.0.session_conn.as_ref().map_err(|err| err.clone())

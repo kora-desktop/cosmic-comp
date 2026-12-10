@@ -201,6 +201,8 @@ pub struct ClientState {
     /// Resolved at connect rather than per surface: a process cannot change the
     /// cgroup it was launched into, so the answer never changes.
     pub workspace: Option<String>,
+    /// Its cgroup was read at connect and names no workspace. False when it could not be read.
+    pub on_machine: bool,
     /// The app its process was launched as, from its systemd unit: what a window
     /// of a client that sets no app id is reported as.
     pub launched_app: Option<String>,
@@ -517,6 +519,9 @@ pub enum BackendData {
     // TODO
     // Wayland(WaylandState),
     Unset,
+    /// A bare renderer in a backend's place, to test what a backend hands out.
+    #[cfg(test)]
+    Test(smithay::backend::renderer::glow::GlowRenderer),
 }
 
 pub enum LockedBackend<'a> {
@@ -604,33 +609,38 @@ impl BackendData {
     /// Get an offscreen renderer for screen capture / screenshot rendering
     ///
     /// `kms_node_cb` callback use used to determine nodes to render with when using kms backend.
-    /// If this returns `None`, it will attempt to use llvmpipe, then panic if no renderer is
-    /// found.
+    /// If this returns `None`, it will attempt to use llvmpipe, and fail if there is none.
+    ///
+    /// The renderer comes with the custom shaders compiled for this thread: the software
+    /// renderer starts without them, and windows cannot be drawn without them.
     pub fn offscreen_renderer<N: Into<KmsNodes>, F: FnOnce(&mut KmsState) -> Option<N>>(
         &mut self,
         kms_node_cb: F,
     ) -> Result<RendererRef<'_>, GlMultiError> {
-        match self {
+        let renderer = match self {
             BackendData::Kms(kms) => {
                 if let Some(nodes) = kms_node_cb(kms) {
                     let nodes = nodes.into();
-                    Ok(RendererRef::GlMulti(kms.api.renderer(
+                    RendererRef::GlMulti(kms.api.renderer(
                         &nodes.render_node,
                         &nodes.target_node,
                         nodes.copy_format,
-                    )?))
+                    )?)
                 } else {
-                    Ok(RendererRef::Glow(
+                    RendererRef::Glow(
                         kms.software_renderer
                             .as_mut()
-                            .expect("No Software Rendering"),
-                    ))
+                            .ok_or(GlMultiError::DeviceMissing)?,
+                    )
                 }
             }
-            BackendData::Winit(winit) => Ok(RendererRef::Glow(winit.backend.renderer())),
-            BackendData::X11(x11) => Ok(RendererRef::Glow(&mut x11.renderer)),
+            BackendData::Winit(winit) => RendererRef::Glow(winit.backend.renderer()),
+            BackendData::X11(x11) => RendererRef::Glow(&mut x11.renderer),
+            #[cfg(test)]
+            BackendData::Test(renderer) => RendererRef::Glow(renderer),
             _ => unreachable!("No backend set when getting offscreen renderer"),
-        }
+        };
+        renderer.with_shaders().map_err(GlMultiError::Render)
     }
 
     pub fn update_screen_filter(&mut self, screen_filter: &ScreenFilter) -> anyhow::Result<()> {
@@ -1285,6 +1295,7 @@ impl State {
             security_context: None,
             // Filled in by the socket sources, which have the peer credentials.
             workspace: None,
+            on_machine: false,
             launched_app: None,
             socket: Default::default(),
         }

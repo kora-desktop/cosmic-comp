@@ -182,6 +182,28 @@ pub fn launch_rect(point: Point<i32, Logical>) -> Rectangle<i32, Logical> {
 mod tests {
     use super::*;
 
+    /// GPUs by number, 0 the primary. A look drawn on another GPU than the output's next
+    /// frames is skipped by the renderer, and the window just vanishes.
+    #[test]
+    fn a_closing_look_is_drawn_on_the_gpu_its_output_draws_next() {
+        assert_eq!(close_look_node(Some(0), Some(0), &[0]), Some(0));
+        // On the second GPU's output the primary composites while a window of its is left.
+        assert_eq!(close_look_node(Some(0), Some(1), &[0]), Some(0));
+        // Once the last one closes, or the rest are its own, that GPU draws alone.
+        assert_eq!(close_look_node(Some(0), Some(1), &[]), Some(1));
+        assert_eq!(close_look_node(Some(0), Some(1), &[1, 0]), Some(1));
+        // An output without a device of its own.
+        assert_eq!(close_look_node(Some(0), None, &[]), Some(0));
+    }
+
+    /// With no GPU the look is the output's device's: the standalone software renderer,
+    /// which `None` selects, shares no textures with any output.
+    #[test]
+    fn without_a_gpu_a_closing_look_is_drawn_on_the_outputs_device() {
+        assert_eq!(close_look_node(None, Some(1), &[]), Some(1));
+        assert_eq!(close_look_node(None::<u8>, None, &[]), None);
+    }
+
     fn motion() -> Motion {
         crate::comp_theme::CompTheme::default().motion
     }
@@ -352,6 +374,22 @@ pub fn unmaps(buffer: Option<&smithay::wayland::compositor::BufferAssignment>) -
     )
 }
 
+/// The GPU that draws a closing window's look: the one its output draws the coming frames
+/// on, as no other can show it. `remaining` is where the other windows' buffers live.
+pub(crate) fn close_look_node<N: Copy + PartialEq>(
+    primary: Option<N>,
+    target: Option<N>,
+    remaining: &[N],
+) -> Option<N> {
+    match (primary, target) {
+        (Some(primary), Some(target)) => Some(crate::backend::kms::render_node_for_windows(
+            remaining, &primary, &target,
+        )),
+        // With no GPU, the output's own device and not the standalone software renderer.
+        (primary, target) => primary.or(target),
+    }
+}
+
 /// Keeps how a closing window last looked and starts its exit. Called at each teardown step
 /// (null buffer, surface destroyed, toplevel destroyed, X11 unmap); the first with content wins.
 pub fn capture_close<S>(state: &mut crate::state::State, surface: &S)
@@ -364,7 +402,7 @@ where
     };
     use std::sync::atomic::Ordering;
 
-    let (mapped, handle, geometry, scale) = {
+    let (mapped, handle, geometry, scale, output, remaining) = {
         let shell = state.common.shell.read();
         let Some(mapped) = shell.element_for_surface(surface).cloned() else {
             return;
@@ -391,18 +429,21 @@ where
         let Some(geometry) = workspace.element_geometry(&mapped) else {
             return;
         };
-        let scale = workspace.output().current_scale().fractional_scale();
-        (mapped, workspace.handle, geometry, scale)
+        let output = workspace.output().clone();
+        let scale = output.current_scale().fractional_scale();
+        let remaining =
+            crate::backend::kms::window_nodes(&output, &shell, Some(&mapped)).unwrap_or_default();
+        (mapped, workspace.handle, geometry, scale, output, remaining)
     };
     tracing::debug!(
         ?geometry,
         alive = mapped.alive(),
         "keeping a closing window's look"
     );
-    let look = match state
-        .backend
-        .offscreen_renderer(|kms| *kms.primary_node.read().unwrap())
-    {
+    let look = match state.backend.offscreen_renderer(|kms| {
+        let primary = *kms.primary_node.read().unwrap();
+        close_look_node(primary, kms.target_node_for_output(&output), &remaining)
+    }) {
         Ok(RendererRef::Glow(renderer)) => window_effect::capture(renderer, &mapped, scale, None),
         Ok(RendererRef::GlMulti(mut renderer)) => {
             window_effect::capture(&mut renderer, &mapped, scale, None)
