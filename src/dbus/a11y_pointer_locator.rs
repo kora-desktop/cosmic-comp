@@ -49,12 +49,13 @@ pub struct PointerTarget {
 pub type Locate = Box<dyn Fn(oneshot::Sender<Option<PointerTarget>>) + Send + Sync>;
 
 #[derive(Debug, zbus::DBusError)]
-#[zbus(prefix = "org.freedesktop.a11y")]
+#[zbus(prefix = "org.freedesktop")]
 pub enum A11yError {
     #[zbus(error)]
     ZBus(zbus::Error),
+    #[zbus(name = "a11y.UnknownToplevel")]
     UnknownToplevel(String),
-    #[zbus(name = "org.freedesktop.DBus.Error.AccessDenied")]
+    #[zbus(name = "DBus.Error.AccessDenied")]
     AccessDenied(String),
 }
 
