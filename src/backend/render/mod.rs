@@ -126,6 +126,14 @@ pub enum RendererRef<'a> {
     GlMulti(GlMultiRenderer<'a>),
 }
 
+impl RendererRef<'_> {
+    /// Compiles the custom shaders for this thread unless it has them.
+    pub fn with_shaders(mut self) -> Result<Self, GlesError> {
+        init_shaders(std::borrow::BorrowMut::borrow_mut(self.as_mut()))?;
+        Ok(self)
+    }
+}
+
 impl AsRef<GlowRenderer> for RendererRef<'_> {
     fn as_ref(&self) -> &GlowRenderer {
         match self {
@@ -772,21 +780,25 @@ pub fn release_thread_user_data(renderer: &GlesRenderer) {
     }
 }
 
+/// Whether this thread has compiled the custom shaders for `renderer`.
+pub fn has_shaders(renderer: &GlesRenderer) -> bool {
+    let user_data = thread_user_data(renderer);
+    user_data.get::<IndicatorShader>().is_some()
+        && user_data.get::<BackdropShader>().is_some()
+        && user_data.get::<shatter::ShatterShader>().is_some()
+        && user_data
+            .get::<window_effect::WindowEffectShader>()
+            .is_some()
+        && user_data.get::<PostprocessShader>().is_some()
+        && user_data
+            .get::<wayland::washed_surface::DesktopWashShader>()
+            .is_some()
+        && user_data.get::<SwitchWashShader>().is_some()
+}
+
 pub fn init_shaders(renderer: &mut GlesRenderer) -> Result<(), GlesError> {
-    {
-        let user_data = thread_user_data(renderer);
-        if user_data.get::<IndicatorShader>().is_some()
-            && user_data.get::<BackdropShader>().is_some()
-            && user_data.get::<shatter::ShatterShader>().is_some()
-            && user_data.get::<window_effect::WindowEffectShader>().is_some()
-            && user_data.get::<PostprocessShader>().is_some()
-            && user_data
-                .get::<wayland::washed_surface::DesktopWashShader>()
-                .is_some()
-            && user_data.get::<SwitchWashShader>().is_some()
-        {
-            return Ok(());
-        }
+    if has_shaders(renderer) {
+        return Ok(());
     }
 
     let outline_shader = IndicatorShader::compile(renderer)?;

@@ -67,8 +67,8 @@ pub mod render;
 mod surface;
 use device::*;
 pub use surface::Timings;
-pub(crate) use surface::source_node_for_surface;
 pub(crate) use surface::{Surface, handoff_active};
+pub(crate) use surface::{render_node_for_windows, source_node_for_surface, window_nodes};
 
 use super::render::{CLEAR_COLOR, CursorMode, output_elements};
 
@@ -493,7 +493,7 @@ fn determine_primary_gpu(
 }
 
 /// Create `GlowRenderer` for `EGL_MESA_device_software` device, if present
-fn software_renderer() -> anyhow::Result<GlowRenderer> {
+pub(crate) fn software_renderer() -> anyhow::Result<GlowRenderer> {
     let mut devices = EGLDevice::enumerate()?;
     let device = devices
         .find(|device| {
