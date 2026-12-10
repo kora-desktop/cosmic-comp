@@ -22,7 +22,6 @@ use smithay::{
 };
 use tracing::debug;
 use zbus::{
-    fdo,
     message::Header,
     names::UniqueName,
     object_server::SignalEmitter,
@@ -55,6 +54,8 @@ pub enum A11yError {
     #[zbus(error)]
     ZBus(zbus::Error),
     UnknownToplevel(String),
+    #[zbus(name = "org.freedesktop.DBus.Error.AccessDenied")]
+    AccessDenied(String),
 }
 
 /// Callers that asked where the pointer is and get one `PointerPositionChanged` at its next move.
@@ -199,9 +200,7 @@ impl PointerLocator {
 }
 
 fn denied() -> A11yError {
-    A11yError::ZBus(zbus::Error::FDO(Box::new(fdo::Error::AccessDenied(
-        "Access denied".into(),
-    ))))
+    A11yError::AccessDenied("Access denied".into())
 }
 
 /// Moves `origin`, the place of `surface`, to the place of the surface its subsurface tree
