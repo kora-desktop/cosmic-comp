@@ -86,6 +86,7 @@ impl Common {
                         pid,
                         advertised_drm_node: Some(render_node),
                         workspace,
+                        on_machine: crate::workspace_tag::on_machine(pid),
                         launched_app: pid.and_then(crate::launch_scope::of_pid),
                         socket,
                         ..state.new_client_state()

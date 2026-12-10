@@ -882,6 +882,8 @@ impl State {
             BackendData::Winit(_) => "winit (nested — SYNTHETIC TIMING, NOT AUTHORITATIVE)",
             BackendData::X11(_) => "x11 (nested — SYNTHETIC TIMING, NOT AUTHORITATIVE)",
             BackendData::Unset => "unset",
+            #[cfg(test)]
+            BackendData::Test(_) => "test",
         };
 
         let (idle_cpu, idle_power, idle_secs) = phase_cpu_power(&cap.m0, &cap.m1);
