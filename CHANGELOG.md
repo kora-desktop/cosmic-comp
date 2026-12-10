@@ -1,3 +1,29 @@
+# [2.13.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.12.0...v2.13.0) (2026-12-10)
+
+
+### Bug Fixes
+
+* **capture:** ask a watched window to draw while it is hidden ([23d0b70](https://github.com/kora-desktop/cosmic-comp/commit/23d0b700ff02e369bd350647c37d568c8fa11406))
+* count only paste chords, and hold a drop without blocking ([3bee724](https://github.com/kora-desktop/cosmic-comp/commit/3bee724bd34c5ef6bad563010b9d664e8a1f5ad9))
+* **deps:** pin blocking 1.6.2 so idle pool threads exit ([610ce32](https://github.com/kora-desktop/cosmic-comp/commit/610ce32c835520b5c41102a544862023bd2fa10a))
+* **deps:** pin cosmic-settings-config to the merged emoji binding ([14436e3](https://github.com/kora-desktop/cosmic-comp/commit/14436e3a6e511894df63fcf77a4587d797283902))
+* **deps:** pin smithay to the merged drag fix ([01295f9](https://github.com/kora-desktop/cosmic-comp/commit/01295f97de07b86cdb59416ade3c3246eef39f22))
+* hand files over only from who wrote them, on a drop or a paste ([9d8d8a3](https://github.com/kora-desktop/cosmic-comp/commit/9d8d8a38d1ad2914af248e676a2e9f5b917fd49d))
+* let an app open the files dropped or pasted into it ([b5295f2](https://github.com/kora-desktop/cosmic-comp/commit/b5295f2e64440256f6c8f355beebee55a4b5792e))
+* **render:** draw a closing window's look on the GPU its output uses ([576544a](https://github.com/kora-desktop/cosmic-comp/commit/576544a624ecdb6dbdc74f428de957d94771f2a7))
+* **render:** keep the compositor up when a window closes without a GPU ([1eb2e24](https://github.com/kora-desktop/cosmic-comp/commit/1eb2e249f9c03780878eb6ce675fbcb6cf6e2464))
+* **shortcuts:** leave the calculator key unbound ([b24635e](https://github.com/kora-desktop/cosmic-comp/commit/b24635eee15eec793d10037c6543b28846124b20))
+* **shortcuts:** open the capture toolbar with Super+Shift+S ([a132f7f](https://github.com/kora-desktop/cosmic-comp/commit/a132f7f58967497a6abac304fbe161b974878a44))
+* **speech:** give a handed-over press an earlier serial than its key ([8e41cc0](https://github.com/kora-desktop/cosmic-comp/commit/8e41cc0dc6093055380c98a220507e590017dbac))
+* **speech:** leave a short press of the speech key to the focused app ([1f8ebba](https://github.com/kora-desktop/cosmic-comp/commit/1f8ebba4e138d28fc1fb5c989de9e5a78e2eaddd))
+* tell machine programs apart on the per-GPU sockets ([ec53f01](https://github.com/kora-desktop/cosmic-comp/commit/ec53f01890cf591e9f8c9836c56c85aa0bb13265))
+
+
+### Features
+
+* **capture:** draw window previews small and keep them live ([5fec14d](https://github.com/kora-desktop/cosmic-comp/commit/5fec14d1e1b0a7841fa604ba2332d73d59f80128))
+* **shortcuts:** open the emoji picker with Super+semicolon ([25c29fd](https://github.com/kora-desktop/cosmic-comp/commit/25c29fdd91517298ea72c0c57805f2f78d7b80b3))
+
 # [2.12.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.11.0...v2.12.0) (2026-12-09)
 
 
