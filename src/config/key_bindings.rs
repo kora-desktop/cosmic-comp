@@ -194,6 +194,7 @@ mod tests {
             ),
             ("Super+Shift+5", shortcuts::Action::CaptureToolbar),
             ("Print", shortcuts::Action::CaptureToolbar),
+            ("Super+Shift+s", shortcuts::Action::CaptureToolbar),
             ("Super+Ctrl+Escape", shortcuts::Action::StopRecording),
             ("Super+Shift+6", shortcuts::Action::PickColor),
         ] {
