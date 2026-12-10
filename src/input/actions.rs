@@ -1266,14 +1266,7 @@ impl State {
                 }
             }
 
-            Action::SpeechToText => {
-                let app_id = match seat.get_keyboard().unwrap().current_focus() {
-                    Some(KeyboardFocusTarget::Element(mapped)) => mapped.active_window().app_id(),
-                    Some(KeyboardFocusTarget::Fullscreen(surface)) => surface.app_id(),
-                    _ => String::new(),
-                };
-                self.common.speech_to_text.start(&pattern, app_id);
-            }
+            Action::SpeechToText => self.speech_binding_pressed(seat, &pattern, time),
 
             Action::FocusHalo => {
                 let shell = self.common.shell.read();
