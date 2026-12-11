@@ -10879,6 +10879,9 @@ impl Shell {
         let workspace_handle = workspace.handle;
         let is_dialog = layout::is_dialog(&window);
         let floating_exception = layout::has_floating_exception(&self.tiling_exceptions, &window);
+        // A browser's picture-in-picture player floats above every window on every workspace,
+        // small, in a corner, as on other desktops.
+        let picture_in_picture = layout::is_picture_in_picture(&window);
 
         if should_be_fullscreen {
             let on_screen =
@@ -10939,6 +10942,7 @@ impl Shell {
         if let Some(FocusTarget::Window(focused)) = maybe_focused
             && let Some(stack) = focused.stack_ref()
             && !is_dialog
+            && !picture_in_picture
             && !quick_access
             && !should_be_maximized
             && !(workspace.is_tiled(&focused.active_window()) && floating_exception)
@@ -10976,7 +10980,12 @@ impl Shell {
         }
 
         let workspace_empty = workspace.mapped().next().is_none();
-        if is_dialog || floating_exception || quick_access || !workspace.tiling_enabled {
+        if is_dialog
+            || floating_exception
+            || picture_in_picture
+            || quick_access
+            || !workspace.tiling_enabled
+        {
             // For X11 transient children, use the X11 geometry as initial position
             // so they appear next to their parent (e.g. Android emulator side panel).
             let initial_position = window
@@ -11047,6 +11056,15 @@ impl Shell {
                     Some(size),
                     None,
                 );
+            } else if picture_in_picture {
+                let area = smithay::desktop::layer_map_for_output(&output).non_exclusive_zone();
+                let at = layout::picture_in_picture_geometry(window.geometry().size, area);
+                workspace.floating_layer.map_internal(
+                    mapped.clone(),
+                    Some(Point::from((at.loc.x, at.loc.y))),
+                    Some(at.size),
+                    None,
+                );
             } else {
                 workspace
                     .floating_layer
@@ -11068,7 +11086,7 @@ impl Shell {
                 .map(mapped.clone(), Some(focus_stack.iter()), None);
         }
 
-        if should_be_sticky {
+        if should_be_sticky || picture_in_picture {
             self.toggle_sticky(&seat, &mapped);
         }
 
