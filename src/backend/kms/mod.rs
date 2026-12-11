@@ -24,7 +24,10 @@ use smithay::{
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{glow::GlowRenderer, multigpu::GpuManager},
-        session::{Event as SessionEvent, Session, libseat::LibSeatSession},
+        session::{
+            AsErrno, Event as SessionEvent, Session,
+            libseat::{Error as LibSeatError, LibSeatSession},
+        },
         udev::{UdevBackend, UdevEvent, primary_gpu},
     },
     output::Output,
@@ -157,7 +160,10 @@ pub fn init_backend(
     // manually add already present gpus
     let mut outputs = Vec::new();
     for (dev, path) in udev_dispatcher.as_source_ref().device_list() {
-        match state.device_added(dev, path, dh) {
+        let added = retry_while_busy(BUSY_OPEN_RETRIES, BUSY_OPEN_DELAY, || {
+            state.device_added(dev, path, dh)
+        });
+        match added {
             Ok(added) => outputs.extend(added),
             Err(err) => warn!("Failed to add device {}: {:?}", path.display(), err),
         }
@@ -899,6 +905,94 @@ fn default_dmabuf_feedback(
 #[cfg(test)]
 #[path = "default_feedback_tests.rs"]
 mod default_feedback_tests;
+
+// Whoever opens a DRM device while it has no master becomes master, so another process
+// can hold it for a moment after the previous session ends. Startup waits up to 5 s.
+const BUSY_OPEN_RETRIES: u32 = 50;
+const BUSY_OPEN_DELAY: Duration = Duration::from_millis(100);
+
+fn retry_while_busy<T>(
+    retries: u32,
+    delay: Duration,
+    mut attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let mut left = retries;
+    loop {
+        match attempt() {
+            Err(err) if left > 0 && is_busy(&err) => {
+                if left == retries {
+                    warn!("DRM device is busy, retrying for a few seconds: {:?}", err);
+                }
+                left -= 1;
+                std::thread::sleep(delay);
+            }
+            res => return res,
+        }
+    }
+}
+
+fn is_busy(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        e.downcast_ref::<LibSeatError>()
+            .and_then(AsErrno::as_errno)
+            .is_some_and(|errno| errno == rustix::io::Errno::BUSY.raw_os_error())
+    })
+}
+
+#[cfg(test)]
+mod busy_open_tests {
+    use super::{LibSeatError, retry_while_busy};
+    use anyhow::{Context, Result, anyhow};
+    use rustix::io::Errno;
+    use std::time::Duration;
+
+    fn open_error(errno: Errno) -> anyhow::Error {
+        Err::<(), _>(LibSeatError::FailedToOpenDevice(errno))
+            .context("Failed to optain file descriptor for drm device")
+            .unwrap_err()
+    }
+
+    #[test]
+    fn busy_device_is_retried_until_it_opens() {
+        let mut calls = 0;
+        let res: Result<u32> = retry_while_busy(5, Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 {
+                Err(open_error(Errno::BUSY))
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(res.unwrap(), 7);
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn busy_device_gives_up_after_the_retries() {
+        let mut calls = 0;
+        let res: Result<()> = retry_while_busy(4, Duration::ZERO, || {
+            calls += 1;
+            Err(open_error(Errno::BUSY))
+        });
+        assert!(res.is_err());
+        assert_eq!(calls, 5);
+    }
+
+    #[test]
+    fn other_errors_are_not_retried() {
+        let mut calls = 0;
+        let res: Result<()> = retry_while_busy(4, Duration::ZERO, || {
+            calls += 1;
+            if calls == 1 {
+                Err(open_error(Errno::ACCESS))
+            } else {
+                Err(anyhow!("unreachable"))
+            }
+        });
+        assert!(format!("{:?}", res.unwrap_err()).contains("Permission denied"));
+        assert_eq!(calls, 1);
+    }
+}
 
 impl KmsState {
     /// Per-output shared performance accumulators (output name → handle), for the
