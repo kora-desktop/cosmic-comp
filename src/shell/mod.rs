@@ -720,6 +720,8 @@ pub struct Shell {
     pub pending_layers: Vec<PendingLayer>,
     pub pending_activations: HashMap<ActivationKey, ActivationContext>,
     pub realm_activation: RealmActivation<WlSurface>,
+    /// A game session a person asked to see before the switch to its workspace landed.
+    pub game_realm_activation: RealmActivation<u32>,
     pub override_redirect_windows: Vec<X11Surface>,
     /// The stream outputs whose stream clients claimed a game's windows.
     pub stream_places: crate::stream_place::StreamPlaces,
@@ -2497,6 +2499,28 @@ impl WorkspaceSet {
                 })
             })
     }
+}
+
+/// What comes forward once a realm switch lands.
+#[derive(Debug, Default)]
+pub struct RealmArrival {
+    pub window: Option<WlSurface>,
+    /// A game session whose desktop comes on screen.
+    pub game_session: Option<u32>,
+}
+
+/// The realm holding desktop `ws` when it is not the one on screen. A bound stream output's
+/// set lives in the realm on screen, so a streamed game's desktop never waits for a switch.
+fn realm_waited_for(
+    realms: &IndexMap<String, Workspaces>,
+    active: &str,
+    ws: &WorkspaceHandle,
+) -> Option<String> {
+    (realms.iter())
+        .find(|(_, realm)| realm.space_for_handle(ws).is_some())
+        .map(|(id, _)| id)
+        .filter(|id| *id != active)
+        .cloned()
 }
 
 /// Swap `output`'s desktop set between realms `a` and `b`, with the fullscreen desktops
@@ -4432,9 +4456,9 @@ impl Shell {
         animation: Option<WorkspaceTransition>,
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
         evlh: &LoopHandle<'static, State>,
-    ) -> Option<WlSurface> {
+    ) -> RealmArrival {
         if self.active_realm == id {
-            return None;
+            return RealmArrival::default();
         }
         self.ensure_realm(id, workspace_state);
 
@@ -4489,7 +4513,20 @@ impl Shell {
         self.carry_machine_windows(&previous, workspace_state, evlh);
         self.rearrange_sandboxed_zones(&previous);
         tracing::info!(from = previous, to = id, "realm switched");
-        self.realm_activation.switched(id)
+        RealmArrival {
+            window: self.realm_activation.switched(id),
+            game_session: self.game_realm_activation.switched(id),
+        }
+    }
+
+    /// Show game session `id` on desktop `ws` once its realm comes on screen, when it is off
+    /// screen now. False when there is nothing to wait for.
+    pub fn show_game_after_realm_switch(&mut self, id: u32, ws: &WorkspaceHandle) -> bool {
+        let Some(realm) = realm_waited_for(&self.realms, &self.active_realm, ws) else {
+            return false;
+        };
+        self.game_realm_activation.ask(id, realm);
+        true
     }
 
     /// After a switch away from `previous`, give back the edges a sandboxed app reserves in the
@@ -5014,6 +5051,7 @@ impl Shell {
             pending_layers: Vec::new(),
             pending_activations: HashMap::new(),
             realm_activation: RealmActivation::default(),
+            game_realm_activation: RealmActivation::default(),
             override_redirect_windows: Vec::new(),
             stream_places: Default::default(),
             stream_realms: Vec::new(),

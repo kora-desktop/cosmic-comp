@@ -109,3 +109,56 @@ fn a_bound_stream_set_follows_the_realm_on_screen() {
         [home, game, work]
     );
 }
+
+/// A desktop of `realm` on `output`, as a game session's own.
+fn desktop(
+    realms: &mut IndexMap<String, Workspaces>,
+    state: &mut WorkspaceState<State>,
+    realm: &str,
+    output: &Output,
+) -> WorkspaceHandle {
+    let set = realms[realm].sets.get_mut(output).unwrap();
+    set.add_empty_workspace(&mut state.update());
+    set.workspaces.last().unwrap().handle
+}
+
+/// Go there: a launcher switches to the game's workspace, then asks for the game. The ask can
+/// land before the switch does; the game then shows when it does, not the last desktop.
+#[test]
+fn a_game_asked_for_before_its_workspace_is_on_screen_shows_when_it_is() {
+    let display = Display::<State>::new().unwrap();
+    let mut state = WorkspaceState::<State>::new(&display.handle(), |_| true);
+    let screen = output("eDP-1");
+    let mut realms = IndexMap::new();
+    for id in ["home", "game"] {
+        realms.insert(id.to_owned(), realm(&mut state, &[&screen]));
+    }
+    let game = desktop(&mut realms, &mut state, "game", &screen);
+
+    let waits = realm_waited_for(&realms, "home", &game);
+    assert_eq!(waits.as_deref(), Some("game"));
+    let mut activation = RealmActivation::default();
+    activation.ask(7, waits.unwrap());
+    assert_eq!(activation.switched("game"), Some(7));
+
+    // Asked once the switch landed, it shows at once.
+    assert_eq!(realm_waited_for(&realms, "game", &game), None);
+}
+
+/// A game streamed to a phone stays there: its desktop lives in the realm on screen, so asking
+/// for it never waits to pull it onto the box's screen.
+#[test]
+fn a_streamed_game_never_waits_for_a_switch() {
+    let display = Display::<State>::new().unwrap();
+    let mut state = WorkspaceState::<State>::new(&display.handle(), |_| true);
+    let (screen, stream) = (output("eDP-1"), output("VIRTUAL-1"));
+    let mut realms = IndexMap::new();
+    for id in ["home", "game"] {
+        realms.insert(id.to_owned(), realm(&mut state, &[&screen, &stream]));
+    }
+    let streamed = desktop(&mut realms, &mut state, "game", &stream);
+
+    // Bound to "game" while "home" is on screen.
+    swap_realm_sets(&mut realms, &stream, "home", "game");
+    assert_eq!(realm_waited_for(&realms, "home", &streamed), None);
+}
