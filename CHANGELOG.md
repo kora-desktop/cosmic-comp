@@ -1,3 +1,19 @@
+# [2.14.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.13.0...v2.14.0) (2026-12-11)
+
+
+### Bug Fixes
+
+* **a11y:** name the refusal error org.freedesktop.DBus.Error.AccessDenied ([6356a76](https://github.com/kora-desktop/cosmic-comp/commit/6356a767b100f48c392ce6d304bccd2820fcf132))
+* **a11y:** reply to a refused pointer query with AccessDenied ([615c98e](https://github.com/kora-desktop/cosmic-comp/commit/615c98e0036852539196f6b18d1430548dc6676b))
+* **stream:** drop a key while the game's client focuses another window ([2071b8e](https://github.com/kora-desktop/cosmic-comp/commit/2071b8e07a7e828b4c6692e9d3de0e0cf960d607))
+* **stream:** make a game's stream output Xwayland's primary ([9dd3f55](https://github.com/kora-desktop/cosmic-comp/commit/9dd3f55f513243c246f2818f7d608f9ed3984a5a))
+
+
+### Features
+
+* **a11y:** tell the screen reader what is under the pointer ([6ffee59](https://github.com/kora-desktop/cosmic-comp/commit/6ffee59a8e5a94db554305e7ff254f8ce4f67450))
+* **stream:** add StreamOutputKey to type into a streamed game only ([b1fe841](https://github.com/kora-desktop/cosmic-comp/commit/b1fe8414061dcc0efdc8305317cf20e50a8526d9))
+
 # [2.13.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.12.0...v2.13.0) (2026-12-10)
 
 
