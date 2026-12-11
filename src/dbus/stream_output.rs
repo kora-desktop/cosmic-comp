@@ -21,9 +21,11 @@ use crate::{backend::virtual_output::StreamMode, state::State};
 
 pub const NAME: &str = "inc.kora.StreamOutput1";
 pub const PATH: &str = "/inc/kora/StreamOutput1";
+/// `KEY_MAX` of `input-event-codes.h`.
+const MAX_KEY: u32 = 0x2ff;
 /// What `Version` says, for a client that may meet an older compositor, which has no such
-/// property. 2: `StreamOutputGameDrawn`.
-const VERSION: u32 = 2;
+/// property. 2: `StreamOutputGameDrawn`. 3: `StreamOutputKey`.
+const VERSION: u32 = 3;
 
 pub enum Command {
     Create {
@@ -57,6 +59,13 @@ pub enum Command {
     LateFrame {
         name: String,
         on: bool,
+        owner: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Key {
+        name: String,
+        code: u32,
+        pressed: bool,
         owner: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
@@ -315,6 +324,37 @@ impl Interface {
             .map_err(zbus::fdo::Error::InvalidArgs)
     }
 
+    /// Press (`pressed`) or let go of key `code`, a Linux key code, in the game on stream
+    /// output `name` only: it reaches that game while the seat focuses it or it keeps its
+    /// focus, and no other window. The keys still held go up when the output is removed.
+    async fn stream_output_key(
+        &self,
+        name: String,
+        code: u32,
+        pressed: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let owner = header
+            .sender()
+            .map(ToString::to_string)
+            .ok_or_else(|| zbus::fdo::Error::AuthFailed("no sender".into()))?;
+        if code == 0 || code > MAX_KEY {
+            return Err(zbus::fdo::Error::InvalidArgs(format!("no key {code}")));
+        }
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Key {
+            name,
+            code,
+            pressed,
+            owner,
+            reply,
+        })?;
+        answer
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))?
+            .map_err(zbus::fdo::Error::InvalidArgs)
+    }
+
     /// Remove an output this connection added.
     async fn remove_stream_output(
         &self,
@@ -475,6 +515,22 @@ impl State {
                 reply,
             } => {
                 let _ = reply.send(self.set_virtual_output_late_frame(&name, &owner, on));
+            }
+            Command::Key {
+                name,
+                code,
+                pressed,
+                owner,
+                reply,
+            } => {
+                let result = match self.common.virtual_outputs.owner_of(&name) {
+                    Some(o) if o == owner => {
+                        crate::shell::focus::stream_hold::stream_key(self, &name, code, pressed);
+                        Ok(())
+                    }
+                    _ => Err(format!("no stream output {name} of this connection")),
+                };
+                let _ = reply.send(result);
             }
             Command::Gone { owner } => self.remove_virtual_outputs_of(&owner),
         }

@@ -804,6 +804,8 @@ impl State {
 
     /// Remove a virtual output; its windows move to a remaining output.
     pub fn remove_virtual_output(&mut self, name: &str) -> bool {
+        // While the game still counts as on it, so the keys reach it.
+        crate::shell::focus::stream_hold::release_stream_keys(self, name);
         let Some(virt) = self.common.virtual_outputs.take(name) else {
             return false;
         };
