@@ -115,6 +115,7 @@ pub mod layer_slide;
 pub mod layout;
 pub mod notification_banners;
 pub mod overview;
+pub mod pip;
 mod seats;
 pub mod summon;
 pub mod window_motion;
@@ -721,6 +722,7 @@ pub struct Shell {
     pub pending_activations: HashMap<ActivationKey, ActivationContext>,
     pub realm_activation: RealmActivation<WlSurface>,
     pub override_redirect_windows: Vec<X11Surface>,
+    pub pip: pip::PictureInPicture,
     /// The stream outputs whose stream clients claimed a game's windows.
     pub stream_places: crate::stream_place::StreamPlaces,
     /// Stream outputs showing a realm other than the screens': each one's set is kept in the
@@ -5015,6 +5017,7 @@ impl Shell {
             pending_activations: HashMap::new(),
             realm_activation: RealmActivation::default(),
             override_redirect_windows: Vec::new(),
+            pip: Default::default(),
             stream_places: Default::default(),
             stream_realms: Vec::new(),
             stream_overrides: Vec::new(),
@@ -6502,6 +6505,16 @@ impl Shell {
                         }
                     })
                 })
+            })
+            // picture-in-picture surface?
+            .or_else(|| {
+                let mut root = surface.clone();
+                while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+                    root = parent;
+                }
+                (self.pip.window(&root))
+                    .filter(|window| window.mapped)
+                    .map(|window| &window.output)
             })
             // game mode's overlay: on a desktop of its own, drawn over the game
             .or_else(|| {
@@ -10212,6 +10225,7 @@ impl Shell {
         self.override_redirect_windows
             .iter()
             .for_each(|or| or.refresh());
+        self.refresh_pip();
 
         self.pending_layers
             .retain(|pending| pending.surface.alive());
@@ -14483,6 +14497,20 @@ impl Shell {
                 )
             }
         });
+        for surface in self.pip.surfaces() {
+            take_presentation_feedback_surface_tree(
+                surface,
+                &mut output_presentation_feedback,
+                surface_primary_scanout_output,
+                |surface, _| {
+                    surface_presentation_feedback_flags_from_states(
+                        surface,
+                        None,
+                        render_element_states,
+                    )
+                },
+            )
+        }
 
         let map = smithay::desktop::layer_map_for_output(output);
         // Mirroring drops the output from `sets` while its surface thread may still be

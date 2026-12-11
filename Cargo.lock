@@ -1117,10 +1117,11 @@ dependencies = [
 [[package]]
 name = "cosmic-protocols"
 version = "0.2.0"
-source = "git+https://github.com/playtron-os/cosmic-protocols?branch=main#d9d99c6ae36ea962284447b4fb11966de816e506"
+source = "git+https://github.com/playtron-os/cosmic-protocols?rev=ca389660c5f572fca79bcd5e12a98a8b47b91952#ca389660c5f572fca79bcd5e12a98a8b47b91952"
 dependencies = [
  "bitflags 2.13.2",
  "wayland-backend",
+ "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
  "wayland-scanner",
@@ -6651,7 +6652,7 @@ checksum = "ba467056f1b547ed52077911161fc86985becbc60e8e1857c8a144dab0def891"
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/playtron-os/smithay.git?rev=b5b32fefdfbde7f97c61483ec4da390dd4c71d50#b5b32fefdfbde7f97c61483ec4da390dd4c71d50"
+source = "git+https://github.com/playtron-os/smithay.git?rev=3da5c959d3d54a6647e3479381743ca8b1a97831#3da5c959d3d54a6647e3479381743ca8b1a97831"
 dependencies = [
  "aliasable",
  "appendlist",
@@ -7467,7 +7468,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab27f167b093214c68413a2e0bcd318f0591af475597405ff68138ba0a433379"
 dependencies = [
  "cc",
- "windows-targets 0.52.6",
+ "windows-targets 0.48.5",
 ]
 
 [[package]]
@@ -8179,7 +8180,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

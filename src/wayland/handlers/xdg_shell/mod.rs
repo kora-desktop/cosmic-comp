@@ -43,6 +43,14 @@ impl XdgShellHandler for State {
         &mut self.common.xdg_shell_state
     }
 
+    fn ack_role_configure(
+        &mut self,
+        surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        serial: Serial,
+    ) -> bool {
+        crate::wayland::protocols::xdg_pip::ack_configure(&surface, serial)
+    }
+
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         // Cold-start benchmark: record when the target app creates its first
         // toplevel (before taking the shell lock, which the notify doesn't need).

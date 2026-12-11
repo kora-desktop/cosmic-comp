@@ -333,6 +333,13 @@ impl CompositorHandler for State {
         // and refresh smithays internal state
         self.common.on_commit(surface);
 
+        if let Some(pip) = crate::wayland::protocols::xdg_pip::pip_surface(surface) {
+            let output = self.common.shell.write().pip_commit(&pip);
+            if let Some(output) = output {
+                self.backend.schedule_render(&output);
+            }
+        }
+
         // handle initial configure events and map windows if necessary
         let mapped = self.send_initial_configure_and_map(surface);
 

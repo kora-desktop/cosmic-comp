@@ -101,6 +101,8 @@ pub use self::moving::SeatMoveGrabState;
 mod delay;
 mod layer_resize;
 pub use self::layer_resize::EdgeResizeGrab;
+mod pip_move;
+pub use self::pip_move::PipMoveGrab;
 
 bitflags::bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

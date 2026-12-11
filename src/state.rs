@@ -54,6 +54,7 @@ use crate::{
             workspace::{WorkspaceState, WorkspaceUpdateGuard},
             workspace_preview::WorkspacePreviewState,
             workspace_transition::WorkspaceTransitionState,
+            xdg_pip::XdgPipState,
         },
     },
     xwayland::XWaylandState,
@@ -411,6 +412,7 @@ pub struct Common {
     /// Tells a switcher which workspace each desktop group belongs to.
     pub realm_state: RealmState,
     pub toplevel_identity_state: IdentityState,
+    pub xdg_pip_state: XdgPipState,
     pub capture_size_state: CaptureSizeState,
     pub workspace_preview_state: WorkspacePreviewState,
     pub capture_clicks_state: CaptureClicksState,
@@ -876,6 +878,7 @@ impl State {
         let size_transition_state = SizeTransitionState::new::<Self>(dh);
         let realm_state = RealmState::new::<Self>(dh);
         let toplevel_identity_state = IdentityState::new::<Self>(dh);
+        let xdg_pip_state = XdgPipState::new::<Self>(dh);
         let capture_size_state = CaptureSizeState::new::<Self>(dh);
         let workspace_preview_state =
             WorkspacePreviewState::new::<Self, _>(dh, client_not_sandboxed);
@@ -1068,6 +1071,7 @@ impl State {
                 size_transition_state,
                 realm_state,
                 toplevel_identity_state,
+                xdg_pip_state,
                 capture_size_state,
                 workspace_preview_state,
                 capture_clicks_state,
@@ -1573,6 +1577,9 @@ impl Common {
                 with_surfaces_surface_tree(&wl_surface, processor(None));
             }
         });
+        for surface in shell.pip.surfaces() {
+            with_surfaces_surface_tree(surface, processor(None));
+        }
 
         // layer surfaces
         for o in shell.outputs() {
@@ -1637,6 +1644,9 @@ impl Common {
                 propagate_subsurface_scale(&wl_surface);
             }
         });
+        for surface in shell.pip.surfaces() {
+            propagate_subsurface_scale(surface);
+        }
     }
 
     #[profiling::function]
@@ -2034,6 +2044,9 @@ impl Common {
                 send_frames_surface_tree(&wl_surface, output, time, THROTTLE, should_send);
             }
         });
+        for surface in shell.pip.surfaces() {
+            send_frames_surface_tree(surface, output, time, THROTTLE, should_send);
+        }
 
         // Windows of desktops previewed here keep drawing, at most 60 times a second.
         for space in crate::backend::render::workspace_preview::previewed_on(&shell, output) {

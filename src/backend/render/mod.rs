@@ -2235,6 +2235,31 @@ where
                     }
                 }
             }
+            Stage::PictureInPicture { surface, location } => {
+                let origin = location
+                    .to_local(output)
+                    .as_logical()
+                    .to_physical_precise_round(scale);
+                let bbox = smithay::desktop::utils::bbox_from_surface_tree(
+                    surface,
+                    location.to_local(output).as_logical(),
+                );
+                push_render_elements_from_surface_tree(
+                    renderer,
+                    surface,
+                    origin,
+                    bbox.to_f64(),
+                    Scale::from(scale),
+                    1.0,
+                    false,
+                    [0; 4],
+                    None,
+                    blur_strength,
+                    FRAME_TIME_FILTER,
+                    &mut |elem| elements.extend(crop_to_output(elem.into()).map(Into::into)),
+                    None,
+                );
+            }
             Stage::StickyPopups(layout) => {
                 let alpha = overview.0.dim(theme.motion.animation);
 
