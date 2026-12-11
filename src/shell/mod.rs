@@ -3784,6 +3784,9 @@ impl Common {
         if let Some(mut a11y_keyboard_monitor) = self.dbus_state.a11y_keyboard_monitor() {
             a11y_keyboard_monitor.refresh();
         }
+        if let Some(mut a11y_pointer_locator) = self.dbus_state.a11y_pointer_locator() {
+            a11y_pointer_locator.refresh();
+        }
         self.image_copy_capture_state.cleanup();
     }
 

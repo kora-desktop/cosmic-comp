@@ -13,6 +13,7 @@ use std::{
 use tracing::{error, warn};
 
 pub mod a11y_keyboard_monitor;
+pub mod a11y_pointer_locator;
 pub mod capture;
 pub mod client_allow;
 pub mod display_grants;
@@ -21,6 +22,7 @@ pub mod game_mode;
 mod private_bus;
 pub mod workspaces;
 use a11y_keyboard_monitor::A11yKeyboardMonitorState;
+use a11y_pointer_locator::A11yPointerLocatorState;
 #[cfg(feature = "logind")]
 pub mod logind;
 mod name_owners;
@@ -42,6 +44,7 @@ struct DBusStateInner {
     session_conn: zbus::Result<zbus::Connection>,
     system_conn: zbus::Result<zbus::Connection>,
     a11y_keyboard_monitor: RefCell<Option<a11y_keyboard_monitor::A11yKeyboardMonitorState>>,
+    a11y_pointer_locator: RefCell<Option<A11yPointerLocatorState>>,
     /// Tells the game-mode mirror of recordings to drop one the engine lost.
     forget_recording: RefCell<Option<futures_channel::mpsc::UnboundedSender<String>>>,
 }
@@ -57,6 +60,7 @@ impl DBusState {
             session_conn,
             system_conn,
             a11y_keyboard_monitor: RefCell::new(None),
+            a11y_pointer_locator: RefCell::new(None),
             forget_recording: RefCell::new(None),
         }));
         evlh.insert_source(source, |_, _, _| {}).unwrap();
@@ -79,6 +83,10 @@ impl DBusState {
         &self,
     ) -> Option<RefMut<'_, a11y_keyboard_monitor::A11yKeyboardMonitorState>> {
         RefMut::filter_map(self.0.a11y_keyboard_monitor.borrow_mut(), |x| x.as_mut()).ok()
+    }
+
+    pub fn a11y_pointer_locator(&self) -> Option<RefMut<'_, A11yPointerLocatorState>> {
+        RefMut::filter_map(self.0.a11y_pointer_locator.borrow_mut(), |x| x.as_mut()).ok()
     }
 
     /// The session bus connection, for work that waits on the bus off the main thread.
@@ -108,6 +116,26 @@ impl DBusState {
 async fn init_session(state: &DBusState) -> zbus::Result<()> {
     let conn = state.session_conn().await?;
     let name_owners = name_owners::NameOwners::new(conn, &state.0.executor).await?;
+    // Served before the keyboard monitor claims the name, so a screen reader finds both.
+    let (locate, queries) = calloop::channel::channel::<futures_channel::oneshot::Sender<_>>();
+    if let Err(err) = state.0.evlh.insert_source(queries, |event, _, state| {
+        if let calloop::channel::Event::Msg(reply) = event {
+            let _ = reply.send(state.a11y_pointer_target());
+        }
+    }) {
+        warn!(?err, "Failed to register the a11y pointer channel");
+    }
+    let locate = std::sync::Mutex::new(locate);
+    let a11y_pointer_locator_state = A11yPointerLocatorState::new(
+        conn,
+        &name_owners,
+        &state.0.executor,
+        Box::new(move |reply| {
+            let _ = locate.lock().unwrap().send(reply);
+        }),
+    )
+    .await?;
+    *state.0.a11y_pointer_locator.borrow_mut() = Some(a11y_pointer_locator_state);
     let a11y_keyboard_monitor_state =
         A11yKeyboardMonitorState::new(conn, &name_owners, &state.0.executor).await?;
     *state.0.a11y_keyboard_monitor.borrow_mut() = Some(a11y_keyboard_monitor_state);
