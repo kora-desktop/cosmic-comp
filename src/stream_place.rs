@@ -37,6 +37,11 @@ impl StreamPlaces {
         self.units.iter().any(|(_, o)| o == output)
     }
 
+    /// The output of the unit placed last: the stream a new game is starting on.
+    pub fn latest_output(&self) -> Option<&str> {
+        self.units.last().map(|(_, output)| output.as_str())
+    }
+
     /// The placement of a process in the cgroup file `cgroup`, as (unit, output).
     pub fn for_cgroup(&self, cgroup: &str) -> Option<(&str, &str)> {
         self.units
@@ -206,6 +211,19 @@ mod tests {
         assert_eq!(places.for_cgroup(GAME), None);
         places.clear_unit("play-game-8.scope");
         assert!(places.is_empty());
+    }
+
+    #[test]
+    fn the_latest_placement_names_the_output() {
+        let mut places = StreamPlaces::default();
+        assert_eq!(places.latest_output(), None);
+        places.place("play-game-7.scope", "VIRTUAL-1");
+        places.place("play-game-8.scope", "VIRTUAL-2");
+        assert_eq!(places.latest_output(), Some("VIRTUAL-2"));
+        places.clear_output("VIRTUAL-2");
+        assert_eq!(places.latest_output(), Some("VIRTUAL-1"));
+        places.clear_unit("play-game-7.scope");
+        assert_eq!(places.latest_output(), None);
     }
 
     fn found(window: u32, output: &str, fullscreen: bool, dialog: bool) -> Found<u32> {

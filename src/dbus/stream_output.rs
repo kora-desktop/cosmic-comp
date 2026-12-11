@@ -442,6 +442,9 @@ impl State {
                                 &self.common.event_loop_handle,
                             );
                         }
+                        drop(shell);
+                        // Before the game runs, so an X11 game takes the stream as its desktop.
+                        self.common.update_xwayland_primary_output();
                         Ok(())
                     }
                     _ => Err(format!("no stream output {name} of this connection")),
