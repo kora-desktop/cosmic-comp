@@ -3,14 +3,14 @@
 use cosmic_settings_config::{shortcuts::action::Orientation, window_rules::ApplicationException};
 use regex::{Regex, RegexSet};
 use smithay::{
-    desktop::WindowSurface,
+    desktop::{WindowSurface, space::SpaceElement},
     utils::{Logical, Rectangle, Size},
     wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
     xwayland::xwm::WmWindowType,
 };
 use tracing::warn;
 
-use super::CosmicSurface;
+use super::{CosmicSurface, ManagedLayer};
 
 pub mod floating;
 pub mod tiling;
@@ -74,22 +74,50 @@ const PIP_BROWSERS: &[&str] = &[
     "librewolf",
 ];
 
-/// Whether the window is a browser's picture-in-picture player: one of [`PIP_BROWSERS`] with
-/// the title they give it, "Picture-in-Picture" (Firefox) or "Picture in picture" (Chromium).
-pub fn is_picture_in_picture(window: &CosmicSurface) -> bool {
-    is_picture_in_picture_named(&window.app_id(), &window.title())
+/// Where a browser's picture-in-picture player goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureInPicture {
+    /// Always the sticky layer: drawn above every workspace's windows, on every workspace.
+    pub layer: ManagedLayer,
+    /// Where on the output, in its usable area.
+    pub geometry: Rectangle<i32, Logical>,
 }
 
-pub fn is_picture_in_picture_named(app_id: &str, title: &str) -> bool {
+/// How the window is placed if it is a browser's picture-in-picture player, given the size it
+/// asked for and `area`, the usable part of its output.
+pub fn picture_in_picture(
+    window: &CosmicSurface,
+    area: Rectangle<i32, Logical>,
+) -> Option<PictureInPicture> {
+    picture_in_picture_named(
+        &window.app_id(),
+        &window.title(),
+        window.geometry().size,
+        area,
+    )
+}
+
+/// [`picture_in_picture`] for a window with this app id and title: one of [`PIP_BROWSERS`]
+/// with the title they give the player, "Picture-in-Picture" (Firefox) or "Picture in
+/// picture" (Chromium).
+pub fn picture_in_picture_named(
+    app_id: &str,
+    title: &str,
+    asked: Size<i32, Logical>,
+    area: Rectangle<i32, Logical>,
+) -> Option<PictureInPicture> {
     let app_id = app_id.to_lowercase();
     let browser = PIP_BROWSERS.iter().any(|b| app_id.starts_with(b));
-    browser && title.trim().to_lowercase().replace('-', " ") == "picture in picture"
+    let player = title.trim().to_lowercase().replace('-', " ") == "picture in picture";
+    (browser && player).then(|| PictureInPicture {
+        layer: ManagedLayer::Sticky,
+        geometry: picture_in_picture_geometry(asked, area),
+    })
 }
 
-/// Where a picture-in-picture player goes in `area`, the output's usable part: the bottom
-/// right corner, a margin in, no bigger than a third of the area's width and height (keeping
-/// its shape), and a 16:9 player when it asks for no size.
-pub fn picture_in_picture_geometry(
+/// The bottom right corner of `area`, a margin in, no bigger than a third of its width and
+/// height (keeping the player's shape), and a 16:9 player when it asks for no size.
+fn picture_in_picture_geometry(
     asked: Size<i32, Logical>,
     area: Rectangle<i32, Logical>,
 ) -> Rectangle<i32, Logical> {
@@ -164,57 +192,125 @@ pub fn has_floating_exception(exceptions: &TilingExceptions, window: &CosmicSurf
 mod picture_in_picture_tests {
     use super::*;
 
-    #[test]
-    fn chromium_and_firefox_players_are_picture_in_picture() {
-        assert!(is_picture_in_picture_named(
-            "google-chrome",
-            "Picture in picture"
-        ));
-        assert!(is_picture_in_picture_named(
-            "chromium-browser",
-            "Picture in picture"
-        ));
-        assert!(is_picture_in_picture_named("firefox", "Picture-in-Picture"));
-        assert!(is_picture_in_picture_named(
-            "org.mozilla.firefox",
-            "Picture-in-Picture"
-        ));
+    fn area() -> Rectangle<i32, Logical> {
+        // A 1920x1080 output under a 40 px panel.
+        Rectangle::new((0, 40).into(), (1920, 1040).into())
     }
 
-    #[test]
-    fn other_windows_with_that_title_or_browser_windows_are_not() {
-        // An ordinary app cannot pin itself above everything by naming its window so.
-        assert!(!is_picture_in_picture_named(
-            "org.example.Notes",
-            "Picture-in-Picture"
-        ));
-        assert!(!is_picture_in_picture_named(
-            "google-chrome",
-            "Meet - Google Chrome"
-        ));
-        assert!(!is_picture_in_picture_named(
-            "firefox",
-            "Picture-in-Picture tips"
-        ));
+    fn player(app_id: &str, title: &str, asked: (i32, i32)) -> Option<PictureInPicture> {
+        picture_in_picture_named(app_id, title, asked.into(), area())
     }
 
-    #[test]
-    fn a_player_sits_in_the_bottom_right_corner_and_keeps_small() {
-        let area = Rectangle::new((0, 40).into(), (1920, 1040).into());
-        let big = picture_in_picture_geometry((1280, 720).into(), area);
+    /// Above every window and on every workspace: the sticky layer.
+    fn assert_floats_above_everywhere(found: Option<PictureInPicture>) {
+        let found = found.expect("a picture-in-picture player");
+        assert_eq!(found.layer, ManagedLayer::Sticky);
+    }
+
+    /// In the bottom right corner, 16 px in, within a third of the area.
+    fn assert_small_in_the_corner(found: Option<PictureInPicture>) {
+        let at = found.expect("a picture-in-picture player").geometry;
+        let area = area();
+        assert!(
+            at.size.w <= area.size.w / 3 && at.size.h <= area.size.h / 3,
+            "{at:?}"
+        );
         assert_eq!(
-            big.size,
+            at.loc.x + at.size.w,
+            area.loc.x + area.size.w - 16,
+            "{at:?}"
+        );
+        assert_eq!(
+            at.loc.y + at.size.h,
+            area.loc.y + area.size.h - 16,
+            "{at:?}"
+        );
+    }
+
+    #[test]
+    fn chrome_players_float_above_every_window_on_every_workspace() {
+        assert_floats_above_everywhere(player("google-chrome", "Picture in picture", (1280, 720)));
+        assert_floats_above_everywhere(player(
+            "com.google.Chrome",
+            "Picture in picture",
+            (1280, 720),
+        ));
+    }
+
+    #[test]
+    fn chrome_players_sit_small_in_the_corner() {
+        assert_small_in_the_corner(player("google-chrome", "Picture in picture", (1280, 720)));
+    }
+
+    #[test]
+    fn chromium_players_float_above_every_window_on_every_workspace() {
+        assert_floats_above_everywhere(player(
+            "chromium-browser",
+            "Picture in picture",
+            (1280, 720),
+        ));
+        assert_floats_above_everywhere(player(
+            "org.chromium.Chromium",
+            "Picture in picture",
+            (1280, 720),
+        ));
+    }
+
+    #[test]
+    fn chromium_players_sit_small_in_the_corner() {
+        assert_small_in_the_corner(player("chromium", "Picture in picture", (1280, 720)));
+    }
+
+    #[test]
+    fn firefox_players_float_above_every_window_on_every_workspace() {
+        assert_floats_above_everywhere(player("firefox", "Picture-in-Picture", (1280, 720)));
+        assert_floats_above_everywhere(player(
+            "org.mozilla.firefox",
+            "Picture-in-Picture",
+            (1280, 720),
+        ));
+    }
+
+    #[test]
+    fn firefox_players_sit_small_in_the_corner() {
+        assert_small_in_the_corner(player("firefox", "Picture-in-Picture", (1280, 720)));
+    }
+
+    #[test]
+    fn other_windows_with_that_title_or_browser_windows_are_not_players() {
+        // An ordinary app cannot pin itself above everything by naming its window so.
+        assert_eq!(
+            player("org.example.Notes", "Picture-in-Picture", (400, 225)),
+            None
+        );
+        assert_eq!(
+            player("google-chrome", "Meet - Google Chrome", (1280, 720)),
+            None
+        );
+        assert_eq!(
+            player("firefox", "Picture-in-Picture tips", (1280, 720)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_large_player_shrinks_to_a_third_keeping_its_shape() {
+        let at = player("firefox", "Picture-in-Picture", (1280, 720))
+            .unwrap()
+            .geometry;
+        assert_eq!(
+            at.size,
             (615, 346).into(),
             "a third of the height, 16:9 kept"
         );
-        assert_eq!(big.loc, (1920 - 615 - 16, 40 + 1040 - 346 - 16).into());
-        let small = picture_in_picture_geometry((320, 180).into(), area);
-        assert_eq!(
-            small.size,
-            (320, 180).into(),
-            "a small player keeps its size"
-        );
-        let unknown = picture_in_picture_geometry((0, 0).into(), area);
-        assert_eq!(unknown.size, (400, 225).into());
+        assert_eq!(at.loc, (1920 - 615 - 16, 40 + 1040 - 346 - 16).into());
+    }
+
+    #[test]
+    fn a_small_player_keeps_its_size_and_one_asking_none_gets_16_by_9() {
+        let small = player("google-chrome", "Picture in picture", (320, 180)).unwrap();
+        assert_eq!(small.geometry.size, (320, 180).into());
+        let unknown = player("google-chrome", "Picture in picture", (0, 0)).unwrap();
+        assert_eq!(unknown.geometry.size, (400, 225).into());
     }
 }
