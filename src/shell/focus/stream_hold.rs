@@ -2,10 +2,12 @@
 //! user: games pause on focus loss and drop pad input while unfocused. Keys still go only
 //! to what the seat focuses.
 
+use std::collections::HashSet;
+
 use smithay::{
     input::{Seat, keyboard::KeyboardTarget},
     reexports::wayland_server::{Resource, protocol::wl_keyboard::KeyState},
-    utils::{IsAlive, Serial},
+    utils::{IsAlive, SERIAL_COUNTER, Serial},
     wayland::seat::WaylandFocus,
     xwayland::xwm::XwmId,
 };
@@ -130,5 +132,119 @@ pub fn release_unstreamed(
     state.common.stream_focus_held = keep;
     for window in release {
         KeyboardTarget::leave(&window, seat, state, serial);
+    }
+}
+
+/// The window a stream client's keys go to: the game on its stream output, while the seat
+/// focuses it or it keeps its focus. Never another window, so nothing the box's user has
+/// open gets them.
+fn key_target<W: Clone>(on_stream: impl Fn(&W) -> bool, focus: Option<W>, held: &[W]) -> Option<W> {
+    focus
+        .into_iter()
+        .chain(held.iter().cloned())
+        .find(on_stream)
+}
+
+/// The modifier mask a game needs with `pressed` held: Shift, Control, Alt (Mod1) and the
+/// logo key (Mod4), as every evdev keymap maps them.
+fn modifier_mask(pressed: &HashSet<u32>) -> u32 {
+    [
+        ([42, 54], 1),
+        ([29, 97], 4),
+        ([56, 56], 8),
+        ([125, 126], 64),
+    ]
+    .into_iter()
+    .filter(|(codes, _)| codes.iter().any(|c| pressed.contains(c)))
+    .fold(0, |mask, (_, bit)| mask | bit)
+}
+
+/// Presses or lets go of key `code` (a Linux key code) in the game on stream output `name`
+/// only. The seat's own key state, and what it focuses, stay as they are.
+pub fn stream_key(state: &mut State, name: &str, code: u32, pressed: bool) {
+    let held = state.common.stream_keys.entry(name.to_owned()).or_default();
+    let changed = if pressed {
+        held.insert(code)
+    } else {
+        held.remove(&code)
+    };
+    if !changed {
+        return;
+    }
+    let mask = modifier_mask(held);
+    let seat = state.common.shell.read().seats.last_active().clone();
+    let Some(keyboard) = seat.get_keyboard() else {
+        return;
+    };
+    let target = {
+        let shell = state.common.shell.read();
+        let on_stream = |w: &CosmicSurface| {
+            (shell.stream_output_for(w)).is_some_and(|output| output.name() == name)
+        };
+        let focus = keyboard.current_focus().as_ref().and_then(window_of);
+        key_target(on_stream, focus, &state.common.stream_focus_held)
+    };
+    let client = (target.as_ref())
+        .and_then(|w| w.wl_surface())
+        .and_then(|s| s.client());
+    let Some(client) = client else {
+        tracing::debug!(%name, code, "no streamed game has the focus for a key");
+        return;
+    };
+    let serial = SERIAL_COUNTER.next_serial();
+    let time = state.common.clock.now().as_millis();
+    let key_state = if pressed {
+        KeyState::Pressed
+    } else {
+        KeyState::Released
+    };
+    let seat_mods = keyboard.modifier_state().serialized;
+    for kbd in keyboard.client_keyboards(&client) {
+        kbd.key(serial.into(), time, code, key_state);
+        kbd.modifiers(
+            serial.into(),
+            mask,
+            0,
+            seat_mods.locked,
+            seat_mods.layout_effective,
+        );
+    }
+}
+
+/// Lets go of every key a stream client held in the game on `name`, as its output goes.
+pub fn release_stream_keys(state: &mut State, name: &str) {
+    let Some(held) = state.common.stream_keys.get(name).cloned() else {
+        return;
+    };
+    for code in held {
+        stream_key(state, name, code, false);
+    }
+    state.common.stream_keys.remove(name);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_go_only_to_the_game_on_the_stream_output() {
+        let on_stream = |w: &&str| w.starts_with("game");
+        assert_eq!(key_target(on_stream, Some("game"), &[]), Some("game"));
+        // The box's user focuses a terminal: the game keeps its focus and gets the keys.
+        assert_eq!(
+            key_target(on_stream, Some("terminal"), &["game held"]),
+            Some("game held")
+        );
+        assert_eq!(key_target(on_stream, Some("terminal"), &[]), None);
+        assert_eq!(key_target(on_stream, None, &["browser"]), None);
+    }
+
+    #[test]
+    fn held_modifiers_make_the_mask() {
+        let held = |codes: &[u32]| codes.iter().copied().collect::<HashSet<_>>();
+        assert_eq!(modifier_mask(&held(&[30])), 0);
+        assert_eq!(modifier_mask(&held(&[54, 30])), 1);
+        assert_eq!(modifier_mask(&held(&[29, 56])), 4 | 8);
+        assert_eq!(modifier_mask(&held(&[125, 42, 97])), 64 | 1 | 4);
     }
 }

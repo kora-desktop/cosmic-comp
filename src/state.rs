@@ -156,7 +156,7 @@ use std::os::fd::OwnedFd;
 use std::{
     cell::RefCell,
     cmp::min,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     process::{Child, Command},
     sync::{Arc, LazyLock, Once, atomic::AtomicBool},
@@ -499,6 +499,8 @@ pub struct Common {
     pub xwayland_state: Option<XWaylandState>,
     /// Streamed games that keep the keyboard focus the seat moved away (`stream_hold`).
     pub stream_focus_held: Vec<CosmicSurface>,
+    /// The keys a stream client holds down in the game on each stream output.
+    pub stream_keys: HashMap<String, HashSet<u32>>,
     /// Each running workspace's X server, by workspace id.
     pub realm_xwayland: std::collections::HashMap<String, crate::xwayland::RealmXwayland>,
     pub xwayland_shell_state: XWaylandShellState,
@@ -1136,6 +1138,7 @@ impl State {
                 xwayland_scale: None,
                 xwayland_state: None,
                 stream_focus_held: Vec::new(),
+                stream_keys: HashMap::new(),
                 realm_xwayland: std::collections::HashMap::new(),
                 xwayland_shell_state,
                 pointer_focus_state: None,
