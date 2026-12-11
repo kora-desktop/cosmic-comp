@@ -145,6 +145,19 @@ fn key_target<W: Clone>(on_stream: impl Fn(&W) -> bool, focus: Option<W>, held: 
         .find(on_stream)
 }
 
+/// The seat focuses another window of `target`'s own client, which would hand it a key
+/// meant for `target`: an X server gives keys to the window it focuses.
+fn shares_client<W: PartialEq, C: PartialEq>(
+    client: impl Fn(&W) -> Option<C>,
+    focus: Option<&W>,
+    target: &W,
+) -> bool {
+    let Some(focus) = focus else {
+        return false;
+    };
+    focus != target && client(focus).is_some_and(|c| client(target) == Some(c))
+}
+
 /// The modifier mask a game needs with `pressed` held: Shift, Control, Alt (Mod1) and the
 /// logo key (Mod4), as every evdev keymap maps them.
 fn modifier_mask(pressed: &HashSet<u32>) -> u32 {
@@ -162,6 +175,28 @@ fn modifier_mask(pressed: &HashSet<u32>) -> u32 {
 /// Presses or lets go of key `code` (a Linux key code) in the game on stream output `name`
 /// only. The seat's own key state, and what it focuses, stay as they are.
 pub fn stream_key(state: &mut State, name: &str, code: u32, pressed: bool) {
+    let seat = state.common.shell.read().seats.last_active().clone();
+    let Some(keyboard) = seat.get_keyboard() else {
+        return;
+    };
+    let focus = keyboard.current_focus().as_ref().and_then(window_of);
+    let target = {
+        let shell = state.common.shell.read();
+        let on_stream = |w: &CosmicSurface| {
+            (shell.stream_output_for(w)).is_some_and(|output| output.name() == name)
+        };
+        key_target(on_stream, focus.clone(), &state.common.stream_focus_held)
+    };
+    let client_of = |w: &CosmicSurface| w.wl_surface().and_then(|s| s.client());
+    // A key going up still goes, so none stays down in the game.
+    if pressed
+        && target
+            .as_ref()
+            .is_some_and(|t| shares_client(client_of, focus.as_ref(), t))
+    {
+        tracing::debug!(%name, code, "another window of the game's client has the focus");
+        return;
+    }
     let held = state.common.stream_keys.entry(name.to_owned()).or_default();
     let changed = if pressed {
         held.insert(code)
@@ -172,18 +207,6 @@ pub fn stream_key(state: &mut State, name: &str, code: u32, pressed: bool) {
         return;
     }
     let mask = modifier_mask(held);
-    let seat = state.common.shell.read().seats.last_active().clone();
-    let Some(keyboard) = seat.get_keyboard() else {
-        return;
-    };
-    let target = {
-        let shell = state.common.shell.read();
-        let on_stream = |w: &CosmicSurface| {
-            (shell.stream_output_for(w)).is_some_and(|output| output.name() == name)
-        };
-        let focus = keyboard.current_focus().as_ref().and_then(window_of);
-        key_target(on_stream, focus, &state.common.stream_focus_held)
-    };
     let client = (target.as_ref())
         .and_then(|w| w.wl_surface())
         .and_then(|s| s.client());
@@ -237,6 +260,16 @@ mod tests {
         );
         assert_eq!(key_target(on_stream, Some("terminal"), &[]), None);
         assert_eq!(key_target(on_stream, None, &["browser"]), None);
+    }
+
+    #[test]
+    fn a_key_is_dropped_while_another_window_of_the_game_s_client_has_the_focus() {
+        let client = |w: &&str| w.split(' ').next().map(str::to_owned);
+        // The game keeps its focus, and the box's user clicks Steam in the same X server.
+        assert!(shares_client(client, Some(&"x11 steam"), &"x11 game"));
+        assert!(!shares_client(client, Some(&"x11 game"), &"x11 game"));
+        assert!(!shares_client(client, Some(&"wayland panel"), &"x11 game"));
+        assert!(!shares_client(client, None, &"x11 game"));
     }
 
     #[test]
