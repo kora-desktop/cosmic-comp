@@ -932,6 +932,8 @@ impl Workspace {
             self.output_stack.push_back(output_match_for_output(output));
         }
         self.output = output.clone();
+        // A fullscreen game scaled for the output it left would keep that output's rect.
+        self.rescale_fullscreen();
     }
 
     pub fn prefers_output(&self, output: &Output) -> bool {
@@ -2082,32 +2084,18 @@ impl Workspace {
     ) where
         CosmicSurface: PartialEq<S>,
     {
-        let out = self.output.geometry().size.as_local();
-        let output_scale = self.output.current_scale().fractional_scale();
+        let output = self.output.clone();
         if let Some(fs) = self
             .fullscreen_surfaces
             .iter_mut()
             .find(|f| f.ended_at.is_none() && &f.surface == surface)
         {
-            let src = fs.surface.bbox().size;
             let mode = if scale {
                 mode
             } else {
                 crate::dbus::game_mode::ScalingMode::Native
             };
-            fs.scale_to = Self::scaling_rect(src, out, mode);
-            if mode == crate::dbus::game_mode::ScalingMode::Integer {
-                fs.scale_to = Some(
-                    crate::backend::render::game::integer_rect(
-                        &fs.surface,
-                        out.as_logical().to_physical_precise_round(output_scale),
-                    )
-                    .to_f64()
-                    .to_logical(output_scale)
-                    .to_i32_round()
-                    .as_local(),
-                );
-            }
+            fs.scale_to = Self::scaled_rect(&fs.surface, &output, mode);
             // The RESOLVED mode, so a surface refused a scale is never filtered.
             fs.scale_mode = mode;
             fs.scale_filter = if scale {
@@ -2116,6 +2104,85 @@ impl Workspace {
                 crate::dbus::game_mode::ScalingMode::Native
             };
             fs.scale_sharpness = sharpness;
+        }
+    }
+
+    /// Where `surface` scaled with `mode` is presented on `output`.
+    fn scaled_rect(
+        surface: &CosmicSurface,
+        output: &Output,
+        mode: crate::dbus::game_mode::ScalingMode,
+    ) -> Option<Rectangle<i32, Local>> {
+        let out = output.geometry().size.as_local();
+        if mode != crate::dbus::game_mode::ScalingMode::Integer {
+            return Self::scaling_rect(surface.bbox().size, out, mode);
+        }
+        let output_scale = output.current_scale().fractional_scale();
+        Some(
+            crate::backend::render::game::integer_rect(
+                surface,
+                out.as_logical().to_physical_precise_round(output_scale),
+            )
+            .to_f64()
+            .to_logical(output_scale)
+            .to_i32_round()
+            .as_local(),
+        )
+    }
+
+    /// Places every scaled fullscreen surface for this workspace's output and its current
+    /// buffer again. Only game mode scales a surface, and only the one it controls, so one
+    /// it no longer controls keeps the rect of the output it was scaled on.
+    pub fn rescale_fullscreen(&mut self) {
+        let output = self.output.clone();
+        for fs in self
+            .fullscreen_surfaces
+            .iter_mut()
+            .filter(|f| f.ended_at.is_none())
+        {
+            let scale_to = rescaled(fs.scale_to, fs.scale_mode, |mode| {
+                Self::scaled_rect(&fs.surface, &output, mode)
+            });
+            if scale_to != fs.scale_to {
+                tracing::debug!(app_id = %fs.surface.app_id(), ?scale_to, output = %output.name(), "placing scaled fullscreen window again");
+                fs.scale_to = scale_to;
+                self.dirty.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// How `surface` is scaled, when it is, to scale it the same way on another workspace.
+    pub fn fullscreen_scaling<S>(&self, surface: &S) -> Option<FullscreenScaling>
+    where
+        CosmicSurface: PartialEq<S>,
+    {
+        self.fullscreen_surfaces
+            .iter()
+            .find(|f| f.ended_at.is_none() && &f.surface == surface)
+            .filter(|f| is_scaled(f.scale_to, f.scale_mode))
+            .map(|f| FullscreenScaling {
+                mode: f.scale_mode,
+                filter: f.scale_filter,
+                sharpness: f.scale_sharpness,
+            })
+    }
+
+    /// Scales `surface`, fullscreen here, as it was on the workspace it came from.
+    pub fn scale_fullscreen<S>(&mut self, surface: &S, scaling: FullscreenScaling)
+    where
+        CosmicSurface: PartialEq<S>,
+    {
+        let output = self.output.clone();
+        if let Some(fs) = self
+            .fullscreen_surfaces
+            .iter_mut()
+            .find(|f| f.ended_at.is_none() && &f.surface == surface)
+        {
+            fs.scale_to = Self::scaled_rect(&fs.surface, &output, scaling.mode);
+            fs.scale_mode = scaling.mode;
+            fs.scale_filter = scaling.filter;
+            fs.scale_sharpness = scaling.sharpness;
+            self.dirty.store(true, Ordering::SeqCst);
         }
     }
 
@@ -3489,6 +3556,36 @@ fn refit(
     (configured != Some(wanted)).then_some(wanted)
 }
 
+/// How game mode scaled a fullscreen surface, carried when the surface moves desktops.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FullscreenScaling {
+    pub mode: crate::dbus::game_mode::ScalingMode,
+    pub filter: crate::dbus::game_mode::ScalingMode,
+    pub sharpness: f32,
+}
+
+/// Whether game mode scaled a fullscreen surface: one it never touched is Native with no rect.
+fn is_scaled(
+    scale_to: Option<Rectangle<i32, Local>>,
+    mode: crate::dbus::game_mode::ScalingMode,
+) -> bool {
+    scale_to.is_some() || mode != crate::dbus::game_mode::ScalingMode::Native
+}
+
+/// The rect a fullscreen surface scaled with `mode` needs after its output or buffer
+/// changed, `place` computing it for the current ones; an unscaled surface keeps none.
+fn rescaled(
+    scale_to: Option<Rectangle<i32, Local>>,
+    mode: crate::dbus::game_mode::ScalingMode,
+    place: impl FnOnce(crate::dbus::game_mode::ScalingMode) -> Option<Rectangle<i32, Local>>,
+) -> Option<Rectangle<i32, Local>> {
+    if is_scaled(scale_to, mode) {
+        place(mode)
+    } else {
+        None
+    }
+}
+
 /// Which fullscreen windows an output change configures again.
 #[derive(Debug, Clone, Copy)]
 pub enum RefitPass<'a> {
@@ -3833,6 +3930,110 @@ mod scaling_tests {
         assert_eq!(
             Workspace::scaling_rect(src(1920, 1080), out(0, 0), ScalingMode::Nis),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod rescale_tests {
+    use super::*;
+    use crate::dbus::game_mode::ScalingMode;
+
+    /// A Steam game's fixed 1280x800 X window.
+    const GAME: (i32, i32) = (1280, 800);
+    const PHONE_STREAM: (i32, i32) = (1600, 720);
+    const SCREEN: (i32, i32) = (2560, 1440);
+
+    fn place(mode: ScalingMode, out: (i32, i32)) -> Option<Rectangle<i32, Local>> {
+        Workspace::scaling_rect(Size::from(GAME), Size::from(out), mode)
+    }
+
+    fn assert_fills(rect: Rectangle<i32, Local>, out: (i32, i32)) {
+        let (left, right) = (rect.loc.x, out.0 - rect.loc.x - rect.size.w);
+        let (top, bottom) = (rect.loc.y, out.1 - rect.loc.y - rect.size.h);
+        assert!((left - right).abs() <= 1, "centred across: {rect:?}");
+        assert!((top - bottom).abs() <= 1, "centred down: {rect:?}");
+        assert!(
+            rect.size.w == out.0 || rect.size.h == out.1,
+            "fills one side: {rect:?}"
+        );
+    }
+
+    /// Handed back from the phone, the stream output's desktop and the game move to the
+    /// screen. Keeping the stream output's rect left a strip of nothing beside the game.
+    #[test]
+    fn a_game_handed_back_to_the_screen_fills_it() {
+        let streamed = place(ScalingMode::Fit, PHONE_STREAM);
+        assert_eq!(
+            streamed,
+            Some(Rectangle::new(
+                Point::from((224, 0)),
+                Size::from((1152, 720))
+            ))
+        );
+        let rect = rescaled(streamed, ScalingMode::Fit, |mode| place(mode, SCREEN)).unwrap();
+        assert_eq!(
+            rect,
+            Rectangle::new(Point::from((128, 0)), Size::from((2304, 1440)))
+        );
+        assert_fills(rect, SCREEN);
+    }
+
+    /// Taken over by the phone, the game moves from the screen to the stream output.
+    #[test]
+    fn a_game_taken_over_fills_the_stream_output() {
+        let on_screen = place(ScalingMode::Fit, SCREEN);
+        let rect = rescaled(on_screen, ScalingMode::Fit, |mode| {
+            place(mode, PHONE_STREAM)
+        })
+        .unwrap();
+        assert_eq!(
+            rect,
+            Rectangle::new(Point::from((224, 0)), Size::from((1152, 720)))
+        );
+        assert_fills(rect, PHONE_STREAM);
+    }
+
+    /// Every mode game mode can have chosen is kept, placed for the new output.
+    #[test]
+    fn the_scaling_mode_is_kept() {
+        for mode in [
+            ScalingMode::Fit,
+            ScalingMode::Fill,
+            ScalingMode::Stretch,
+            ScalingMode::Nis,
+        ] {
+            assert_eq!(
+                rescaled(place(mode, PHONE_STREAM), mode, |mode| place(mode, SCREEN)),
+                place(mode, SCREEN),
+                "{mode:?}"
+            );
+        }
+        // Native stays its own size, centred on the new output.
+        let native = rescaled(
+            place(ScalingMode::Native, PHONE_STREAM),
+            ScalingMode::Native,
+            |mode| place(mode, SCREEN),
+        );
+        assert_eq!(
+            native,
+            Some(Rectangle::new(Point::from((640, 320)), Size::from(GAME)))
+        );
+    }
+
+    /// A fullscreen window game mode never scaled is left to its own size.
+    #[test]
+    fn an_unscaled_window_stays_unscaled() {
+        assert_eq!(
+            rescaled(None, ScalingMode::Native, |_| panic!(
+                "placed an unscaled window"
+            )),
+            None
+        );
+        assert!(!is_scaled(None, ScalingMode::Native));
+        assert!(
+            is_scaled(None, ScalingMode::Fit),
+            "a scaled window whose buffer was empty"
         );
     }
 }
