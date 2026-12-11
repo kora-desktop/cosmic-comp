@@ -46,6 +46,23 @@ impl Timing {
         }
     }
 
+    /// A window opening out of the desktop widget that launched it, on the design's opening spring.
+    pub fn summon(motion: &Motion, reduced: bool) -> Self {
+        Self {
+            spring: motion.summon_spring,
+            fade: reduced.then_some(motion.layer_fade_out),
+        }
+    }
+
+    /// An app window's open: [`Timing::summon`] when a desktop widget launched it.
+    pub fn opening(motion: &Motion, reduced: bool, summoned: bool) -> Self {
+        if summoned {
+            Self::summon(motion, reduced)
+        } else {
+            Self::open(motion, reduced)
+        }
+    }
+
     pub fn close(motion: &Motion, reduced: bool) -> Self {
         Self {
             spring: motion.close_spring,
@@ -232,6 +249,33 @@ mod tests {
         let mid = open_pose(0.5, to, Some(icon), false);
         assert!(mid.rect.size.w > start.rect.size.w && mid.rect.size.w < to.size.w);
         assert_eq!(open_pose(1.0, to, Some(icon), false).rect, to);
+    }
+
+    // The design's Ask Kora frames: a 126x40 widget at (1770, 968), Chat landing on 1040x694.
+    #[test]
+    fn a_widget_launch_starts_as_the_widget_and_fades_in() {
+        let to = rect(440.0, 193.0, 1040.0, 694.0);
+        let widget = rect(1770.0, 968.0, 126.0, 40.0);
+        let start = open_pose(0.0, to, Some(widget), false);
+        assert_eq!(start.alpha, 0.0);
+        assert_eq!(centre(start.rect), centre(widget));
+        assert!((start.rect.size.h - 40.0).abs() < 1e-6);
+        let mid = open_pose(0.5, to, Some(widget), false);
+        assert_eq!(mid.alpha, 0.5);
+        assert!(mid.rect.size.w / mid.rect.size.h - to.size.w / to.size.h < 1e-9);
+    }
+
+    #[test]
+    fn a_summon_runs_on_the_summon_spring() {
+        let m = motion();
+        let summon = Spring {
+            from: 0.0,
+            to: 1.0,
+            initial_velocity: 0.0,
+            params: m.summon_spring,
+        };
+        assert_eq!(Timing::summon(&m, false).duration(), summon.duration());
+        assert!(Timing::summon(&m, true).reduced());
     }
 
     #[test]

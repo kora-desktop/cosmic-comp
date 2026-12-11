@@ -36,14 +36,11 @@ use smithay::{
     wayland::seat::WaylandFocus,
 };
 
-use crate::backend::render::animations::motion::Spring;
 use crate::backend::render::window_effect::{self, Look};
 use crate::shell::element::surface::PopupShadow;
 use crate::shell::window_motion::{self, Timing};
 use crate::{
-    backend::render::{
-        BackdropShader, IndicatorShader, Key, Usage, element::AsGlowRenderer, workspace_preview,
-    },
+    backend::render::{BackdropShader, IndicatorShader, Key, Usage, element::AsGlowRenderer},
     shell::{
         CosmicSurface, Direction, ManagedLayer, MoveResult, ResizeMode, WorkspaceRenderElement,
         element::{
@@ -268,12 +265,6 @@ enum Animation {
         start: Instant,
         geometry: Rectangle<i32, Local>,
     },
-    /// A new window growing out of the desktop widget it was launched from.
-    Summon {
-        start: Instant,
-        geometry: Rectangle<i32, Local>,
-        from: Rectangle<i32, Local>,
-    },
     /// A new app window opening (`window_motion::open_pose`), out of `from` when it was
     /// launched from there. It is drawn from a look taken each frame so the effect covers it whole.
     Open {
@@ -282,6 +273,8 @@ enum Animation {
         from: Option<Rectangle<i32, Local>>,
         look: Arc<Mutex<Option<Look>>>,
         frames: Arc<AtomicUsize>,
+        /// Out of a desktop widget, on the summon spring.
+        summoned: bool,
     },
 }
 
@@ -310,7 +303,6 @@ impl Animation {
             Animation::Minimize { start, .. } => start,
             Animation::Unminimize { start, .. } => start,
             Animation::MapFadeIn { start, .. } => start,
-            Animation::Summon { start, .. } => start,
             Animation::Open { start, .. } => start,
         }
     }
@@ -319,7 +311,6 @@ impl Animation {
         match self {
             Animation::Tiled { .. }
             | Animation::ClientPipelinedResize { .. }
-            | Animation::Summon { .. }
             | Animation::Open { .. } => 1.0,
             Animation::Minimize { start, .. } => {
                 let percentage = Instant::now()
@@ -371,9 +362,7 @@ impl Animation {
             Animation::Unminimize {
                 previous_geometry, ..
             } => previous_geometry,
-            Animation::MapFadeIn { geometry, .. }
-            | Animation::Summon { geometry, .. }
-            | Animation::Open { geometry, .. } => geometry,
+            Animation::MapFadeIn { geometry, .. } | Animation::Open { geometry, .. } => geometry,
         }
     }
 
@@ -400,9 +389,7 @@ impl Animation {
             | Animation::Unminimize {
                 target_geometry, ..
             } => (motion.minimize, *target_geometry),
-            Animation::MapFadeIn { geometry, .. }
-            | Animation::Summon { geometry, .. }
-            | Animation::Open { geometry, .. } => {
+            Animation::MapFadeIn { geometry, .. } | Animation::Open { geometry, .. } => {
                 // MapFadeIn doesn't change geometry, just alpha.
                 // Return the target geometry immediately.
                 return *geometry;
@@ -1162,7 +1149,6 @@ impl FloatingLayout {
                 Animation::Minimize { .. }
                 | Animation::Tiled { .. }
                 | Animation::MapFadeIn { .. }
-                | Animation::Summon { .. }
                 | Animation::Open { .. }
                 | Animation::ClientPipelinedResize { .. } => {}
             }
@@ -1508,11 +1494,10 @@ impl FloatingLayout {
                 .filter(|_| !self.theme.reduced_motion)
                 .and_then(|surface| summon::take(&surface));
             let animation = match from {
-                Some(from) => Animation::Summon {
-                    start: Instant::now(),
-                    geometry: current_geometry,
-                    from: from.to_local(&output),
-                },
+                Some(from) => {
+                    mapped.open_motion.store(false, Ordering::SeqCst);
+                    summoned_open(current_geometry, from.to_local(&output))
+                }
                 None => self.open_animation(&mapped, current_geometry).unwrap_or(
                     // Fade in windows mapped again
                     Animation::MapFadeIn {
@@ -3294,6 +3279,7 @@ impl FloatingLayout {
             }
         }
 
+        let (motion, reduced) = (self.theme.motion, self.theme.reduced_motion);
         self.animations.retain(|mapped, anim| {
             match anim {
                 Animation::ClientPipelinedResize {
@@ -3330,12 +3316,11 @@ impl FloatingLayout {
                 Animation::Tiled { .. } | Animation::MapFadeIn { .. } => {
                     now.duration_since(*anim.start()) < self.theme.motion.animation
                 }
-                Animation::Summon { start, .. } => {
-                    now.duration_since(*start) < summon_spring(self.theme.motion).duration()
-                }
-                Animation::Open { start, .. } => {
+                Animation::Open {
+                    start, summoned, ..
+                } => {
                     now.duration_since(*start)
-                        < Timing::open(&self.theme.motion, self.theme.reduced_motion).duration()
+                        < Timing::opening(&motion, reduced, *summoned).duration()
                 }
                 _ => now.duration_since(*anim.start()) < self.theme.motion.minimize,
             }
@@ -3624,34 +3609,18 @@ impl FloatingLayout {
             }
 
             let anim_opt = self.animations.get(elem);
-            if let Some(&Animation::Summon {
-                start,
-                geometry: to,
-                from,
-            }) = anim_opt
-                && self.push_summon(
-                    renderer,
-                    elem,
-                    (start, from, to),
-                    alpha,
-                    output_scale,
-                    scanout_node,
-                    push_out,
-                )
-            {
-                continue;
-            }
             if let Some(Animation::Open {
                 start,
                 from,
                 look,
                 frames,
+                summoned,
                 ..
             }) = anim_opt
                 && self.push_open(
                     renderer,
                     elem,
-                    (*start, *from, look, frames),
+                    (*start, *from, look, frames, *summoned),
                     alpha,
                     output_scale,
                     scanout_node,
@@ -4186,6 +4155,7 @@ impl FloatingLayout {
             from,
             look: Arc::default(),
             frames: Arc::default(),
+            summoned: false,
         })
     }
 
@@ -4225,11 +4195,12 @@ impl FloatingLayout {
         &self,
         renderer: &mut R,
         elem: &CosmicMapped,
-        (start, from, look, frames): (
+        (start, from, look, frames, summoned): (
             Instant,
             Option<Rectangle<i32, Local>>,
             &Mutex<Option<Look>>,
             &AtomicUsize,
+            bool,
         ),
         alpha: f32,
         output_scale: f64,
@@ -4241,7 +4212,7 @@ impl FloatingLayout {
         R::TextureId: Send + Clone + 'static,
         CosmicMappedRenderElement<R>: RenderElement<R>,
     {
-        let timing = Timing::open(&self.theme.motion, self.theme.reduced_motion);
+        let timing = Timing::opening(&self.theme.motion, self.theme.reduced_motion, summoned);
         let Some(p) = timing.progress(start.elapsed()) else {
             return false;
         };
@@ -4284,72 +4255,19 @@ impl FloatingLayout {
         true
     }
 
-    fn push_summon<R>(
-        &self,
-        renderer: &mut R,
-        elem: &CosmicMapped,
-        (start, from, to): (Instant, Rectangle<i32, Local>, Rectangle<i32, Local>),
-        alpha: f32,
-        output_scale: f64,
-        scanout_node: Option<DrmNode>,
-        push: &mut dyn FnMut(WorkspaceRenderElement<R>),
-    ) -> bool
-    where
-        R: AsGlowRenderer,
-        R::TextureId: Send + Clone + 'static,
-        CosmicMappedRenderElement<R>: RenderElement<R>,
-    {
-        let Some(surface) = elem.active_window().wl_surface().map(|s| s.into_owned()) else {
-            return false;
-        };
-        let p = summon_spring(self.theme.motion).value_at(start.elapsed());
-        // The Halo above the window opens with it.
-        let halo = elem.halo_clearance();
-        let shown = Rectangle::new(
-            to.loc - Point::from((0, halo)),
-            to.size + Size::from((0, halo)),
-        );
-        let radius = elem
-            .corner_radius(to.size.as_logical(), 0)
-            .into_iter()
-            .max()
-            .unwrap_or(0);
-        let reveal = summon::reveal(p, from, shown, f64::from(radius));
-        let location = ((to.loc.as_logical() - elem.geometry().loc).to_f64() + reveal.offset)
-            .to_physical_precise_round(output_scale);
-        let (mut parts, mut below) = (Vec::new(), Vec::new());
-        elem.push_render_elements(
-            renderer,
-            location,
-            None,
-            output_scale.into(),
-            alpha,
-            None,
-            scanout_node,
-            &mut |e| parts.push(e),
-            &mut |e| below.push(e),
-        );
-        parts.extend(below);
-        let owner = workspace_preview::Owner::Surface(surface.id());
-        for e in workspace_preview::clipped(
-            renderer,
-            parts,
-            Point::default(),
-            Scale::from(1.0),
-            reveal.clip.to_physical_precise_round(output_scale),
-            (reveal.radius * output_scale).round() as i32,
-            output_scale,
-            (&owner, 0),
-        ) {
-            push(e);
-        }
-        true
-    }
-
     /// A window whose launch token arrived just after it mapped still grows out of its widget.
     pub fn summon_late(&mut self, mapped: &CosmicMapped, surface: &WlSurface) {
-        let Some(&Animation::MapFadeIn { start, geometry }) = self.animations.get(mapped) else {
-            return;
+        // An app that activates once its window is up (Chat does) lands here after the map
+        // started its plain open.
+        let (start, geometry) = match self.animations.get(mapped) {
+            Some(&Animation::MapFadeIn { start, geometry })
+            | Some(&Animation::Open {
+                start,
+                geometry,
+                from: None,
+                ..
+            }) => (start, geometry),
+            _ => return,
         };
         if start.elapsed() > summon::LATE_ACTIVATION || self.theme.reduced_motion {
             return;
@@ -4360,11 +4278,7 @@ impl FloatingLayout {
         let output = self.space.outputs().next().unwrap().clone();
         self.animations.insert(
             mapped.clone(),
-            Animation::Summon {
-                start: Instant::now(),
-                geometry,
-                from: from.to_local(&output),
-            },
+            summoned_open(geometry, from.to_local(&output)),
         );
     }
 
@@ -4404,12 +4318,15 @@ fn launch_from(point: Point<i32, Global>, output: &Output) -> Rectangle<i32, Loc
     window_motion::launch_rect(local.as_logical()).as_local()
 }
 
-fn summon_spring(motion: crate::backend::render::animations::motion::Motion) -> Spring {
-    Spring {
-        from: 0.0,
-        to: 1.0,
-        initial_velocity: 0.0,
-        params: motion.summon_spring,
+/// A window opening out of the desktop widget at `from`, as the design grows one from its launcher.
+fn summoned_open(geometry: Rectangle<i32, Local>, from: Rectangle<i32, Local>) -> Animation {
+    Animation::Open {
+        start: Instant::now(),
+        geometry,
+        from: Some(from),
+        look: Arc::default(),
+        frames: Arc::default(),
+        summoned: true,
     }
 }
 
