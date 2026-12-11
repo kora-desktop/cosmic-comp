@@ -47,6 +47,9 @@ impl SeatHandler for State {
     }
 
     fn cursor_image(&mut self, seat: &smithay::input::Seat<Self>, image: CursorImageStatus) {
+        if crate::shell::focus::stream_pointer::take_cursor(self, seat, &image) {
+            return;
+        }
         // Block resize cursor requests from embedded windows
         if let CursorImageStatus::Named(icon) = &image
             && is_resize_cursor(*icon)
