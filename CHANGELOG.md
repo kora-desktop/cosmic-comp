@@ -1,3 +1,10 @@
+## [2.14.1](https://github.com/kora-desktop/cosmic-comp/compare/v2.14.0...v2.14.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **shell:** place scaled fullscreen windows again on a new output ([fb7f2ca](https://github.com/kora-desktop/cosmic-comp/commit/fb7f2caa3cd0a510f57ebbadbc209d4b795ed38b))
+
 # [2.14.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.13.0...v2.14.0) (2026-12-11)
 
 
