@@ -72,6 +72,12 @@ pub fn is_virtual(output: &Output) -> bool {
     output.user_data().get::<VirtualMarker>().is_some()
 }
 
+/// Whether `name` is one this compositor gives its stream outputs, also once it is gone.
+pub fn is_stream_name(name: &str) -> bool {
+    name.strip_prefix(NAME_PREFIX)
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Has a virtual output draw at its next tick; false for any other output.
 pub fn schedule_render(output: &Output) -> bool {
     match output.user_data().get::<VirtualMarker>() {
@@ -819,6 +825,8 @@ impl State {
             &self.common.event_loop_handle,
             virt.global,
         );
+        // X11 games launched from now on see a screen as the desktop again.
+        self.common.update_xwayland_primary_output();
         self.keep_pointers_on_outputs();
         let seat = self.common.shell.read().seats.last_active().clone();
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
@@ -1263,6 +1271,14 @@ impl Reveal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_names_are_told_from_screens() {
+        assert!(is_stream_name("VIRTUAL-136"));
+        for name in ["Virtual-1", "VIRTUAL-", "VIRTUAL-1a", "eDP-1", "HDMI-A-1"] {
+            assert!(!is_stream_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_mode_is_refused_outside_what_the_clock_and_renderer_take() {

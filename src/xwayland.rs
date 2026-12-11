@@ -880,10 +880,18 @@ impl Common {
     }
 
     pub fn update_xwayland_primary_output(&mut self) {
-        let xwayland_primary_output = self
+        let configured = self
             .output_configuration_state
             .outputs()
             .find(|output| output.config().xwayland_primary);
+        let xwayland_primary_output = {
+            let shell = self.shell.read();
+            xwayland_primary(
+                configured,
+                shell.stream_places.latest_output(),
+                shell.outputs(),
+            )
+        };
 
         for xstate in self.xwayland_states_mut() {
             if let Some(xwm) = xstate.xwm.as_mut()
@@ -895,6 +903,18 @@ impl Common {
 
         self.output_configuration_state.update();
     }
+}
+
+/// The output X names primary: the stream output a game is placed on, else the settings'
+/// choice. X11 games take the primary as the desktop and size their fullscreen picture to it.
+pub(crate) fn xwayland_primary<'a>(
+    configured: Option<Output>,
+    stream: Option<&str>,
+    mut outputs: impl Iterator<Item = &'a Output>,
+) -> Option<Output> {
+    stream
+        .and_then(|name| outputs.find(|output| output.name() == name).cloned())
+        .or(configured)
 }
 
 /// Stream outputs are left out: they take this scale instead, since X has only one
@@ -1852,6 +1872,14 @@ impl XwmHandler for State {
     }
 
     fn randr_primary_output_change(&mut self, _xwm: XwmId, output_name: Option<String>) {
+        // A stream output is primary only while its game plays; saving it would leave no
+        // screen primary once it is gone.
+        if output_name
+            .as_deref()
+            .is_some_and(crate::backend::virtual_output::is_stream_name)
+        {
+            return;
+        }
         for output in self.common.output_configuration_state.outputs() {
             output.config_mut().xwayland_primary =
                 output_name.as_deref().is_some_and(|o| o == output.name());
@@ -1997,6 +2025,51 @@ impl State {
         if let Some(x11) = window.x11_surface().cloned() {
             self.update_game_mode_input_grab(&x11);
         }
+    }
+}
+
+#[cfg(test)]
+mod primary_tests {
+    use super::*;
+    use smithay::output::{PhysicalProperties, Subpixel};
+
+    fn output(name: &str) -> Output {
+        Output::new(
+            name.into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: String::new(),
+            },
+        )
+    }
+
+    fn primary(stream: Option<&str>, outputs: &[Output]) -> Option<String> {
+        xwayland_primary(Some(outputs[0].clone()), stream, outputs.iter()).map(|o| o.name())
+    }
+
+    // A DOS game under Wine took the 2560x1440 screen as its desktop and drew a cropped,
+    // zoomed picture into the 1600x720 stream output.
+    #[test]
+    fn a_placed_game_sees_its_stream_output_as_primary() {
+        let outputs = [output("eDP-1"), output("VIRTUAL-3")];
+        assert_eq!(
+            primary(Some("VIRTUAL-3"), &outputs).as_deref(),
+            Some("VIRTUAL-3")
+        );
+    }
+
+    #[test]
+    fn the_settings_choice_returns_without_a_stream() {
+        let outputs = [output("eDP-1"), output("VIRTUAL-3")];
+        assert_eq!(primary(None, &outputs).as_deref(), Some("eDP-1"));
+        // Placed on an output already removed.
+        assert_eq!(
+            primary(Some("VIRTUAL-2"), &outputs).as_deref(),
+            Some("eDP-1")
+        );
     }
 }
 
