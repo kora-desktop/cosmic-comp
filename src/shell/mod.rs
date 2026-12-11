@@ -5767,6 +5767,13 @@ impl Shell {
 
     /// Update placement before a newly committed game buffer can be presented.
     pub fn refresh_game_scaling(&mut self) {
+        // A scaled window game mode no longer controls, such as a game handed back from a
+        // stream output, is placed for its output and buffer as they are now.
+        for workspaces in self.realms.values_mut() {
+            for ws in workspaces.spaces_mut() {
+                ws.rescale_fullscreen();
+            }
+        }
         let Some(game) = self
             .game_mode
             .game_surface
@@ -11889,6 +11896,7 @@ impl Shell {
         let is_fullscreen = from_workspace
             .get_fullscreen_surfaces()
             .any(|f| &f.surface == window);
+        let scaling = from_workspace.fullscreen_scaling(window);
         let mut window_state = if is_fullscreen {
             let (_, previous_state, previous_geometry) =
                 from_workspace.take_fullscreen(window).unwrap();
@@ -12059,6 +12067,10 @@ impl Shell {
                     previous.map(|p| p.previous_geometry),
                     evlh,
                 );
+                // Scaled the same way, placed for the new output.
+                if let Some(scaling) = scaling {
+                    to_workspace.scale_fullscreen(window, scaling);
+                }
                 window.clone().into()
             } else {
                 unreachable!() // TODO: sticky
