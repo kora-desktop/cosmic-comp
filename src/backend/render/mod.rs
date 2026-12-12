@@ -1409,6 +1409,7 @@ where
 
     // we don't want to hold a shell lock across `cursor_elements`,
     // that is prone to deadlock with the main-thread on some grabs.
+    let stream_cursor = shell_ref.stream_cursor(output);
     std::mem::drop(shell_ref);
 
     cursor_elements(
@@ -1426,6 +1427,29 @@ where
         &output_geos,
         &mut |elem| elements.push(elem),
     );
+    // A stream client's pointer is not the seat's: the game's cursor for it shows only here.
+    if cursor_mode != CursorMode::None
+        && let Some((surface, location)) = stream_cursor
+    {
+        cursor::draw_surface_cursor(
+            renderer,
+            &surface,
+            location,
+            output.current_scale().fractional_scale(),
+            blur_strength,
+            &mut |elem, hotspot| {
+                elements.push(CosmicElement::Cursor(RescaleRenderElement::from_element(
+                    RelocateRenderElement::from_element(
+                        elem,
+                        Point::from((-hotspot.x, -hotspot.y)),
+                        Relocate::Relative,
+                    ),
+                    Point::from((0, 0)),
+                    1.0,
+                )))
+            },
+        );
+    }
     // The pointer, a dragged window and menus stay over the overview.
     let over_overview = elements.len();
 

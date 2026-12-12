@@ -32,6 +32,7 @@ pub(crate) mod letterbox;
 pub(crate) mod order;
 mod pointer_sync;
 pub(crate) mod stream_hold;
+pub(crate) mod stream_pointer;
 pub mod target;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

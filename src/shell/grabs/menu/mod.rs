@@ -2672,8 +2672,7 @@ pub(crate) fn close_palette(seat: &Seat<State>, state: &mut State) {
     if let Some(pointer) = seat.get_pointer()
         && pointer.is_grabbed()
     {
-        let time =
-            smithay::backend::input::InputTime::now();
+        let time = smithay::backend::input::InputTime::now();
         pointer.unset_grab(state, smithay::utils::SERIAL_COUNTER.next_serial(), time);
     }
 }
