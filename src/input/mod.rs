@@ -3372,6 +3372,19 @@ impl State {
                             }));
                         }
                     }
+                    Stage::PictureInPicture { surface, location } => {
+                        // A click on a picture-in-picture player leaves the keyboard where it is.
+                        if under_from_surface_tree(
+                            surface,
+                            global_pos.as_logical(),
+                            location.as_logical(),
+                            WindowSurfaceType::ALL,
+                        )
+                        .is_some()
+                        {
+                            return ControlFlow::Break(Ok(None));
+                        }
+                    }
                     Stage::OverrideRedirect { .. } => {
                         // Override redirect windows take a grab on their own via
                         // the Xwayland keyboard grab protocol. Don't focus them via click.
@@ -3628,6 +3641,22 @@ impl State {
                                     toplevel: None,
                                 },
                                 surface_loc,
+                            ))));
+                        }
+                    }
+                    Stage::PictureInPicture { surface, location } => {
+                        if let Some((surface, surface_loc)) = under_from_surface_tree(
+                            surface,
+                            global_pos.as_logical(),
+                            location.as_logical(),
+                            WindowSurfaceType::ALL,
+                        ) {
+                            return ControlFlow::Break(Ok(Some((
+                                PointerFocusTarget::WlSurface {
+                                    surface,
+                                    toplevel: None,
+                                },
+                                surface_loc.as_global().to_f64(),
                             ))));
                         }
                     }

@@ -8,7 +8,7 @@ use smithay::{
         LayerSurface, PopupKind, PopupManager, layer_map_for_output, utils::bbox_from_surface_tree,
     },
     output::{Output, OutputNoMode},
-    reexports::wayland_server::{Client, Resource},
+    reexports::wayland_server::{Client, Resource, protocol::wl_surface::WlSurface},
     utils::{Logical, Point, Rectangle, Scale},
     wayland::{
         session_lock::LockSurface,
@@ -59,6 +59,11 @@ pub enum Stage<'a> {
         location: Point<i32, Global>,
         /// Set for the game's menus and tooltips drawn at its scale.
         scaled: Option<ScaledPopup>,
+    },
+    /// A picture-in-picture surface, above every window on every desktop.
+    PictureInPicture {
+        surface: &'a WlSurface,
+        location: Point<i32, Global>,
     },
     StickyPopups(&'a FloatingLayout),
     Sticky(&'a FloatingLayout),
@@ -742,6 +747,9 @@ fn render_input_order_internal<R: 'static>(
 
     // sticky windows — suppressed under an exclusive game (see sticky popups above)
     if element_filter != ElementFilter::LayerShellOnly && !game_mode_exclusive {
+        for (surface, location) in shell.pip_shown(output) {
+            callback(Stage::PictureInPicture { surface, location })?;
+        }
         callback(Stage::Sticky(&set.sticky_layer))?;
     }
 

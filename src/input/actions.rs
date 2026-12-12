@@ -215,6 +215,12 @@ impl State {
             }
 
             Action::Close => {
+                // A picture-in-picture player never has the keyboard: close the one pointed at.
+                let pointer = seat.get_pointer().unwrap().current_location().as_global();
+                if (self.common.shell.write()).close_pip_under(&seat.active_output(), pointer) {
+                    self.backend.schedule_render(&seat.active_output());
+                    return;
+                }
                 if let Some(focus_target) = seat.get_keyboard().unwrap().current_focus() {
                     self.common.shell.read().close_focused(&focus_target);
                 }
