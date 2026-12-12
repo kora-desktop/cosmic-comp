@@ -95,6 +95,7 @@ use std::{
 pub mod actions;
 pub mod capture;
 pub mod capture_hold;
+mod desktop_menu;
 pub mod dnd_hover;
 mod escape;
 pub mod gestures;
@@ -1177,6 +1178,19 @@ impl State {
                         }
                         on_bare_desktop
                     };
+
+                    if button == desktop_menu::BTN_RIGHT
+                        && on_bare_desktop
+                        && !seat.get_pointer().unwrap().is_grabbed()
+                    {
+                        let output = seat.active_output();
+                        let pointer = seat.get_pointer().unwrap().current_location().as_global();
+                        desktop_menu::request(
+                            &output,
+                            desktop_menu::place(&output, pointer),
+                            false,
+                        );
+                    }
 
                     // change the keyboard focus unless the pointer is grabbed
                     // We test for any matching surface type here but always use the root
@@ -2530,6 +2544,25 @@ impl State {
             } else {
                 self.force_quit_game_mode_app();
             }
+            return FilterResult::Intercept(None);
+        }
+        // With nothing focused no app can take these keys, so they open the desktop's menu.
+        if key_pressed
+            && current_focus.is_none()
+            && !is_grabbed
+            && shell.session_lock.is_none()
+            && !shell.game_mode_on_screen(&focused_output)
+            && desktop_menu::keys_ask(
+                key_matches(Keysym::Menu),
+                key_matches(Keysym::F10),
+                modifiers,
+            )
+        {
+            seat.supressed_keys().add(&handle, None);
+            drop(shell);
+            let pointer = seat.get_pointer().unwrap().current_location().as_global();
+            let at = desktop_menu::place(&focused_output, pointer);
+            desktop_menu::request(&focused_output, at, true);
             return FilterResult::Intercept(None);
         }
 
