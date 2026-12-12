@@ -17,15 +17,21 @@ use futures_util::StreamExt;
 use tracing::{debug, info, warn};
 use zbus::object_server::SignalEmitter;
 
-use crate::{backend::virtual_output::StreamMode, state::State};
+use crate::{
+    backend::virtual_output::StreamMode, shell::focus::stream_pointer::StreamPointerEvent,
+    state::State,
+};
 
 pub const NAME: &str = "inc.kora.StreamOutput1";
 pub const PATH: &str = "/inc/kora/StreamOutput1";
 /// `KEY_MAX` of `input-event-codes.h`.
 const MAX_KEY: u32 = 0x2ff;
 /// What `Version` says, for a client that may meet an older compositor, which has no such
-/// property. 2: `StreamOutputGameDrawn`. 3: `StreamOutputKey`.
-const VERSION: u32 = 3;
+/// property. 2: `StreamOutputGameDrawn`. 3: `StreamOutputKey`. 4: the
+/// `StreamOutputPointer` methods.
+const VERSION: u32 = 4;
+/// `BTN_LEFT` to `BTN_TASK` of `input-event-codes.h`: the buttons a mouse has.
+const BUTTONS: std::ops::RangeInclusive<u32> = 0x110..=0x117;
 
 pub enum Command {
     Create {
@@ -66,6 +72,12 @@ pub enum Command {
         name: String,
         code: u32,
         pressed: bool,
+        owner: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Pointer {
+        name: String,
+        event: StreamPointerEvent,
         owner: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
@@ -147,6 +159,29 @@ impl Interface {
                 "not allowed to call {NAME}"
             )))
         }
+    }
+
+    async fn pointer(
+        &self,
+        header: &zbus::message::Header<'_>,
+        name: String,
+        event: StreamPointerEvent,
+    ) -> zbus::fdo::Result<()> {
+        let owner = header
+            .sender()
+            .map(ToString::to_string)
+            .ok_or_else(|| zbus::fdo::Error::AuthFailed("no sender".into()))?;
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Pointer {
+            name,
+            event,
+            owner,
+            reply,
+        })?;
+        answer
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))?
+            .map_err(zbus::fdo::Error::InvalidArgs)
     }
 
     fn send(&self, cmd: Command) -> zbus::fdo::Result<()> {
@@ -355,6 +390,66 @@ impl Interface {
             .map_err(zbus::fdo::Error::InvalidArgs)
     }
 
+    /// Move the pointer of stream output `name` to (`x`, `y`) in its pixels, or by that
+    /// much when `relative`. It points only at the game on that output: nothing else there
+    /// gets it, and the seat's pointer stays where it is.
+    async fn stream_output_pointer_motion(
+        &self,
+        name: String,
+        x: f64,
+        y: f64,
+        relative: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(zbus::fdo::Error::InvalidArgs("no point".into()));
+        }
+        let event = if relative {
+            StreamPointerEvent::MoveBy(x, y)
+        } else {
+            StreamPointerEvent::MoveTo(x, y)
+        };
+        self.pointer(&header, name, event).await
+    }
+
+    /// Press (`pressed`) or let go of mouse button `button`, a Linux button code, where the
+    /// pointer of stream output `name` points. Buttons still held go up with the output.
+    async fn stream_output_pointer_button(
+        &self,
+        name: String,
+        button: u32,
+        pressed: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        if !BUTTONS.contains(&button) {
+            return Err(zbus::fdo::Error::InvalidArgs(format!("no button {button}")));
+        }
+        self.pointer(&header, name, StreamPointerEvent::Button(button, pressed))
+            .await
+    }
+
+    /// Scroll where the pointer of stream output `name` points: `v120_x`/`v120_y` wheel
+    /// steps of 120 from a wheel, else `dx`/`dy` pixels from a finger; all zero ends that.
+    async fn stream_output_pointer_axis(
+        &self,
+        name: String,
+        dx: f64,
+        dy: f64,
+        v120_x: i32,
+        v120_y: i32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return Err(zbus::fdo::Error::InvalidArgs("no scroll".into()));
+        }
+        let event = StreamPointerEvent::Scroll {
+            dx,
+            dy,
+            v120: (v120_x, v120_y),
+        };
+        self.pointer(&header, name, event).await
+    }
+
     /// Remove an output this connection added.
     async fn remove_stream_output(
         &self,
@@ -526,6 +621,21 @@ impl State {
                 let result = match self.common.virtual_outputs.owner_of(&name) {
                     Some(o) if o == owner => {
                         crate::shell::focus::stream_hold::stream_key(self, &name, code, pressed);
+                        Ok(())
+                    }
+                    _ => Err(format!("no stream output {name} of this connection")),
+                };
+                let _ = reply.send(result);
+            }
+            Command::Pointer {
+                name,
+                event,
+                owner,
+                reply,
+            } => {
+                let result = match self.common.virtual_outputs.owner_of(&name) {
+                    Some(o) if o == owner => {
+                        crate::shell::focus::stream_pointer::stream_pointer(self, &name, event);
                         Ok(())
                     }
                     _ => Err(format!("no stream output {name} of this connection")),
