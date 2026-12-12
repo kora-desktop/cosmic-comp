@@ -730,6 +730,8 @@ pub struct Shell {
     stream_realms: Vec<(Output, String)>,
     /// Override-redirect windows of a placed game, with the stream output they draw on.
     pub stream_overrides: Vec<(X11Surface, Output)>,
+    /// The pointers stream clients point with, by stream output.
+    pub stream_pointers: HashMap<String, crate::shell::focus::stream_pointer::StreamPointer>,
     pub session_lock: Option<SessionLock>,
     pub seats: Seats,
     pub previous_workspace_idx: Option<(Serial, WeakOutput, usize)>,
@@ -5021,6 +5023,7 @@ impl Shell {
             stream_places: Default::default(),
             stream_realms: Vec::new(),
             stream_overrides: Vec::new(),
+            stream_pointers: HashMap::new(),
             session_lock: None,
             previous_workspace_idx: None,
             xwayland_keyboard_grab: None,
