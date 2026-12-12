@@ -4,7 +4,8 @@
 //!
 //! The desktop overview stands in for the desktop, so what it covers goes as the windows
 //! do. A capture indicator's preview sits in the corner a card may also use: the card
-//! waits under it rather than showing through.
+//! waits under it rather than showing through. A surface as wide as the output is no card,
+//! and see-through there for the most part: it stays, with the preview drawn over it.
 
 use std::collections::HashSet;
 
@@ -20,7 +21,7 @@ use smithay::{
     },
 };
 
-use crate::utils::quirks::WORKSPACE_OVERVIEW_NAMESPACE;
+use crate::utils::{prelude::OutputExt, quirks::WORKSPACE_OVERVIEW_NAMESPACE};
 
 /// What decides whether a layer surface covers or is covered.
 #[derive(Debug, Clone)]
@@ -49,8 +50,9 @@ fn rank(layer: Layer) -> u8 {
     }
 }
 
-/// Indexes into `layers`, bottom to top as the layer map keeps them, of the covered ones.
-pub fn covered(layers: &[Shown<'_>]) -> HashSet<usize> {
+/// Indexes into `layers`, bottom to top as the layer map keeps them, of the covered ones on
+/// an output `output_width` wide.
+pub fn covered(layers: &[Shown<'_>], output_width: i32) -> HashSet<usize> {
     let mut out = HashSet::new();
     for (i, over) in layers.iter().enumerate() {
         if !over.drawn {
@@ -70,7 +72,8 @@ pub fn covered(layers: &[Shown<'_>]) -> HashSet<usize> {
             // Where it draws is where it takes input; the rest of its surface is see-through.
             let area = over.input.unwrap_or(over.geometry);
             out.extend(layers.iter().enumerate().filter_map(|(j, under)| {
-                (under.layer == Layer::Top && under.geometry.overlaps(area)).then_some(j)
+                let card = under.geometry.size.w < output_width;
+                (under.layer == Layer::Top && card && under.geometry.overlaps(area)).then_some(j)
             }));
         }
     }
@@ -128,7 +131,7 @@ pub fn covered_on(output: &Output) -> HashSet<ObjectId> {
             }
         })
         .collect::<Vec<_>>();
-    covered(&shown)
+    covered(&shown, output.geometry().size.w)
         .into_iter()
         .map(|i| surfaces[i].wl_surface().id())
         .collect()
@@ -163,7 +166,7 @@ mod tests {
             shown(Layer::Top, "menu over the overview", (100, 100, 200, 300)),
             shown(Layer::Overlay, "taskbar", (400, 1020, 1100, 60)),
         ];
-        assert_eq!(covered(&layers), HashSet::from([1, 2]));
+        assert_eq!(covered(&layers, SCREEN.2), HashSet::from([1, 2]));
     }
 
     #[test]
@@ -171,7 +174,7 @@ mod tests {
         let mut overview = shown(Layer::Top, WORKSPACE_OVERVIEW_NAMESPACE, SCREEN);
         overview.drawn = false;
         let layers = [shown(Layer::Top, "card", CARD), overview];
-        assert!(covered(&layers).is_empty());
+        assert!(covered(&layers, SCREEN.2).is_empty());
     }
 
     /// The capture's thumbnail sat on top of the Get Started card.
@@ -180,15 +183,35 @@ mod tests {
         let mut preview = shown(Layer::Overlay, "osd-capture", (1560, 0, 360, 1080));
         preview.input = Some(Rectangle::new((1580, 850).into(), (320, 200).into()));
         let layers = [shown(Layer::Top, "card", CARD), preview.clone()];
-        assert_eq!(covered(&layers), HashSet::from([0]));
+        assert_eq!(covered(&layers, SCREEN.2), HashSet::from([0]));
 
         // Thumbnails drawn higher up leave the card alone.
         preview.input = Some(Rectangle::new((1580, 200).into(), (320, 200).into()));
-        assert!(covered(&[shown(Layer::Top, "card", CARD), preview.clone()]).is_empty());
+        assert!(
+            covered(
+                &[shown(Layer::Top, "card", CARD), preview.clone()],
+                SCREEN.2
+            )
+            .is_empty()
+        );
 
         // An empty input region: nothing drawn that counts.
         preview.input = Some(Rectangle::default());
-        assert!(covered(&[shown(Layer::Top, "card", CARD), preview]).is_empty());
+        assert!(covered(&[shown(Layer::Top, "card", CARD), preview], SCREEN.2).is_empty());
+    }
+
+    /// The taskbar's edit view, one see-through surface over the whole output, went away
+    /// until the capture's thumbnail did.
+    #[test]
+    fn a_capture_preview_leaves_a_surface_as_wide_as_the_output() {
+        let mut preview = shown(Layer::Overlay, "osd-capture", (1560, 0, 360, 1080));
+        preview.input = Some(Rectangle::new((1580, 850).into(), (320, 200).into()));
+        let layers = [
+            shown(Layer::Top, "view", SCREEN),
+            shown(Layer::Top, "card", CARD),
+            preview,
+        ];
+        assert_eq!(covered(&layers, SCREEN.2), HashSet::from([1]));
     }
 
     #[test]
@@ -196,7 +219,7 @@ mod tests {
         let mut toolbar = shown(Layer::Overlay, "osd-capture", SCREEN);
         toolbar.keyboard = KeyboardInteractivity::Exclusive;
         let layers = [shown(Layer::Top, "card", CARD), toolbar];
-        assert!(covered(&layers).is_empty());
+        assert!(covered(&layers, SCREEN.2).is_empty());
 
         let layers = [
             shown(Layer::Bottom, "widget", CARD),
@@ -204,6 +227,6 @@ mod tests {
             shown(Layer::Overlay, "notifications", SCREEN),
             shown(Layer::Overlay, "osd", SCREEN),
         ];
-        assert!(covered(&layers).is_empty());
+        assert!(covered(&layers, SCREEN.2).is_empty());
     }
 }
