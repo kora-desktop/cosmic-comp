@@ -117,7 +117,10 @@ fn formats(modifiers: &[Modifier]) -> FormatSet {
 }
 
 /// Feedback as a client receives it: (main device, tranche targets in order).
-fn received(version: u32, others: Vec<(libc::dev_t, FormatSet)>) -> (Option<libc::dev_t>, Vec<libc::dev_t>) {
+fn received(
+    version: u32,
+    others: Vec<(libc::dev_t, FormatSet)>,
+) -> (Option<libc::dev_t>, Vec<libc::dev_t>) {
     let mut display = Display::<Server>::new().unwrap();
     let dh = display.handle();
     let mut server = Server {

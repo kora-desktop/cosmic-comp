@@ -1,3 +1,10 @@
+## [2.14.2](https://github.com/kora-desktop/cosmic-comp/compare/v2.14.1...v2.14.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **kms:** retry a busy drm device at startup ([f83c5ba](https://github.com/kora-desktop/cosmic-comp/commit/f83c5bab0f85af9130fe596354e3cad8f8601495))
+
 ## [2.14.1](https://github.com/kora-desktop/cosmic-comp/compare/v2.14.0...v2.14.1) (2026-12-11)
 
 

@@ -448,7 +448,7 @@ impl State {
                 false,
             );
         } else if let Some((workspace, output)) = shell.workspace_for_surface(surface) {
-            // A token from another screen brings an app on its own fullscreen desktop there.
+            // A token from another screen brings an app's hidden own fullscreen desktop there.
             let asked = match &pending_activation {
                 Some((_, ActivationContext::Workspace(handle))) => {
                     shell.workspaces().output_holding(handle).cloned()

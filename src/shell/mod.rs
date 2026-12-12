@@ -115,6 +115,7 @@ pub mod layer_slide;
 pub mod layout;
 pub mod notification_banners;
 pub mod overview;
+pub mod pip;
 mod seats;
 pub mod summon;
 pub mod window_motion;
@@ -723,6 +724,7 @@ pub struct Shell {
     /// A game session a person asked to see before the switch to its workspace landed.
     pub game_realm_activation: RealmActivation<u32>,
     pub override_redirect_windows: Vec<X11Surface>,
+    pub pip: pip::PictureInPicture,
     /// The stream outputs whose stream clients claimed a game's windows.
     pub stream_places: crate::stream_place::StreamPlaces,
     /// Stream outputs showing a realm other than the screens': each one's set is kept in the
@@ -730,6 +732,8 @@ pub struct Shell {
     stream_realms: Vec<(Output, String)>,
     /// Override-redirect windows of a placed game, with the stream output they draw on.
     pub stream_overrides: Vec<(X11Surface, Output)>,
+    /// The pointers stream clients point with, by stream output.
+    pub stream_pointers: HashMap<String, crate::shell::focus::stream_pointer::StreamPointer>,
     pub session_lock: Option<SessionLock>,
     pub seats: Seats,
     pub previous_workspace_idx: Option<(Serial, WeakOutput, usize)>,
@@ -1330,48 +1334,6 @@ fn migrate_desktop(
     new_set.workspaces.insert(new_set.active + 1, workspace);
     new_set.update_workspace_idxs(workspace_state);
     true
-}
-
-/// Move `desktop` to `to`, after the desktop on screen there, and return its index there.
-/// Where it was on screen, `from` shows `back` instead.
-fn bring_desktop_to(
-    sets: &mut IndexMap<Output, WorkspaceSet>,
-    from: &Output,
-    to: &Output,
-    desktop: &WorkspaceHandle,
-    back: Option<WorkspaceHandle>,
-    workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
-) -> Option<usize> {
-    let shown = sets
-        .get(from)?
-        .workspaces
-        .get(sets[from].active)
-        .is_some_and(|w| w.handle == *desktop);
-    if !migrate_desktop(sets, from, to, desktop, None, workspace_state) {
-        return None;
-    }
-    let set = sets.get_mut(from)?;
-    if shown
-        && let Some(idx) =
-            back.and_then(|back| set.workspaces.iter().position(|w| w.handle == back))
-    {
-        workspace_state.remove_workspace_state(&set.workspaces[set.active].handle, WState::Active);
-        set.active = idx;
-        set.previously_active = None;
-        workspace_state.add_workspace_state(&set.workspaces[idx].handle, WState::Active);
-    }
-    sets[to]
-        .workspaces
-        .iter()
-        .position(|w| w.handle == *desktop)
-}
-
-/// Which desktop shows where a fullscreen window's own desktop at `at` leaves: its home, else
-/// the one before it, else the one after.
-fn desktop_left_behind(at: usize, home: Option<usize>, len: usize) -> Option<usize> {
-    home.filter(|home| *home != at && *home < len)
-        .or_else(|| at.checked_sub(1))
-        .or_else(|| (at + 1 < len).then_some(at + 1))
 }
 
 /// Exchange `a` and `b`, desktops on two outputs: each takes the other's place
@@ -3029,9 +2991,8 @@ impl Workspaces {
     }
 
     /// Move the desktop `window` holds alone in fullscreen to `to`, after the desktop on
-    /// screen there, which becomes its home; its old screen shows the desktop it opened
-    /// over. Returns the desktop and its index on `to`. `None` for any other window, a
-    /// desktop already on `to`, or desktops that span outputs.
+    /// screen there, which becomes its home. Returns the desktop and its index on `to`.
+    /// `None` for any other window, a desktop already on `to`, or desktops that span outputs.
     pub fn move_own_desktop(
         &mut self,
         window: &CosmicSurface,
@@ -3048,9 +3009,6 @@ impl Workspaces {
                 .position(|w| w.get_fullscreen_surfaces().any(|f| f.surface == *window))?;
             Some((output.clone(), at))
         })?;
-        if from == *to {
-            return None;
-        }
         let from_set = &self.sets[&from];
         let desktop = from_set.workspaces[at].handle;
         let entry = self
@@ -3064,23 +3022,7 @@ impl Workspaces {
         if !own {
             return None;
         }
-        let home_at = entry.and_then(|i| {
-            from_set
-                .workspaces
-                .iter()
-                .position(|w| w.handle == self.fullscreen_desktops[i].home)
-        });
-        let back = desktop_left_behind(at, home_at, from_set.workspaces.len())
-            .map(|idx| from_set.workspaces[idx].handle);
-        let to_set = self.sets.get(to)?;
-        let shown = to_set.workspaces.get(to_set.active)?.handle;
-        // Over another window's own desktop, it shares that one's home.
-        let home = self
-            .fullscreen_desktops
-            .iter()
-            .find(|f| f.desktop == shown)
-            .map_or(shown, |f| f.home);
-        let idx = bring_desktop_to(&mut self.sets, &from, to, &desktop, back, workspace_state)?;
+        let (idx, home) = self.bring_own_desktop(&from, at, to, workspace_state)?;
         match entry {
             Some(i) => self.fullscreen_desktops[i].home = home,
             None => self.fullscreen_desktops.push(FullscreenDesktop {
@@ -3090,6 +3032,38 @@ impl Workspaces {
             }),
         }
         Some((desktop, idx))
+    }
+
+    /// Move the own desktop at `at` of `from` to `to`; returns its index there and its new home.
+    /// `None` while `from` shows it: the user sees the window there, so asking only focuses it.
+    fn bring_own_desktop(
+        &mut self,
+        from: &Output,
+        at: usize,
+        to: &Output,
+        workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> Option<(usize, WorkspaceHandle)> {
+        let from_set = self.sets.get(from)?;
+        if from == to || from_set.active == at {
+            return None;
+        }
+        let desktop = from_set.workspaces.get(at)?.handle;
+        let to_set = self.sets.get(to)?;
+        let shown = to_set.workspaces.get(to_set.active)?.handle;
+        // Over another window's own desktop, it shares that one's home.
+        let home = self
+            .fullscreen_desktops
+            .iter()
+            .find(|f| f.desktop == shown)
+            .map_or(shown, |f| f.home);
+        if !migrate_desktop(&mut self.sets, from, to, &desktop, None, workspace_state) {
+            return None;
+        }
+        let idx = self.sets[to]
+            .workspaces
+            .iter()
+            .position(|w| w.handle == desktop)?;
+        Some((idx, home))
     }
 
     /// The group of the set holding `handle`.
@@ -5053,9 +5027,11 @@ impl Shell {
             realm_activation: RealmActivation::default(),
             game_realm_activation: RealmActivation::default(),
             override_redirect_windows: Vec::new(),
+            pip: Default::default(),
             stream_places: Default::default(),
             stream_realms: Vec::new(),
             stream_overrides: Vec::new(),
+            stream_pointers: HashMap::new(),
             session_lock: None,
             previous_workspace_idx: None,
             xwayland_keyboard_grab: None,
@@ -6540,6 +6516,16 @@ impl Shell {
                         }
                     })
                 })
+            })
+            // picture-in-picture surface?
+            .or_else(|| {
+                let mut root = surface.clone();
+                while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+                    root = parent;
+                }
+                (self.pip.window(&root))
+                    .filter(|window| window.mapped)
+                    .map(|window| &window.output)
             })
             // game mode's overlay: on a desktop of its own, drawn over the game
             .or_else(|| {
@@ -10250,6 +10236,7 @@ impl Shell {
         self.override_redirect_windows
             .iter()
             .for_each(|or| or.refresh());
+        self.refresh_pip();
 
         self.pending_layers
             .retain(|pending| pending.surface.alive());
@@ -10917,6 +10904,12 @@ impl Shell {
         let workspace_handle = workspace.handle;
         let is_dialog = layout::is_dialog(&window);
         let floating_exception = layout::has_floating_exception(&self.tiling_exceptions, &window);
+        // A browser's picture-in-picture player floats above every window on every workspace,
+        // small, in a corner, as on other desktops.
+        let picture_in_picture = layout::picture_in_picture(
+            &window,
+            smithay::desktop::layer_map_for_output(&output).non_exclusive_zone(),
+        );
 
         if should_be_fullscreen {
             let on_screen =
@@ -10977,6 +10970,7 @@ impl Shell {
         if let Some(FocusTarget::Window(focused)) = maybe_focused
             && let Some(stack) = focused.stack_ref()
             && !is_dialog
+            && picture_in_picture.is_none()
             && !quick_access
             && !should_be_maximized
             && !(workspace.is_tiled(&focused.active_window()) && floating_exception)
@@ -11014,7 +11008,12 @@ impl Shell {
         }
 
         let workspace_empty = workspace.mapped().next().is_none();
-        if is_dialog || floating_exception || quick_access || !workspace.tiling_enabled {
+        if is_dialog
+            || floating_exception
+            || picture_in_picture.is_some()
+            || quick_access
+            || !workspace.tiling_enabled
+        {
             // For X11 transient children, use the X11 geometry as initial position
             // so they appear next to their parent (e.g. Android emulator side panel).
             let initial_position = window
@@ -11085,6 +11084,13 @@ impl Shell {
                     Some(size),
                     None,
                 );
+            } else if let Some(at) = picture_in_picture.map(|p| p.geometry) {
+                workspace.floating_layer.map_internal(
+                    mapped.clone(),
+                    Some(Point::from((at.loc.x, at.loc.y))),
+                    Some(at.size),
+                    None,
+                );
             } else {
                 workspace
                     .floating_layer
@@ -11106,7 +11112,7 @@ impl Shell {
                 .map(mapped.clone(), Some(focus_stack.iter()), None);
         }
 
-        if should_be_sticky {
+        if should_be_sticky || picture_in_picture.is_some_and(|p| p.layer == ManagedLayer::Sticky) {
             self.toggle_sticky(&seat, &mapped);
         }
 
@@ -13952,9 +13958,9 @@ impl Shell {
         }
     }
 
-    /// Bring `window`'s own fullscreen desktop to `to`, the screen that asked for it, as the
-    /// user would move the desktop. Returns its index there for the caller to show. A game
-    /// stays put: its session keeps the screen it runs on.
+    /// Bring `window`'s own fullscreen desktop, hidden on another screen, to `to`, the screen
+    /// that asked for it. Returns its index there for the caller to show. One on screen and a
+    /// game stay put.
     pub fn bring_own_desktop_to(
         &mut self,
         window: &CosmicSurface,
@@ -14502,6 +14508,20 @@ impl Shell {
                 )
             }
         });
+        for surface in self.pip.surfaces() {
+            take_presentation_feedback_surface_tree(
+                surface,
+                &mut output_presentation_feedback,
+                surface_primary_scanout_output,
+                |surface, _| {
+                    surface_presentation_feedback_flags_from_states(
+                        surface,
+                        None,
+                        render_element_states,
+                    )
+                },
+            )
+        }
 
         let map = smithay::desktop::layer_map_for_output(output);
         // Mirroring drops the output from `sets` while its surface thread may still be

@@ -1409,6 +1409,7 @@ where
 
     // we don't want to hold a shell lock across `cursor_elements`,
     // that is prone to deadlock with the main-thread on some grabs.
+    let stream_cursor = shell_ref.stream_cursor(output);
     std::mem::drop(shell_ref);
 
     cursor_elements(
@@ -1426,6 +1427,29 @@ where
         &output_geos,
         &mut |elem| elements.push(elem),
     );
+    // A stream client's pointer is not the seat's: the game's cursor for it shows only here.
+    if cursor_mode != CursorMode::None
+        && let Some((surface, location)) = stream_cursor
+    {
+        cursor::draw_surface_cursor(
+            renderer,
+            &surface,
+            location,
+            output.current_scale().fractional_scale(),
+            blur_strength,
+            &mut |elem, hotspot| {
+                elements.push(CosmicElement::Cursor(RescaleRenderElement::from_element(
+                    RelocateRenderElement::from_element(
+                        elem,
+                        Point::from((-hotspot.x, -hotspot.y)),
+                        Relocate::Relative,
+                    ),
+                    Point::from((0, 0)),
+                    1.0,
+                )))
+            },
+        );
+    }
     // The pointer, a dragged window and menus stay over the overview.
     let over_overview = elements.len();
 
@@ -2234,6 +2258,31 @@ where
                         );
                     }
                 }
+            }
+            Stage::PictureInPicture { surface, location } => {
+                let origin = location
+                    .to_local(output)
+                    .as_logical()
+                    .to_physical_precise_round(scale);
+                let bbox = smithay::desktop::utils::bbox_from_surface_tree(
+                    surface,
+                    location.to_local(output).as_logical(),
+                );
+                push_render_elements_from_surface_tree(
+                    renderer,
+                    surface,
+                    origin,
+                    bbox.to_f64(),
+                    Scale::from(scale),
+                    1.0,
+                    false,
+                    [0; 4],
+                    None,
+                    blur_strength,
+                    FRAME_TIME_FILTER,
+                    &mut |elem| elements.extend(crop_to_output(elem.into()).map(Into::into)),
+                    None,
+                );
             }
             Stage::StickyPopups(layout) => {
                 let alpha = overview.0.dim(theme.motion.animation);

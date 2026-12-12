@@ -95,6 +95,7 @@ use std::{
 pub mod actions;
 pub mod capture;
 pub mod capture_hold;
+mod desktop_menu;
 pub mod dnd_hover;
 mod escape;
 pub mod gestures;
@@ -1177,6 +1178,19 @@ impl State {
                         }
                         on_bare_desktop
                     };
+
+                    if button == desktop_menu::BTN_RIGHT
+                        && on_bare_desktop
+                        && !seat.get_pointer().unwrap().is_grabbed()
+                    {
+                        let output = seat.active_output();
+                        let pointer = seat.get_pointer().unwrap().current_location().as_global();
+                        desktop_menu::request(
+                            &output,
+                            desktop_menu::place(&output, pointer),
+                            false,
+                        );
+                    }
 
                     // change the keyboard focus unless the pointer is grabbed
                     // We test for any matching surface type here but always use the root
@@ -2532,6 +2546,25 @@ impl State {
             }
             return FilterResult::Intercept(None);
         }
+        // With nothing focused no app can take these keys, so they open the desktop's menu.
+        if key_pressed
+            && current_focus.is_none()
+            && !is_grabbed
+            && shell.session_lock.is_none()
+            && !shell.game_mode_on_screen(&focused_output)
+            && desktop_menu::keys_ask(
+                key_matches(Keysym::Menu),
+                key_matches(Keysym::F10),
+                modifiers,
+            )
+        {
+            seat.supressed_keys().add(&handle, None);
+            drop(shell);
+            let pointer = seat.get_pointer().unwrap().current_location().as_global();
+            let at = desktop_menu::place(&focused_output, pointer);
+            desktop_menu::request(&focused_output, at, true);
+            return FilterResult::Intercept(None);
+        }
 
         // A release ALWAYS closes an in-flight gesture, whatever the gates below
         // say by the time it arrives.
@@ -3339,6 +3372,19 @@ impl State {
                             }));
                         }
                     }
+                    Stage::PictureInPicture { surface, location } => {
+                        // A click on a picture-in-picture player leaves the keyboard where it is.
+                        if under_from_surface_tree(
+                            surface,
+                            global_pos.as_logical(),
+                            location.as_logical(),
+                            WindowSurfaceType::ALL,
+                        )
+                        .is_some()
+                        {
+                            return ControlFlow::Break(Ok(None));
+                        }
+                    }
                     Stage::OverrideRedirect { .. } => {
                         // Override redirect windows take a grab on their own via
                         // the Xwayland keyboard grab protocol. Don't focus them via click.
@@ -3595,6 +3641,22 @@ impl State {
                                     toplevel: None,
                                 },
                                 surface_loc,
+                            ))));
+                        }
+                    }
+                    Stage::PictureInPicture { surface, location } => {
+                        if let Some((surface, surface_loc)) = under_from_surface_tree(
+                            surface,
+                            global_pos.as_logical(),
+                            location.as_logical(),
+                            WindowSurfaceType::ALL,
+                        ) {
+                            return ControlFlow::Break(Ok(Some((
+                                PointerFocusTarget::WlSurface {
+                                    surface,
+                                    toplevel: None,
+                                },
+                                surface_loc.as_global().to_f64(),
                             ))));
                         }
                     }
