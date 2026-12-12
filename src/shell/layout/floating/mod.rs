@@ -275,6 +275,7 @@ enum Animation {
         frames: Arc<AtomicUsize>,
         /// Out of a desktop widget, on the summon spring.
         summoned: bool,
+        clock: Arc<window_motion::FrameClock>,
     },
 }
 
@@ -3317,10 +3318,15 @@ impl FloatingLayout {
                     now.duration_since(*anim.start()) < self.theme.motion.animation
                 }
                 Animation::Open {
-                    start, summoned, ..
+                    start,
+                    summoned,
+                    clock,
+                    ..
                 } => {
-                    now.duration_since(*start)
-                        < Timing::opening(&motion, reduced, *summoned).duration()
+                    let duration = Timing::opening(&motion, reduced, *summoned).duration();
+                    // One never drawn, or left on a workspace no longer shown, still ends.
+                    let wall = now.duration_since(*start);
+                    clock.elapsed().unwrap_or(wall) < duration && wall < duration * 4
                 }
                 _ => now.duration_since(*anim.start()) < self.theme.motion.minimize,
             }
@@ -3610,17 +3616,17 @@ impl FloatingLayout {
 
             let anim_opt = self.animations.get(elem);
             if let Some(Animation::Open {
-                start,
                 from,
                 look,
                 frames,
                 summoned,
+                clock,
                 ..
             }) = anim_opt
                 && self.push_open(
                     renderer,
                     elem,
-                    (*start, *from, look, frames, *summoned),
+                    (clock, *from, look, frames, *summoned),
                     alpha,
                     output_scale,
                     scanout_node,
@@ -4130,9 +4136,6 @@ impl FloatingLayout {
         }
     }
 
-    /// Draws one frame of `elem` growing out of its widget, `(start, from, to)`, cut to the
-    /// part shown. Shadow and border join once it lands. `false` when it cannot be cut.
-    #[allow(clippy::too_many_arguments)]
     /// The open a new window plays, unless it is one that must appear at once.
     fn open_animation(
         &self,
@@ -4156,12 +4159,16 @@ impl FloatingLayout {
             look: Arc::default(),
             frames: Arc::default(),
             summoned: false,
+            clock: Arc::default(),
         })
     }
 
     /// A window whose launch arrived just after it mapped still grows out of where it came from.
     pub fn launch_late(&mut self, mapped: &CosmicMapped, surface: &WlSurface) {
-        let Some(Animation::Open { start, from, .. }) = self.animations.get_mut(mapped) else {
+        let Some(Animation::Open {
+            start, from, clock, ..
+        }) = self.animations.get_mut(mapped)
+        else {
             return;
         };
         if from.is_some() || start.elapsed() > summon::LATE_ACTIVATION || self.theme.reduced_motion
@@ -4174,6 +4181,7 @@ impl FloatingLayout {
         let output = self.space.outputs().next().unwrap();
         *from = Some(launch_from(point, output));
         *start = Instant::now();
+        clock.reset();
     }
 
     /// Starts the exit of a window that is closing, from its last look at `at`.
@@ -4195,8 +4203,8 @@ impl FloatingLayout {
         &self,
         renderer: &mut R,
         elem: &CosmicMapped,
-        (start, from, look, frames, summoned): (
-            Instant,
+        (clock, from, look, frames, summoned): (
+            &window_motion::FrameClock,
             Option<Rectangle<i32, Local>>,
             &Mutex<Option<Look>>,
             &AtomicUsize,
@@ -4213,7 +4221,7 @@ impl FloatingLayout {
         CosmicMappedRenderElement<R>: RenderElement<R>,
     {
         let timing = Timing::opening(&self.theme.motion, self.theme.reduced_motion, summoned);
-        let Some(p) = timing.progress(start.elapsed()) else {
+        let Some(p) = timing.progress(clock.tick(Instant::now())) else {
             return false;
         };
         let Some(to) = self.space.element_geometry(elem).map(RectExt::as_local) else {
@@ -4327,6 +4335,7 @@ fn summoned_open(geometry: Rectangle<i32, Local>, from: Rectangle<i32, Local>) -
         look: Arc::default(),
         frames: Arc::default(),
         summoned: true,
+        clock: Arc::default(),
     }
 }
 

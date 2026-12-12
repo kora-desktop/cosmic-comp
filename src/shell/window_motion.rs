@@ -6,7 +6,10 @@
 //! It sharpens out of a soft blur as it opens and blurs away as it closes. Reduced motion keeps
 //! a short fade.
 
-use std::time::Duration;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Size};
 
@@ -20,6 +23,38 @@ pub const CLOSE_SCALE: f64 = 0.98;
 pub const CLOSE_SINK: f64 = 4.0;
 /// The size a launch point (an icon the person clicked) is taken to have, in logical px.
 pub const LAUNCH_ICON: i32 = 48;
+
+/// The most one drawn frame moves an open on: a longer stall pauses it rather than skip its start.
+const MAX_FRAME_STEP: Duration = Duration::from_millis(33);
+
+/// An open's time, counted on the frames that draw it. A window whose first frames are slow
+/// to draw still shows its start instead of appearing nearly grown.
+#[derive(Debug, Default)]
+pub struct FrameClock(Mutex<Option<(Instant, Duration)>>);
+
+impl FrameClock {
+    /// The open's time at a frame drawn at `now`.
+    pub fn tick(&self, now: Instant) -> Duration {
+        let mut clock = self.0.lock().unwrap();
+        let elapsed = match *clock {
+            Some((last, elapsed)) => {
+                elapsed + now.saturating_duration_since(last).min(MAX_FRAME_STEP)
+            }
+            None => Duration::ZERO,
+        };
+        *clock = Some((now, elapsed));
+        elapsed
+    }
+
+    /// The time of the last frame drawn, if any.
+    pub fn elapsed(&self) -> Option<Duration> {
+        self.0.lock().unwrap().map(|(_, elapsed)| elapsed)
+    }
+
+    pub fn reset(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
 
 /// Where a window is drawn and how opaque.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -198,6 +233,31 @@ pub fn launch_rect(point: Point<i32, Logical>) -> Rectangle<i32, Logical> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A launch whose first frame stalls (a slow first draw) still shows the window small at its
+    /// launcher on the frames after, rather than jumping most of the way.
+    #[test]
+    fn a_stall_pauses_an_open_instead_of_skipping_its_start() {
+        let clock = FrameClock::default();
+        let t0 = Instant::now();
+        assert_eq!(clock.elapsed(), None);
+        assert_eq!(clock.tick(t0), Duration::ZERO);
+        let stalled = clock.tick(t0 + Duration::from_millis(400));
+        assert_eq!(stalled, MAX_FRAME_STEP);
+        let next = clock.tick(t0 + Duration::from_millis(416));
+        assert_eq!(next, MAX_FRAME_STEP + Duration::from_millis(16));
+        assert_eq!(clock.elapsed(), Some(next));
+
+        let timing = Timing::summon(&motion(), false);
+        let p = timing.progress(next).unwrap();
+        assert!(
+            p < 0.3,
+            "two frames after a stall the open is already {p} along"
+        );
+
+        clock.reset();
+        assert_eq!(clock.tick(t0 + Duration::from_secs(1)), Duration::ZERO);
+    }
 
     /// GPUs by number, 0 the primary. A look drawn on another GPU than the output's next
     /// frames is skipped by the renderer, and the window just vanishes.
