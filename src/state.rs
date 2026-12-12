@@ -1181,19 +1181,23 @@ impl State {
     /// Lives here rather than on `Shell` because swapping which realm is
     /// exposed touches the workspace-protocol state, which `Common` owns.
     fn apply_workspace_registry(&mut self, registry: crate::dbus::workspaces::Registry) {
-        // A window that asked to come forward before its workspace was on screen.
-        if let Some(surface) = self.switch_to_registry_realm(registry) {
+        // What asked to come forward before its workspace was on screen.
+        let arrival = self.switch_to_registry_realm(registry);
+        if let Some(surface) = arrival.window {
             self.activate_surface(&surface, None);
+        }
+        if let Some(session) = arrival.game_session {
+            self.show_game_session(session);
         }
     }
 
     fn switch_to_registry_realm(
         &mut self,
         registry: crate::dbus::workspaces::Registry,
-    ) -> Option<WlSurface> {
+    ) -> crate::shell::RealmArrival {
         use crate::dbus::workspaces::Registry;
 
-        let mut activation = None;
+        let mut activation = crate::shell::RealmArrival::default();
         let mut shell = self.common.shell.write();
         match registry {
             Registry::Absent => {
