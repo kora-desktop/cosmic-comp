@@ -127,7 +127,7 @@ git = "https://github.com/Drakulix/id-tree.git"
 
 [dependencies.smithay]
 git = "https://github.com/playtron-os/smithay.git"
-rev = "3da5c959d3d54a6647e3479381743ca8b1a97831"
+rev = "9ed5ff2393c2854910922777a2fe2e3af8f78bb7"
 default-features = false
 features = [
     "backend_drm",
@@ -234,7 +234,7 @@ lto = "fat"
 [patch."https://github.com/pop-os/cosmic-protocols"]
 # Our force_close commit rebased onto pop-os main, which upstream cosmic-comp
 # requires for the newer corner-radius API.
-cosmic-protocols = { git = "https://github.com/playtron-os/cosmic-protocols", rev = "ca389660c5f572fca79bcd5e12a98a8b47b91952" }
+cosmic-protocols = { git = "https://github.com/playtron-os/cosmic-protocols", rev = "d5cf9e55e4fcaab2137dfce28c72269596a9acd5" }
 [patch."https://github.com/pop-os/libcosmic/"]
 cosmic-config = { git = "https://github.com/playtron-os/libcosmic.git" }
 cosmic-config-derive = { git = "https://github.com/playtron-os/libcosmic.git" }
@@ -249,7 +249,7 @@ iced_widget = { git = "https://github.com/playtron-os/iced.git" }
 cosmic-settings-config = { git = "https://github.com/playtron-os/cosmic-settings-daemon", rev = "9f1cb97bb955527e1f06397faae74068cfe9503f" }
 [patch.crates-io]
 smithay-egui = { git = "https://github.com/Smithay/smithay-egui.git", rev = "6511552" }
-smithay = { git = "https://github.com/playtron-os/smithay.git", rev = "3da5c959d3d54a6647e3479381743ca8b1a97831" }
+smithay = { git = "https://github.com/playtron-os/smithay.git", rev = "9ed5ff2393c2854910922777a2fe2e3af8f78bb7" }
 
 #[patch."https://github.com/playtron-os/iced.git"]
 #iced = { path = "../iced" }
