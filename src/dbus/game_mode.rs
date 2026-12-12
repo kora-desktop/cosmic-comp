@@ -2802,6 +2802,9 @@ impl State {
                 self.common.shell.write().game_mode.pending_app_id = None;
                 // Entering the active app again brings it back from the desktop.
                 self.show_game_mode_workspace();
+                if entry == Entry::Asked {
+                    self.show_game_after_realm_switch();
+                }
                 return;
             }
         }
@@ -3384,6 +3387,26 @@ impl State {
             true,
         );
         info!(target: GAMING_TARGET, "switched from the desktop back to game mode");
+    }
+
+    /// An Enter can arrive before the switch to the game's workspace lands, as when a launcher
+    /// in another workspace switches there and asks for the game: show it once it does.
+    fn show_game_after_realm_switch(&mut self) {
+        let mut shell = self.common.shell.write();
+        let (id, Some(ws)) = (shell.game_mode.session_id, shell.game_mode.workspace) else {
+            return;
+        };
+        if shell.game_mode.active && shell.show_game_after_realm_switch(id, &ws) {
+            info!(target: GAMING_TARGET, id, "game shown once its workspace is on screen");
+        }
+    }
+
+    /// Bring game session `id`'s desktop on screen, now that its workspace is.
+    pub fn show_game_session(&mut self, id: u32) {
+        self.with_game_session(
+            |shell, _| shell.game_session_by_id(id),
+            |state| state.show_game_mode_workspace(),
+        );
     }
 
     /// Follow the user to another game-mode app's desktop, picked from a
