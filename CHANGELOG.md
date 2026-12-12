@@ -1,3 +1,22 @@
+# [2.15.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.14.2...v2.15.0) (2026-12-12)
+
+
+### Bug Fixes
+
+* **activation:** keep a fullscreen app on its screen when it is shown ([ef69380](https://github.com/kora-desktop/cosmic-comp/commit/ef69380c88cdf0520376f956bbf3bf94ba31b345))
+* **deps:** pin smithay and cosmic-protocols to their merged commits ([2b3f420](https://github.com/kora-desktop/cosmic-comp/commit/2b3f4206299068ccfd8c5b8c9ecd8abc7b6843e9))
+* **floating:** count a window's open on the frames that draw it ([f2c285d](https://github.com/kora-desktop/cosmic-comp/commit/f2c285dcdce73055c612377a312d9349e184f44a))
+* **floating:** open a widget's window as the design grows it ([63fad0a](https://github.com/kora-desktop/cosmic-comp/commit/63fad0a9fb5644193ff4b8ff0dcd1a60fee0b39c))
+* **game-mode:** show a game asked for before its workspace is on screen ([130274e](https://github.com/kora-desktop/cosmic-comp/commit/130274e0975b05ef4cecb0af6ad499aef44a1427))
+
+
+### Features
+
+* **input:** ask the panel for the desktop's menu ([d43f22f](https://github.com/kora-desktop/cosmic-comp/commit/d43f22f99a6240cd5011037805e87a19d84df8d2))
+* **shell:** float browser picture-in-picture players above every window ([ddfe9f6](https://github.com/kora-desktop/cosmic-comp/commit/ddfe9f61f9769961ae3ac93537a75ac9d4f3c741))
+* **shell:** show xdg-pip-v1 surfaces in a corner above every window ([1095b53](https://github.com/kora-desktop/cosmic-comp/commit/1095b53ceb10618339c3c3949ba2da13d21df443))
+* **stream:** add a stream client's pointer for the game it streams ([e591c4f](https://github.com/kora-desktop/cosmic-comp/commit/e591c4fb38a203299ebb5d56f18f46b444a63f2d))
+
 ## [2.14.2](https://github.com/kora-desktop/cosmic-comp/compare/v2.14.1...v2.14.2) (2026-12-11)
 
 
