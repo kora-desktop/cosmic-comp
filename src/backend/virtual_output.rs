@@ -9,7 +9,10 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     fmt,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -69,8 +72,8 @@ struct VirtualMarker {
     committed: AtomicBool,
     /// A commit already asked for its draw in this turn of the loop.
     asked: AtomicBool,
-    /// One of the commits that draw is for brought a picture.
-    picture: AtomicBool,
+    /// The surfaces whose commits brought the pictures that draw is for.
+    pictures: Mutex<Vec<SurfacePairs>>,
 }
 
 pub fn is_virtual(output: &Output) -> bool {
@@ -100,36 +103,52 @@ pub fn note_commit(output: &Output, surface: &WlSurface) -> Option<String> {
     is_virtual(output).then(|| note_picture(output, brought_picture(surface)))?
 }
 
-/// Whether the last commit of `surface` brought a picture: a game also commits without one.
-fn brought_picture(surface: &WlSurface) -> bool {
-    #[derive(Default)]
-    struct LastPicture(RefCell<Option<CommitCounter>>);
-
-    let picture = with_renderer_surface_state(surface, |state| state.current_commit());
-    with_states(surface, |states| {
-        let last = states.data_map.get_or_insert(LastPicture::default);
-        last.0.replace(picture) != picture
+/// `COSMIC_STREAM_EVEN_PAIRS=0` draws every picture as it comes.
+fn even_pairs_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        !matches!(
+            std::env::var("COSMIC_STREAM_EVEN_PAIRS").as_deref(),
+            Ok("0")
+        )
     })
 }
 
-fn note_picture(output: &Output, picture: bool) -> Option<String> {
+/// The rhythm of `surface` when its last commit brought a picture: a game also commits without
+/// one.
+fn brought_picture(surface: &WlSurface) -> Option<SurfacePairs> {
+    #[derive(Default)]
+    struct Pictures {
+        last: RefCell<Option<CommitCounter>>,
+        pairs: SurfacePairs,
+    }
+
+    if !even_pairs_allowed() {
+        return None;
+    }
+    let picture = with_renderer_surface_state(surface, |state| state.current_commit());
+    with_states(surface, |states| {
+        let pictures = states.data_map.get_or_insert(Pictures::default);
+        (pictures.last.replace(picture) != picture).then(|| pictures.pairs.clone())
+    })
+}
+
+fn note_picture(output: &Output, picture: Option<SurfacePairs>) -> Option<String> {
     let marker = output.user_data().get::<VirtualMarker>()?;
     marker.committed.store(true, Ordering::Relaxed);
-    marker.picture.fetch_or(picture, Ordering::Relaxed);
+    marker.pictures.lock().unwrap().extend(picture);
     // One frame of a game can reach the commit handler more than once in a turn of the loop.
     (!marker.asked.swap(true, Ordering::Relaxed)).then(|| output.name())
 }
 
-/// The draw `note_commit` asked for runs: the next commit asks again. Says whether a commit
+/// The draw `note_commit` asked for runs: the next commit asks again. Returns the surfaces that
 /// brought a picture.
-fn commit_draw_started(output: &Output) -> bool {
-    output
-        .user_data()
-        .get::<VirtualMarker>()
-        .is_some_and(|marker| {
-            marker.asked.store(false, Ordering::Relaxed);
-            marker.picture.swap(false, Ordering::Relaxed)
-        })
+fn commit_draw_started(output: &Output) -> Vec<SurfacePairs> {
+    let Some(marker) = output.user_data().get::<VirtualMarker>() else {
+        return Vec::new();
+    };
+    marker.asked.store(false, Ordering::Relaxed);
+    std::mem::take(&mut *marker.pictures.lock().unwrap())
 }
 
 /// A capture request arrived on `output`: the name to draw at once when a commit still waits
@@ -471,8 +490,10 @@ struct Pairs {
     /// When the last pictures came.
     came: VecDeque<Duration>,
     active: bool,
-    held_until: Option<Duration>,
 }
+
+/// Kept with each surface: two that draw evenly would look like one that draws in pairs.
+type SurfacePairs = Arc<Mutex<Pairs>>;
 
 impl Pairs {
     /// An even number of gaps, 0.3 s of a game at 60 a second.
@@ -480,8 +501,8 @@ impl Pairs {
     /// Neighbouring gaps, of the window's 15, that make up a pair for it to start, and to go on.
     const START: usize = 12;
     const KEEP: usize = 8;
-    /// With slower pictures than this the wait would be felt.
-    const LONGEST: Duration = Duration::from_millis(50);
+    /// Games at 60 a second and up: with slower pictures the wait would be felt.
+    const LONGEST: Duration = Duration::from_millis(20);
     /// The stream had a pause, so what came before says nothing.
     const PAUSE: Duration = Duration::from_millis(250);
 
@@ -496,13 +517,8 @@ impl Pairs {
         }
         self.came.push_back(now);
         let typical = self.settle(interval)?;
-        // A third picture takes the place of the held one.
-        if !self.active || self.holds(now) {
-            return None;
-        }
         let before = before?;
-        self.held_until = Self::short(now - before, typical).then(|| before + typical);
-        self.held_until
+        (self.active && Self::short(now - before, typical)).then(|| before + typical)
     }
 
     /// Decide from the window whether the pictures come in pairs. Says the time a picture has
@@ -530,14 +546,39 @@ impl Pairs {
         Some(typical)
     }
 
-    /// A vsynced game's second picture comes up to a refresh after its first, which at 120 Hz is
-    /// half of an even gap at 60.
+    /// A vsynced pair at 60 a second on 120 Hz is half an even gap apart. Single pictures one and
+    /// two refreshes apart, as 60 on 90 Hz, are two thirds of one and must not count.
     fn short(gap: Duration, typical: Duration) -> bool {
-        gap < typical * 7 / 10
+        gap < typical * 6 / 10
+    }
+}
+
+/// Until when an output keeps its last picture, for the second one of a pair.
+#[derive(Debug, Default)]
+struct Hold(Option<Duration>);
+
+impl Hold {
+    /// `surfaces` brought pictures at `now`. `Some` when a hold starts: the moment to draw then.
+    /// One that runs is never made longer, so a third picture takes the place of the held one.
+    fn on_pictures(
+        &mut self,
+        surfaces: &[SurfacePairs],
+        now: Duration,
+        interval: Duration,
+    ) -> Option<Duration> {
+        let until = surfaces
+            .iter()
+            .filter_map(|pairs| pairs.lock().unwrap().on_picture(now, interval))
+            .min();
+        if self.holds(now) {
+            return None;
+        }
+        self.0 = until;
+        until
     }
 
     fn holds(&self, now: Duration) -> bool {
-        self.held_until.is_some_and(|until| now < until)
+        self.0.is_some_and(|until| now < until)
     }
 }
 
@@ -608,7 +649,7 @@ struct VirtualOutput {
     lead: FrameLead,
     lead_applied: Duration,
     late: LateFrame,
-    pairs: Pairs,
+    hold: Hold,
     /// Counts the times frame callbacks went out; a surface gets them once each time.
     callbacks: usize,
     changes: Changes,
@@ -890,7 +931,7 @@ impl State {
             lead: FrameLead::default(),
             lead_applied: Duration::ZERO,
             late: LateFrame::default(),
-            pairs: Pairs::default(),
+            hold: Hold::default(),
             callbacks: 0,
             changes: Changes::default(),
             reveal: Reveal::default(),
@@ -1066,7 +1107,7 @@ impl State {
 
         // A commit that drew since the last tick has shown what the game made; a later one
         // that did not (too soon after) still waits for this tick, or for its own moment.
-        let held = virt.pairs.holds(asked_at);
+        let held = virt.hold.holds(asked_at);
         let waiting = !held
             && output
                 .user_data()
@@ -1132,18 +1173,21 @@ impl State {
         let output = virt.output.clone();
         let now = Duration::from(self.common.clock.now());
         let interval = virt.interval;
-        let picture = committed && commit_draw_started(&output);
+        let pictures = if committed {
+            commit_draw_started(&output)
+        } else {
+            Vec::new()
+        };
         let decision = virt.late.on_commit(now, committed);
         if decision == OnCommit::Answer {
             virt.callbacks += 1;
             self.common.send_frames(&output, Some(virt.callbacks));
-        } else if !virt.late.waits_for_fresh() {
+        } else if committed && !virt.late.waits_for_fresh() {
             // After a held frame, the one drawn after it says how long the game took.
             virt.lead.on_commit(now, interval);
         }
-        if picture
-            && !virt.late.active
-            && let Some(until) = virt.pairs.on_picture(now, interval)
+        if !virt.late.active
+            && let Some(until) = virt.hold.on_pictures(&pictures, now, interval)
         {
             virt.stats.held += 1;
             let name = name.to_string();
@@ -1155,7 +1199,7 @@ impl State {
                 },
             );
         }
-        if decision == OnCommit::Draw && !virt.drew_on_commit && !virt.pairs.holds(now) {
+        if decision == OnCommit::Draw && !virt.drew_on_commit && !virt.hold.holds(now) {
             let frames = output.take_pending_frames();
             if !frames.is_empty() {
                 if let Some(marker) = output.user_data().get::<VirtualMarker>() {
@@ -1781,22 +1825,28 @@ mod tests {
     fn commits_in_one_turn_of_the_loop_ask_for_one_draw() {
         let mode = StreamMode::new(640, 480, 60_000).unwrap();
         let virt = new_output("VIRTUAL-1", mode, (1920, 0), 1.0);
-        assert_eq!(note_picture(&virt, true).as_deref(), Some("VIRTUAL-1"));
-        assert_eq!(note_picture(&virt, false), None);
+        let game = SurfacePairs::default();
+        assert_eq!(
+            note_picture(&virt, Some(game.clone())).as_deref(),
+            Some("VIRTUAL-1")
+        );
+        assert_eq!(note_picture(&virt, None), None);
         assert_eq!(waiting_commit(&virt).as_deref(), Some("VIRTUAL-1"));
-        assert!(commit_draw_started(&virt));
-        assert_eq!(note_picture(&virt, false).as_deref(), Some("VIRTUAL-1"));
-        assert!(!commit_draw_started(&virt));
+        let drawn = commit_draw_started(&virt);
+        assert!(drawn.len() == 1 && Arc::ptr_eq(&drawn[0], &game));
+        assert_eq!(note_picture(&virt, None).as_deref(), Some("VIRTUAL-1"));
+        assert!(commit_draw_started(&virt).is_empty());
     }
 
     /// When each picture of a game is drawn, if it comes at `came` (us): at once, or held.
-    fn drawn_at(pairs: &mut Pairs, came: impl IntoIterator<Item = u64>) -> Vec<u64> {
+    fn drawn_at(game: &SurfacePairs, came: impl IntoIterator<Item = u64>) -> Vec<u64> {
         let interval = Duration::from_nanos(8_333_333);
+        let mut hold = Hold::default();
         came.into_iter()
             .map(|at| {
                 let now = Duration::from_micros(at);
-                let until = pairs.on_picture(now, interval);
-                assert_eq!(pairs.holds(now), until.is_some());
+                let until = hold.on_pictures(std::slice::from_ref(game), now, interval);
+                assert_eq!(hold.holds(now), until.is_some());
                 until.unwrap_or(now).as_micros() as u64
             })
             .collect()
@@ -1816,7 +1866,7 @@ mod tests {
             500 + pair * 211 % 7_800
         }] {
             let came = in_pairs(60, apart);
-            let drawn = drawn_at(&mut Pairs::default(), came.iter().copied());
+            let drawn = drawn_at(&SurfacePairs::default(), came.iter().copied());
             let settled = Pairs::WINDOW + 1;
             for (came, drawn) in came.chunks(2).zip(drawn.chunks(2)) {
                 assert_eq!(came[0], drawn[0], "the first of a pair never waits");
@@ -1834,34 +1884,95 @@ mod tests {
     fn a_game_that_draws_one_picture_at_a_time_never_waits() {
         let jitter = |n: u64, by: u64| n * 7_919 % by;
         let even: Vec<u64> = (0..500).map(|n| n * 16_550 + jitter(n, 5_000)).collect();
-        assert_eq!(drawn_at(&mut Pairs::default(), even.iter().copied()), even);
+        assert_eq!(
+            drawn_at(&SurfacePairs::default(), even.iter().copied()),
+            even
+        );
         let fast: Vec<u64> = (0..500).map(|n| n * 8_333 + jitter(n, 3_000)).collect();
-        assert_eq!(drawn_at(&mut Pairs::default(), fast.iter().copied()), fast);
+        assert_eq!(
+            drawn_at(&SurfacePairs::default(), fast.iter().copied()),
+            fast
+        );
         // More pictures than the output has frames: the tick already takes one of each.
         let pairs_at_240 = (0..500).map(|n| n / 2 * 8_333 + n % 2 * 1_000);
         let came: Vec<u64> = pairs_at_240.collect();
-        assert_eq!(drawn_at(&mut Pairs::default(), came.iter().copied()), came);
+        assert_eq!(
+            drawn_at(&SurfacePairs::default(), came.iter().copied()),
+            came
+        );
+    }
+
+    #[test]
+    fn pictures_one_and_two_refreshes_apart_never_wait() {
+        // Such as 40 a second on 60 Hz, 60 on 90 Hz and 80 on 120 Hz.
+        for refresh in [8_333, 11_111, 16_667] {
+            let came: Vec<u64> = (0..200).map(|n| (n * 3 / 2) * refresh).collect();
+            let drawn = drawn_at(&SurfacePairs::default(), came.iter().copied());
+            assert_eq!(drawn, came, "{refresh} us");
+        }
+    }
+
+    #[test]
+    fn pairs_slower_than_a_game_at_60_never_wait() {
+        let came: Vec<u64> = (0..200).map(|n| n / 2 * 66_700 + n % 2 * 2_000).collect();
+        assert_eq!(
+            drawn_at(&SurfacePairs::default(), came.iter().copied()),
+            came
+        );
+    }
+
+    #[test]
+    fn two_even_surfaces_are_not_a_pair() {
+        let interval = Duration::from_nanos(8_333_333);
+        let surfaces = [SurfacePairs::default(), SurfacePairs::default()];
+        let mut hold = Hold::default();
+        for (n, at) in in_pairs(60, |_| 2_000).into_iter().enumerate() {
+            let surface = std::slice::from_ref(&surfaces[n % 2]);
+            let now = Duration::from_micros(at);
+            assert_eq!(hold.on_pictures(surface, now, interval), None);
+        }
+    }
+
+    #[test]
+    fn a_running_hold_is_never_made_longer() {
+        let interval = Duration::from_nanos(8_333_333);
+        let games = [SurfacePairs::default(), SurfacePairs::default()];
+        let mut hold = Hold::default();
+        let mut came: Vec<_> = in_pairs(60, |_| 2_000)
+            .into_iter()
+            .flat_map(|at| [(at, 0), (at + 9_000, 1)])
+            .collect();
+        came.sort_unstable();
+        let mut held = 0;
+        for (at, game) in came {
+            let now = Duration::from_micros(at);
+            let before = hold.0.filter(|until| now < *until);
+            let started = hold.on_pictures(&games[game..=game], now, interval);
+            held += started.is_some() as u32;
+            assert!(before.is_none() || (started.is_none() && hold.0 == before));
+        }
+        assert!(held > 30, "{held} holds");
     }
 
     #[test]
     fn a_game_that_stops_drawing_pairs_stops_waiting() {
-        let mut pairs = Pairs::default();
+        let pairs = SurfacePairs::default();
         let came = in_pairs(40, |_| 2_000);
-        assert_ne!(drawn_at(&mut pairs, came.iter().copied()), came);
+        assert_ne!(drawn_at(&pairs, came.iter().copied()), came);
         // One slow pair leaves it on.
         let start = 40 * 33_100 + 60_000;
         let more: Vec<u64> = came.iter().take(20).map(|at| at + start).collect();
-        assert_ne!(drawn_at(&mut pairs, more.iter().copied())[1], more[1]);
-        assert!(pairs.active);
+        assert_ne!(drawn_at(&pairs, more.iter().copied())[1], more[1]);
+        assert!(pairs.lock().unwrap().active);
         let start = start + 10 * 33_100;
         let even: Vec<u64> = (0..60).map(|n| start + n * 16_550).collect();
-        let drawn = drawn_at(&mut pairs, even.iter().copied());
+        let drawn = drawn_at(&pairs, even.iter().copied());
         assert_eq!(drawn, even);
-        assert!(!pairs.active);
+        assert!(!pairs.lock().unwrap().active);
         // After a pause the window starts over.
         let later = start + 60 * 16_550 + 400_000;
         assert_eq!(
-            drawn_at(&mut pairs, [later, later + 2_000]),
+            drawn_at(&pairs, [later, later + 2_000]),
             [later, later + 2_000]
         );
     }
