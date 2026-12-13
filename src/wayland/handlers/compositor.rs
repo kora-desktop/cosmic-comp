@@ -356,7 +356,7 @@ impl CompositorHandler for State {
         if let Some(output) = shell.visible_output_for_surface(surface) {
             self.backend.schedule_render(output);
             // A stream output shows the commit now, not at its next tick.
-            if let Some(name) = crate::backend::virtual_output::note_commit(output) {
+            if let Some(name) = crate::backend::virtual_output::note_commit(output, surface) {
                 self.common
                     .event_loop_handle
                     .insert_idle(move |state| state.draw_virtual_output_on_commit(&name, true));

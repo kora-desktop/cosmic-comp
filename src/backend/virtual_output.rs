@@ -7,6 +7,7 @@
 
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     fmt,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -23,16 +24,18 @@ use smithay::{
         renderer::{
             damage::OutputDamageTracker,
             element::{RenderElement, RenderElementStates},
+            utils::{CommitCounter, with_renderer_surface_state},
         },
     },
     desktop::{layer_map_for_output, utils::OutputPresentationFeedback},
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
         wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
-        wayland_server::backend::GlobalId,
+        wayland_server::{backend::GlobalId, protocol::wl_surface::WlSurface},
     },
     utils::{Logical, Monotonic, Point, Time, Transform},
     wayland::{
+        compositor::with_states,
         dmabuf::get_dmabuf,
         image_copy_capture::{CaptureFailureReason, Frame, SessionRef},
         presentation::Refresh,
@@ -66,6 +69,8 @@ struct VirtualMarker {
     committed: AtomicBool,
     /// A commit already asked for its draw in this turn of the loop.
     asked: AtomicBool,
+    /// One of the commits that draw is for brought a picture.
+    picture: AtomicBool,
 }
 
 pub fn is_virtual(output: &Output) -> bool {
@@ -91,18 +96,40 @@ pub fn schedule_render(output: &Output) -> bool {
 
 /// A surface on `output` was committed: when it is a virtual output, the name to draw at once
 /// rather than at the next tick. None when this turn of the loop already asked for that draw.
-pub fn note_commit(output: &Output) -> Option<String> {
+pub fn note_commit(output: &Output, surface: &WlSurface) -> Option<String> {
+    is_virtual(output).then(|| note_picture(output, brought_picture(surface)))?
+}
+
+/// Whether the last commit of `surface` brought a picture: a game also commits without one.
+fn brought_picture(surface: &WlSurface) -> bool {
+    #[derive(Default)]
+    struct LastPicture(RefCell<Option<CommitCounter>>);
+
+    let picture = with_renderer_surface_state(surface, |state| state.current_commit());
+    with_states(surface, |states| {
+        let last = states.data_map.get_or_insert(LastPicture::default);
+        last.0.replace(picture) != picture
+    })
+}
+
+fn note_picture(output: &Output, picture: bool) -> Option<String> {
     let marker = output.user_data().get::<VirtualMarker>()?;
     marker.committed.store(true, Ordering::Relaxed);
+    marker.picture.fetch_or(picture, Ordering::Relaxed);
     // One frame of a game can reach the commit handler more than once in a turn of the loop.
     (!marker.asked.swap(true, Ordering::Relaxed)).then(|| output.name())
 }
 
-/// The draw `note_commit` asked for runs: the next commit asks again.
-fn commit_draw_started(output: &Output) {
-    if let Some(marker) = output.user_data().get::<VirtualMarker>() {
-        marker.asked.store(false, Ordering::Relaxed);
-    }
+/// The draw `note_commit` asked for runs: the next commit asks again. Says whether a commit
+/// brought a picture.
+fn commit_draw_started(output: &Output) -> bool {
+    output
+        .user_data()
+        .get::<VirtualMarker>()
+        .is_some_and(|marker| {
+            marker.asked.store(false, Ordering::Relaxed);
+            marker.picture.swap(false, Ordering::Relaxed)
+        })
 }
 
 /// A capture request arrived on `output`: the name to draw at once when a commit still waits
@@ -436,6 +463,84 @@ impl LateFrame {
     }
 }
 
+/// Spaces the pictures of a game that draws two at once and leaves it to a 60 Hz screen to show
+/// them a refresh apart. A faster stream output takes both within one of its frames, so the
+/// second is held until halfway to the next pair. The first of a pair never waits.
+#[derive(Debug, Default)]
+struct Pairs {
+    /// When the last pictures came.
+    came: VecDeque<Duration>,
+    active: bool,
+    held_until: Option<Duration>,
+}
+
+impl Pairs {
+    /// An even number of gaps, 0.3 s of a game at 60 a second.
+    const WINDOW: usize = 17;
+    /// Neighbouring gaps, of the window's 15, that make up a pair for it to start, and to go on.
+    const START: usize = 12;
+    const KEEP: usize = 8;
+    /// With slower pictures than this the wait would be felt.
+    const LONGEST: Duration = Duration::from_millis(50);
+    /// The stream had a pause, so what came before says nothing.
+    const PAUSE: Duration = Duration::from_millis(250);
+
+    /// A picture came at `now`. `Some` when it is to be drawn at that moment, not now.
+    fn on_picture(&mut self, now: Duration, interval: Duration) -> Option<Duration> {
+        let before = self.came.back().copied();
+        if before.is_some_and(|before| now.saturating_sub(before) > Self::PAUSE) {
+            *self = Pairs::default();
+        }
+        if self.came.len() == Self::WINDOW {
+            self.came.pop_front();
+        }
+        self.came.push_back(now);
+        let typical = self.settle(interval)?;
+        // A third picture takes the place of the held one.
+        if !self.active || self.holds(now) {
+            return None;
+        }
+        let before = before?;
+        self.held_until = Self::short(now - before, typical).then(|| before + typical);
+        self.held_until
+    }
+
+    /// Decide from the window whether the pictures come in pairs. Says the time a picture has
+    /// when they are spread evenly, once there are enough of them.
+    fn settle(&mut self, interval: Duration) -> Option<Duration> {
+        if self.came.len() < Self::WINDOW {
+            return None;
+        }
+        let gaps: Vec<_> = (self.came.iter().zip(self.came.iter().skip(1)))
+            .map(|(from, to)| *to - *from)
+            .collect();
+        let mut pairs: Vec<_> = gaps.windows(2).map(|gap| gap[0] + gap[1]).collect();
+        pairs.sort_unstable();
+        let typical = pairs[pairs.len() / 2] / 2;
+        let alternate = gaps
+            .windows(2)
+            .filter(|gap| {
+                Self::short(gap[0], typical) != Self::short(gap[1], typical)
+                    && (gap[0] + gap[1]).abs_diff(typical * 2) < typical / 2
+            })
+            .count();
+        let needed = if self.active { Self::KEEP } else { Self::START };
+        self.active =
+            alternate >= needed && typical <= Self::LONGEST && typical >= interval * 9 / 10;
+        Some(typical)
+    }
+
+    /// A vsynced game's second picture comes up to a refresh after its first, which at 120 Hz is
+    /// half of an even gap at 60.
+    fn short(gap: Duration, typical: Duration) -> bool {
+        gap < typical * 7 / 10
+    }
+
+    fn holds(&self, now: Duration) -> bool {
+        self.held_until.is_some_and(|until| now < until)
+    }
+}
+
 /// When to send the next frame callbacks: `lead` before the first moment of the grid (`grid`
 /// and every `interval` after) that is still that far ahead of `now`.
 fn next_callbacks(grid: Duration, interval: Duration, lead: Duration, now: Duration) -> Duration {
@@ -503,6 +608,7 @@ struct VirtualOutput {
     lead: FrameLead,
     lead_applied: Duration,
     late: LateFrame,
+    pairs: Pairs,
     /// Counts the times frame callbacks went out; a surface gets them once each time.
     callbacks: usize,
     changes: Changes,
@@ -523,6 +629,8 @@ struct TickStats {
     ticks: u32,
     drawn: u32,
     captures: u32,
+    /// Second pictures of a pair that waited for their moment.
+    held: u32,
     late_max: Duration,
     late_sum: Duration,
 }
@@ -558,10 +666,11 @@ impl fmt::Display for TickStats {
         let mean = self.late_sum.checked_div(self.ticks).unwrap_or_default();
         write!(
             f,
-            "ticks={} drawn={} captures={} late_mean={:.2}ms late_max={:.2}ms",
+            "ticks={} drawn={} captures={} held={} late_mean={:.2}ms late_max={:.2}ms",
             self.ticks,
             self.drawn,
             self.captures,
+            self.held,
             mean.as_secs_f64() * 1000.0,
             self.late_max.as_secs_f64() * 1000.0
         )
@@ -781,6 +890,7 @@ impl State {
             lead: FrameLead::default(),
             lead_applied: Duration::ZERO,
             late: LateFrame::default(),
+            pairs: Pairs::default(),
             callbacks: 0,
             changes: Changes::default(),
             reveal: Reveal::default(),
@@ -955,13 +1065,15 @@ impl State {
         }
 
         // A commit that drew since the last tick has shown what the game made; a later one
-        // that did not (too soon after) still waits for this tick.
-        let waiting = output
-            .user_data()
-            .get::<VirtualMarker>()
-            .is_some_and(|marker| marker.committed.swap(false, Ordering::Relaxed));
-        let skip =
-            (std::mem::take(&mut virt.drew_on_commit) && !waiting) || capture_after.is_some();
+        // that did not (too soon after) still waits for this tick, or for its own moment.
+        let held = virt.pairs.holds(asked_at);
+        let waiting = !held
+            && output
+                .user_data()
+                .get::<VirtualMarker>()
+                .is_some_and(|marker| marker.committed.swap(false, Ordering::Relaxed));
+        let drew = std::mem::take(&mut virt.drew_on_commit);
+        let skip = (drew && !waiting) || capture_after.is_some() || held;
         let frames = if skip {
             Vec::new()
         } else {
@@ -969,6 +1081,7 @@ impl State {
         };
         let captures = frames.len();
         let dirty = capture_after.is_none()
+            && !held
             && output
                 .user_data()
                 .get::<VirtualMarker>()
@@ -1011,7 +1124,7 @@ impl State {
     /// picture does not sit until the next tick (a game paced by frame callbacks commits just
     /// after one, so that is nearly a whole refresh). At most one commit draw per tick, so a
     /// game committing faster than the output never costs the encoder more than the output's rate.
-    /// `committed` is false when a capture request, not a commit, asks for the draw.
+    /// `committed` is false when a capture request or a held picture's moment asks for the draw.
     pub fn draw_virtual_output_on_commit(&mut self, name: &str, committed: bool) {
         let Some(mut virt) = self.common.virtual_outputs.take(name) else {
             return;
@@ -1019,9 +1132,7 @@ impl State {
         let output = virt.output.clone();
         let now = Duration::from(self.common.clock.now());
         let interval = virt.interval;
-        if committed {
-            commit_draw_started(&output);
-        }
+        let picture = committed && commit_draw_started(&output);
         let decision = virt.late.on_commit(now, committed);
         if decision == OnCommit::Answer {
             virt.callbacks += 1;
@@ -1030,7 +1141,21 @@ impl State {
             // After a held frame, the one drawn after it says how long the game took.
             virt.lead.on_commit(now, interval);
         }
-        if decision == OnCommit::Draw && !virt.drew_on_commit {
+        if picture
+            && !virt.late.active
+            && let Some(until) = virt.pairs.on_picture(now, interval)
+        {
+            virt.stats.held += 1;
+            let name = name.to_string();
+            let _ = self.common.event_loop_handle.insert_source(
+                Timer::from_duration(until.saturating_sub(now)),
+                move |_, _, state| {
+                    state.draw_virtual_output_on_commit(&name, false);
+                    TimeoutAction::Drop
+                },
+            );
+        }
+        if decision == OnCommit::Draw && !virt.drew_on_commit && !virt.pairs.holds(now) {
             let frames = output.take_pending_frames();
             if !frames.is_empty() {
                 if let Some(marker) = output.user_data().get::<VirtualMarker>() {
@@ -1656,11 +1781,89 @@ mod tests {
     fn commits_in_one_turn_of_the_loop_ask_for_one_draw() {
         let mode = StreamMode::new(640, 480, 60_000).unwrap();
         let virt = new_output("VIRTUAL-1", mode, (1920, 0), 1.0);
-        assert_eq!(note_commit(&virt).as_deref(), Some("VIRTUAL-1"));
-        assert_eq!(note_commit(&virt), None);
+        assert_eq!(note_picture(&virt, true).as_deref(), Some("VIRTUAL-1"));
+        assert_eq!(note_picture(&virt, false), None);
         assert_eq!(waiting_commit(&virt).as_deref(), Some("VIRTUAL-1"));
-        commit_draw_started(&virt);
-        assert_eq!(note_commit(&virt).as_deref(), Some("VIRTUAL-1"));
+        assert!(commit_draw_started(&virt));
+        assert_eq!(note_picture(&virt, false).as_deref(), Some("VIRTUAL-1"));
+        assert!(!commit_draw_started(&virt));
+    }
+
+    /// When each picture of a game is drawn, if it comes at `came` (us): at once, or held.
+    fn drawn_at(pairs: &mut Pairs, came: impl IntoIterator<Item = u64>) -> Vec<u64> {
+        let interval = Duration::from_nanos(8_333_333);
+        came.into_iter()
+            .map(|at| {
+                let now = Duration::from_micros(at);
+                let until = pairs.on_picture(now, interval);
+                assert_eq!(pairs.holds(now), until.is_some());
+                until.unwrap_or(now).as_micros() as u64
+            })
+            .collect()
+    }
+
+    /// Pairs of pictures every 33.1 ms, the second `apart(pair)` us after the first.
+    fn in_pairs(count: u64, apart: impl Fn(u64) -> u64) -> Vec<u64> {
+        (0..count)
+            .flat_map(|pair| [pair * 33_100, pair * 33_100 + apart(pair)])
+            .collect()
+    }
+
+    #[test]
+    fn two_pictures_drawn_at_once_are_spaced_evenly() {
+        // What a streamed game did: 2 ms apart, or up to a 120 Hz refresh when it waits for one.
+        for apart in [(|_| 2_000) as fn(u64) -> u64, |pair| {
+            500 + pair * 211 % 7_800
+        }] {
+            let came = in_pairs(60, apart);
+            let drawn = drawn_at(&mut Pairs::default(), came.iter().copied());
+            let settled = Pairs::WINDOW + 1;
+            for (came, drawn) in came.chunks(2).zip(drawn.chunks(2)) {
+                assert_eq!(came[0], drawn[0], "the first of a pair never waits");
+            }
+            for gap in drawn[settled..].windows(2).map(|at| at[1] - at[0]) {
+                assert!(
+                    (16_000..=17_100).contains(&gap),
+                    "{gap} us between pictures"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_game_that_draws_one_picture_at_a_time_never_waits() {
+        let jitter = |n: u64, by: u64| n * 7_919 % by;
+        let even: Vec<u64> = (0..500).map(|n| n * 16_550 + jitter(n, 5_000)).collect();
+        assert_eq!(drawn_at(&mut Pairs::default(), even.iter().copied()), even);
+        let fast: Vec<u64> = (0..500).map(|n| n * 8_333 + jitter(n, 3_000)).collect();
+        assert_eq!(drawn_at(&mut Pairs::default(), fast.iter().copied()), fast);
+        // More pictures than the output has frames: the tick already takes one of each.
+        let pairs_at_240 = (0..500).map(|n| n / 2 * 8_333 + n % 2 * 1_000);
+        let came: Vec<u64> = pairs_at_240.collect();
+        assert_eq!(drawn_at(&mut Pairs::default(), came.iter().copied()), came);
+    }
+
+    #[test]
+    fn a_game_that_stops_drawing_pairs_stops_waiting() {
+        let mut pairs = Pairs::default();
+        let came = in_pairs(40, |_| 2_000);
+        assert_ne!(drawn_at(&mut pairs, came.iter().copied()), came);
+        // One slow pair leaves it on.
+        let start = 40 * 33_100 + 60_000;
+        let more: Vec<u64> = came.iter().take(20).map(|at| at + start).collect();
+        assert_ne!(drawn_at(&mut pairs, more.iter().copied())[1], more[1]);
+        assert!(pairs.active);
+        let start = start + 10 * 33_100;
+        let even: Vec<u64> = (0..60).map(|n| start + n * 16_550).collect();
+        let drawn = drawn_at(&mut pairs, even.iter().copied());
+        assert_eq!(drawn, even);
+        assert!(!pairs.active);
+        // After a pause the window starts over.
+        let later = start + 60 * 16_550 + 400_000;
+        assert_eq!(
+            drawn_at(&mut pairs, [later, later + 2_000]),
+            [later, later + 2_000]
+        );
     }
 
     #[test]
