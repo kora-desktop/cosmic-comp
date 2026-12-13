@@ -1,3 +1,11 @@
+## [2.15.1](https://github.com/kora-desktop/cosmic-comp/compare/v2.15.0...v2.15.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **deps:** clear both bars in copies of a letterboxed game ([b276c2b](https://github.com/kora-desktop/cosmic-comp/commit/b276c2bb19b66598ab3a1f364bc23924916d9cf5))
+* **shell:** keep output-wide surfaces under a capture preview ([f00e650](https://github.com/kora-desktop/cosmic-comp/commit/f00e650be8b2c3ffa2ce2fc49ee25d2a2684a64a))
+
 # [2.15.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.14.2...v2.15.0) (2026-12-12)
 
 
