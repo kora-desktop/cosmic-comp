@@ -252,6 +252,8 @@ impl Shell {
 
         if let Some(target) = focus_target {
             let mut shell = state.common.shell.write();
+            let output = seat.focused_or_active_output();
+            shell.end_aside_for(&target.clone().into(), &output);
             shell.append_focus_stack(target, seat);
             drop(shell);
         }
@@ -334,6 +336,10 @@ impl Shell {
                 }
 
                 let output = seat.active_window_output();
+                // Set aside, no window is the active one: its bar icon brings it back.
+                if self.desktop_shown(&output) {
+                    return None;
+                }
                 let space = self.active_space(&output).unwrap();
                 let stack = space.focus_stack.get(seat);
                 stack.last().and_then(|target| match target {
@@ -778,7 +784,7 @@ impl Common {
             } else {
                 let workspace = shell.active_space(&output).unwrap();
                 let focus_stack = workspace.focus_stack.get(seat);
-                let window_waiting = focus_stack.last().is_some();
+                let window_waiting = focus_stack.last().is_some() && !shell.desktop_shown(&output);
 
                 if !unfocused_needs_fixup(shell.session_lock.is_some(), window_waiting) {
                     continue; // Focus is valid
@@ -928,6 +934,18 @@ fn focus_target_is_valid(
         KeyboardHeld::Free => {}
     }
 
+    // Windows set aside for the desktop take no keys.
+    if shell.desktop_shown(output)
+        && matches!(
+            target,
+            KeyboardFocusTarget::Element(_)
+                | KeyboardFocusTarget::Group(_)
+                | KeyboardFocusTarget::Fullscreen(_)
+        )
+    {
+        return false;
+    }
+
     match target {
         KeyboardFocusTarget::Element(mapped) => {
             if seat
@@ -1040,6 +1058,8 @@ pub(crate) fn update_focus_target(
                     .cloned()
             })
             .map(KeyboardFocusTarget::from)
+    } else if shell.desktop_shown(output) {
+        None
     } else {
         let workspace = shell.active_space(output).unwrap();
 
