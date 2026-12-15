@@ -51,6 +51,7 @@ pub(super) fn control_art(
         HaloControl::Fullscreen if fullscreen => WindowControl::ExitFullscreen,
         HaloControl::Fullscreen => WindowControl::Fullscreen,
         HaloControl::Close => WindowControl::Close,
+        HaloControl::Capture => WindowControl::ScreenshotWindow,
         _ => return None,
     })
 }
@@ -107,6 +108,8 @@ fn artwork_fill(icon: Icon) -> Option<Color> {
 /// What a header control draws: a cut of the set, or a glyph the set lacks.
 pub(super) enum ControlGlyph {
     Art(WindowControl),
+    /// A cut that breathes while what it marks goes on.
+    Pulsing(WindowControl),
     Line(Icon),
 }
 
@@ -126,6 +129,13 @@ pub(super) fn control_button<'a, Message: Clone + 'static>(
         // Close is the set's one-colour cut, so it can turn red.
         ControlGlyph::Art(art) if danger => cut(art.icon(Variant::Mono), icon_size, false),
         ControlGlyph::Art(art) => cut(art.icon(variant(theme)), icon_size, true),
+        ControlGlyph::Pulsing(art) => crate::utils::iced::pulse::PulsingArt::new(
+            core_svg::Handle::from_memory(art.icon(variant(theme)).bytes),
+            icon_size,
+            theme.motion.ease_in_out_cp,
+        )
+        .still(theme.reduced_motion)
+        .into(),
         ControlGlyph::Line(icon) => icetron_p::components::icons::icon_svg_inherit_stroked(
             icon,
             icon_size,

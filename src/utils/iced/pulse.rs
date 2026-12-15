@@ -127,12 +127,7 @@ impl<Message> Widget<Message, iced_core::Theme, iced_tiny_skia::Renderer> for Pu
         if self.still {
             return;
         }
-        if let Event::Window(window::Event::RedrawRequested(now)) = event {
-            let state = tree.state.downcast_mut::<State>();
-            state.epoch.get_or_insert(*now);
-            state.now = Some(*now);
-            shell.request_redraw_at(*now + FRAME);
-        }
+        tick(tree, event, shell);
     }
 
     fn draw(
@@ -176,6 +171,118 @@ impl<'a, Message: 'a> From<PulsingDot>
 {
     fn from(dot: PulsingDot) -> Self {
         Element::new(dot)
+    }
+}
+
+/// The artwork set's pulse: one breath in 1.7 s, down to 26%.
+const ART_PERIOD: Duration = Duration::from_millis(1700);
+const ART_FLOOR: f32 = 0.26;
+
+/// Colour artwork that breathes, for the set's recording mark.
+pub struct PulsingArt {
+    handle: iced_core::svg::Handle,
+    size: f32,
+    easing: [f32; 4],
+    still: bool,
+}
+
+impl PulsingArt {
+    pub fn new(handle: iced_core::svg::Handle, size: f32, easing: [f32; 4]) -> Self {
+        Self {
+            handle,
+            size,
+            easing,
+            still: false,
+        }
+    }
+
+    /// Hold still at full opacity, for reduced motion.
+    pub fn still(mut self, still: bool) -> Self {
+        self.still = still;
+        self
+    }
+
+    fn opacity(&self, state: &State) -> f32 {
+        match (state.epoch, state.now) {
+            (Some(epoch), Some(now)) if !self.still => {
+                breath(now - epoch, ART_PERIOD, ART_FLOOR, self.easing)
+            }
+            _ => 1.0,
+        }
+    }
+}
+
+impl<Message> Widget<Message, iced_core::Theme, iced_tiny_skia::Renderer> for PulsingArt {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &iced_tiny_skia::Renderer,
+        _limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(Size::new(self.size, self.size))
+    }
+
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _renderer: &iced_tiny_skia::Renderer,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        if !self.still {
+            tick(tree, event, shell);
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced_tiny_skia::Renderer,
+        _theme: &iced_core::Theme,
+        _style: &Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        use iced_core::svg::Renderer as _;
+        let bounds = layout.bounds();
+        let art = iced_core::svg::Svg::new(self.handle.clone())
+            // No tint: only the svg widget reads a transparent one as "keep the colours".
+            .opacity(self.opacity(tree.state.downcast_ref::<State>()));
+        renderer.draw_svg(art, bounds, bounds);
+    }
+}
+
+impl<'a, Message: 'a> From<PulsingArt>
+    for Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer>
+{
+    fn from(art: PulsingArt) -> Self {
+        Element::new(art)
+    }
+}
+
+/// Store the redraw's time and ask for the next frame of the breath.
+fn tick<Message>(tree: &mut Tree, event: &Event, shell: &mut Shell<'_, Message>) {
+    if let Event::Window(window::Event::RedrawRequested(now)) = event {
+        let state = tree.state.downcast_mut::<State>();
+        state.epoch.get_or_insert(*now);
+        state.now = Some(*now);
+        shell.request_redraw_at(*now + FRAME);
     }
 }
 

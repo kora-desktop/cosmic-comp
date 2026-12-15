@@ -45,6 +45,7 @@ recording-failed-because = Recording failed. { $reason }
 recording-open-folder = Open folder
 recording-window-not-capturable = This window cannot be captured
 
+halo-capture = Capture
 halo-screenshot-window = Screenshot window
 halo-commands = { $app } commands
 halo-commands-hint = { $app } — commands

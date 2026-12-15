@@ -317,7 +317,7 @@ fn files(header: HeaderBar<'_, ()>) -> HeaderBar<'_, ()> {
         .on_close(())
         .on_minimize(())
         .on_maximize(())
-        .tray(capture_tray(false))
+        .captures(false)
         .quick_settings(hidden_files(false))
         .on_fullscreen((), false)
         .on_new_window(())
@@ -497,7 +497,7 @@ fn halo_record_glyph_turns_destructive_while_recording() {
     let theme = theme();
     let (mut renderer, _viewport, _cache) =
         layout_with(&theme, 1024.0, "Explorer", 1.0, |header| {
-            header.tray(capture_tray(true))
+            header.captures(true)
         });
     let glyphs = glyph_tints(&mut renderer);
     assert_eq!(glyphs.len(), 9, "the dot is a quad, not a tenth glyph");
@@ -836,7 +836,7 @@ fn everything<'a>(header: HeaderBar<'a, ()>) -> HeaderBar<'a, ()> {
         .on_minimize(())
         .on_maximize(())
         .on_commands(())
-        .tray(capture_tray(false))
+        .captures(false)
         .quick_settings(hidden_files(false))
         .on_fullscreen((), false)
         .on_new_window(())
@@ -893,9 +893,7 @@ fn the_overflow_tiers_shed_what_the_design_sheds() {
     }
     for width in [600.0_f32, 400.0, 240.0] {
         let (mut renderer, _, _cache) = render(&theme, width, 1.0, |header| {
-            everything(header)
-                .tray(capture_tray(true))
-                .window_width(width)
+            everything(header).captures(true).window_width(width)
         });
         let tints = glyph_tints(&mut renderer);
         assert_eq!(
@@ -980,7 +978,7 @@ fn a_lone_long_title_never_pushes_the_controls_out() {
                 .on_maximize(())
                 .on_right_click(())
                 .on_commands(())
-                .tray(capture_tray(false))
+                .captures(false)
                 .on_fullscreen((), false)
                 .on_new_window(())
         });
@@ -1127,7 +1125,7 @@ fn the_tray_and_quick_settings_come_and_go_without_squeezing_anything() {
                 .on_close(())
                 .on_minimize(())
                 .on_maximize(())
-                .tray(capture_tray(false))
+                .captures(false)
                 .on_fullscreen((), false);
             // A right-click handler never adds a control: the Halo has no app menu.
             let header = header.on_right_click(());
@@ -1210,7 +1208,7 @@ fn an_absent_or_repeated_app_name_shows_the_title_alone() {
                 .focused(true)
                 .window_width(1200.0)
                 .on_close(())
-                .tray(capture_tray(false));
+                .captures(false);
             match name {
                 Some(name) => header.app_name(name),
                 None => header,
@@ -1448,7 +1446,6 @@ fn the_tray_draws_the_pins_it_is_given_in_order() {
         message: (),
         label: String::new(),
         on: false,
-        fixed: false,
     };
     for pins in [
         vec![],
@@ -1980,9 +1977,7 @@ fn the_integrated_header_keeps_what_each_tier_keeps() {
     let theme = integrated_theme(true);
     let tier = |width: f32, recording: bool| {
         let (mut renderer, viewport, _cache) = layout_with(&theme, width, "Home", 1.0, |h| {
-            h.on_commands(())
-                .tray(capture_tray(recording))
-                .window_width(width)
+            h.on_commands(()).captures(recording).window_width(width)
         });
         if let Some(dir) = std::env::var_os("INTEGRATED_SNAPSHOT_DIR") {
             save(
@@ -1995,12 +1990,11 @@ fn the_integrated_header_keeps_what_each_tier_keeps() {
         let (_, selection) = identity(&mut renderer, &theme);
         (glyph_tints(&mut renderer).len(), selection.is_some())
     };
-    // Glyph, shot, record, hidden files, new window, park, fill, fullscreen, close.
-    assert_eq!(tier(900.0, false), (9, true));
-    assert_eq!(tier(700.0, false), (9, true));
-    // Glyph, shot, record, park, fill, close; the title stays while it has room.
-    assert_eq!(tier(500.0, false), (6, true));
-    // Glyph, shot, record, ⋯, close.
+    // Glyph, capture, hidden files, new window, fullscreen, park, fill, close.
+    assert_eq!(tier(900.0, false), (8, true));
+    assert_eq!(tier(700.0, false), (8, true));
+    // Glyph, capture, park, fill, close; the title stays while it has room.
+    assert_eq!(tier(500.0, false), (5, true));
     assert_eq!(tier(360.0, false), (5, true));
     assert_eq!(
         super::integrated_tier(1200.0, true),
@@ -2020,13 +2014,12 @@ fn integrated_keyboard_focus_walks_what_each_tier_draws() {
             false,
             false,
             vec![
-                Tray(0),
-                Tray(1),
+                Capture,
                 QuickSetting(0),
                 NewWindow,
+                Fullscreen,
                 Minimize,
                 Maximize,
-                Fullscreen,
                 Close,
             ],
         ),
@@ -2036,13 +2029,12 @@ fn integrated_keyboard_focus_walks_what_each_tier_draws() {
             true,
             vec![
                 Chip,
-                Tray(0),
-                Tray(1),
+                Capture,
                 QuickSetting(0),
                 NewWindow,
+                Fullscreen,
                 Minimize,
                 Maximize,
-                Fullscreen,
                 Close,
             ],
         ),
@@ -2050,15 +2042,15 @@ fn integrated_keyboard_focus_walks_what_each_tier_draws() {
             400.0,
             false,
             false,
-            vec![Tray(0), Tray(1), Minimize, Maximize, Close],
+            vec![Capture, Minimize, Maximize, Close],
         ),
         (
             399.0,
             false,
             true,
-            vec![Chip, Tray(0), Tray(1), More, Close],
+            vec![Chip, Capture, Minimize, Maximize, Close],
         ),
-        (1200.0, true, false, vec![Tray(0), Tray(1), More, Close]),
+        (1200.0, true, false, vec![Capture, Close]),
     ] {
         fn build(header: HeaderBar<'_, ()>, width: f32, panel: bool) -> HeaderBar<'_, ()> {
             files(header)
@@ -2132,7 +2124,7 @@ fn the_integrated_header_cuts_a_long_run_label_clear_of_its_controls() {
     ] {
         let (mut renderer, viewport, _cache) = layout_with(&theme, width, "Home", 1.0, |h| {
             h.on_commands(())
-                .tray(capture_tray(false))
+                .captures(false)
                 .window_width(width)
                 .run(Some(long_run(RunState::Running)), ())
         });
@@ -2197,7 +2189,7 @@ fn the_integrated_header_cuts_the_title_and_the_run_before_it_drops_them() {
                 .on_close(())
                 .on_minimize(())
                 .on_maximize(())
-                .tray(capture_tray(false))
+                .captures(false)
                 .window_width(width)
                 .run(Some(halo_run(RunState::Running, 0)), ())
         });
@@ -2227,7 +2219,7 @@ fn the_integrated_header_cuts_the_title_and_the_run_before_it_drops_them() {
                         .on_close(())
                         .on_minimize(())
                         .on_maximize(())
-                        .tray(capture_tray(false))
+                        .captures(false)
                         .window_width(575.0)
                         .run(run.then(|| halo_run(RunState::Running, 0)), ())
                 });
@@ -2297,7 +2289,7 @@ fn the_integrated_run_keeps_its_dot_when_its_words_have_no_room() {
             .on_close(())
             .on_minimize(())
             .on_maximize(())
-            .tray(capture_tray(false))
+            .captures(false)
             .window_width(400.0)
             .run(Some(long_run(RunState::Running)), ())
     });
@@ -2596,10 +2588,10 @@ fn the_window_title_drops_the_app_name_the_header_already_shows() {
     }
 }
 
-/// Below 400 px Park and Fill leave the integrated row; a ⋯ then opens the commands,
-/// which hold Minimize and Fill / restore, so a narrow window can still do both.
+/// Capture, Park, Fill and Close stay at every width. A dialog keeps Capture and Close, and a
+/// recording window's Capture button ends the recording itself.
 #[test]
-fn the_narrowest_integrated_header_folds_park_and_fill_behind_more() {
+fn the_integrated_header_keeps_capture_park_fill_and_close_at_every_width() {
     if let Some(dir) = std::env::var_os("INTEGRATED_SNAPSHOT_DIR") {
         for dark in [true, false] {
             let mode = if dark { "dark" } else { "light" };
@@ -2610,6 +2602,7 @@ fn the_narrowest_integrated_header_folds_park_and_fill_behind_more() {
                         .focused(true)
                         .window_width(360.0)
                         .on_commands(())
+                        .captures(false)
                         .on_minimize(())
                         .on_maximize(())
                         .on_close(())
@@ -2625,33 +2618,34 @@ fn the_narrowest_integrated_header_folds_park_and_fill_behind_more() {
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Msg {
         Commands,
+        Capture,
+        Stop,
         Close,
         Minimize,
         Maximize,
     }
     let theme = integrated_theme(true);
-    let build = |width: f32, commands: bool, window: bool| {
-        let mut header = header_bar::<Msg>()
+    let build = |width: f32, panel: bool, recording: bool| {
+        header_bar::<Msg>()
             .theme(&theme)
             .title("Home")
             .app_name("Files")
             .focused(true)
             .window_width(width)
-            .on_close(Msg::Close);
-        if commands {
-            header = header.on_commands(Msg::Commands);
-        }
-        if window {
-            header = header.on_minimize(Msg::Minimize).on_maximize(Msg::Maximize);
-        }
-        header.into_element()
+            .panel(panel)
+            .capture(recording, Msg::Capture, Msg::Stop)
+            .on_commands(Msg::Commands)
+            .on_minimize(Msg::Minimize)
+            .on_maximize(Msg::Maximize)
+            .on_close(Msg::Close)
+            .into_element()
     };
     // What a click on each drawn control sends, left to right.
-    let presses = |width: f32, commands: bool, window: bool| {
+    let presses = |width: f32, panel: bool, recording: bool| {
         let (mut renderer, _, _cache) = render(&theme, width, 1.0, |h| h);
         let size = Size::new(width, ssd_header_render_height(&theme) as f32);
         let mut ui = UserInterface::build(
-            build(width, commands, window),
+            build(width, panel, recording),
             size,
             user_interface::Cache::default(),
             &mut renderer,
@@ -2666,7 +2660,7 @@ fn the_narrowest_integrated_header_folds_park_and_fill_behind_more() {
         let mut sent = Vec::new();
         for icon in icons {
             let mut ui = UserInterface::build(
-                build(width, commands, window),
+                build(width, panel, recording),
                 size,
                 user_interface::Cache::default(),
                 &mut renderer,
@@ -2687,10 +2681,17 @@ fn the_narrowest_integrated_header_folds_park_and_fill_behind_more() {
         sent
     };
     use Msg::*;
-    assert_eq!(presses(700.0, true, true), [Minimize, Maximize, Close]);
-    assert_eq!(presses(360.0, true, true), [Commands, Close]);
-    assert_eq!(presses(360.0, true, false), [Close], "nothing folded, no ⋯");
-    assert_eq!(presses(360.0, false, true), [Close], "no commands to open");
+    for width in [1200.0, 700.0, 360.0] {
+        assert_eq!(
+            presses(width, false, false),
+            [Capture, Minimize, Maximize, Close]
+        );
+        assert_eq!(
+            presses(width, false, true),
+            [Stop, Minimize, Maximize, Close]
+        );
+        assert_eq!(presses(width, true, false), [Capture, Close]);
+    }
 }
 
 mod kora_artwork {
@@ -2862,6 +2863,40 @@ mod kora_artwork {
                 if let Some(dir) = snapshot_dir(style) {
                     let name = format!("kora-{}-{}.png", style_name(style), mode(&theme));
                     save(&mut renderer, &viewport, &dir, &name);
+                }
+            }
+        }
+    }
+
+    /// Design #429: one Capture button, which turns red and stops the recording while one runs.
+    #[test]
+    fn capture_is_the_screenshot_cut_and_the_red_one_while_recording() {
+        let style = WindowHeaderStyle::Integrated;
+        for dark in [true, false] {
+            let theme = kora_theme(style, dark, IconArtwork::Kora);
+            let variant = Variant::for_surface(!dark);
+            let capture = id(WindowControl::ScreenshotWindow.icon(variant).bytes);
+            let stop = id(WindowControl::RecordingActive.icon(variant).bytes);
+            for recording in [false, true] {
+                for width in [1200.0, 360.0] {
+                    let (mut renderer, viewport, _cache) = render(&theme, width, 2.0, |header| {
+                        files_window(header).captures(recording).window_width(width)
+                    });
+                    let drawn: Vec<u64> = vectors(&mut renderer)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    let at = format!("dark={dark} recording={recording} {width}px");
+                    assert_eq!(drawn.contains(&capture), !recording, "{at}");
+                    assert_eq!(drawn.contains(&stop), recording, "{at}");
+                    // A transparent tint here would draw nothing.
+                    let shown = if recording { stop } else { capture };
+                    assert_eq!(tints(&mut renderer, shown), [None], "{at}");
+                    if let Some(dir) = snapshot_dir(style) {
+                        let state = if recording { "recording" } else { "idle" };
+                        let name = format!("capture-{state}-{width}-{}.png", mode(&theme));
+                        save(&mut renderer, &viewport, &dir, &name);
+                    }
                 }
             }
         }

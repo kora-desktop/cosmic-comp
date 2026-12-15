@@ -472,7 +472,7 @@ fn a_full_tray_refuses_another_pin() {
 
     // Start from an empty tray, whatever the app's defaults are.
     for id in commands::pins(app_id) {
-        commands::toggle_pin(app_id, &id);
+        commands::toggle_pin(app_id, &id, false);
     }
     for id in &ids {
         let _ = menu.update(Message::TogglePin(id.clone()), &loop_handle, None);
@@ -610,6 +610,7 @@ fn the_palette_draws_an_apps_settings_and_recent_files() {
         recording: false,
         maximized: false,
         fullscreen: false,
+        capture_button: false,
         kora_artwork: false,
         resizable: true,
         on_desktop: true,
