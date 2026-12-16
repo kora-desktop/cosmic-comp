@@ -861,8 +861,10 @@ mod tests {
         let reached = open.moving();
         let close = LayerClose::styled_from(ObjectId::null(), motion, style, reached);
         let start = close.pose();
-        assert!((start.y - reached.pose.y).abs() < 0.05
-            && (start.alpha - reached.pose.alpha).abs() < 1e-2);
+        assert!(
+            (start.y - reached.pose.y).abs() < 0.05
+                && (start.alpha - reached.pose.alpha).abs() < 1e-2
+        );
         let reopen = LayerOpen::styled_from(ObjectId::null(), motion, style, close.moving());
         assert!((reopen.pose().scale - start.scale).abs() < 1e-3);
     }
@@ -891,7 +893,9 @@ mod tests {
             }
         }
         let steps: Vec<f32> = poses.windows(2).map(|p| p[1].y - p[0].y).collect();
-        let fastest = steps.iter().fold(0.0_f32, |most, step| most.max(step.abs()));
+        let fastest = steps
+            .iter()
+            .fold(0.0_f32, |most, step| most.max(step.abs()));
         // 8 px of way at 400, and 32 for the speed, over a frame squared.
         let most = (400.0 * 8.0 + 32.0 * fastest * 120.0) / (120.0 * 120.0) * 1.1;
         for (n, pair) in steps.windows(2).enumerate() {
