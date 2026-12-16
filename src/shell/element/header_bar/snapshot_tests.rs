@@ -2891,7 +2891,9 @@ mod kora_artwork {
                     assert_eq!(drawn.contains(&stop), recording, "{at}");
                     // A transparent tint here would draw nothing.
                     let shown = if recording { stop } else { capture };
-                    assert_eq!(tints(&mut renderer, shown), [None], "{at}");
+                    let tint =
+                        (!recording).then(|| super::super::kora::camera_color(&theme).unwrap());
+                    assert_eq!(tints(&mut renderer, shown), [tint], "{at}");
                     if let Some(dir) = snapshot_dir(style) {
                         let state = if recording { "recording" } else { "idle" };
                         let name = format!("capture-{state}-{width}-{}.png", mode(&theme));
@@ -2899,6 +2901,63 @@ mod kora_artwork {
                     }
                 }
             }
+        }
+    }
+
+    /// The camera is readable on every header a shipped theme can draw, in any app's tone,
+    /// and keeps its own colour where that already is.
+    #[test]
+    fn the_camera_reads_on_every_header() {
+        use super::super::kora::{GLYPH_CONTRAST, camera_color, contrast, header_grounds};
+        let own = Color::from_rgb8(0x00, 0xd0, 0xd4);
+        for dark in [true, false] {
+            let mut tokens = DEFAULT_THEME_PAIR.load(dark);
+            tokens.app_icon_tint_percentage = Some(0.12);
+            // The darkest tone an app could have, to bound every other one.
+            tokens.app_color_chord = Some(Color::BLACK);
+            for tokens in [DEFAULT_THEME_PAIR.load(dark), tokens] {
+                let theme = CompTheme::new(Arc::new(tokens), dark);
+                let color = camera_color(&theme).expect("a readable camera");
+                for ground in header_grounds(&theme) {
+                    let ratio = contrast(color, ground);
+                    assert!(ratio >= GLYPH_CONTRAST, "dark={dark} {ground:?}: {ratio}");
+                }
+                assert_eq!(color.into_rgba8() == own.into_rgba8(), dark);
+            }
+        }
+    }
+
+    /// The recording mark breathes: it asks for its next frame, unless motion is reduced.
+    #[test]
+    fn the_recording_button_asks_for_frames_until_motion_is_reduced() {
+        use iced_core::window::{Event::RedrawRequested, RedrawRequest};
+        for (recording, reduced) in [(true, false), (true, true), (false, false)] {
+            let mut theme = kora_theme(WindowHeaderStyle::Integrated, true, IconArtwork::Kora);
+            theme.reduced_motion = reduced;
+            let (mut renderer, _, cache) = render(&theme, 1200.0, 1.0, |h| h);
+            let header = files_window(header_bar().theme(&theme)).captures(recording);
+            let size = Size::new(1200.0, ssd_header_render_height(&theme) as f32);
+            let mut ui = UserInterface::build(header.into_element(), size, cache, &mut renderer);
+            // Past the frame in which the title fades in.
+            let late = iced_core::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut asked = RedrawRequest::Wait;
+            for _ in 0..2 {
+                let (state, _) = ui.update(
+                    &[Event::Window(RedrawRequested(late))],
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut Vec::new(),
+                );
+                if let user_interface::State::Updated { redraw_request, .. } = state {
+                    asked = redraw_request;
+                }
+            }
+            let frames = asked != RedrawRequest::Wait;
+            assert_eq!(
+                frames,
+                recording && !reduced,
+                "{recording} {reduced}: {asked:?}"
+            );
         }
     }
 

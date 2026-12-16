@@ -817,7 +817,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
     }
 
     /// Design #308: one opaque row inside the frame with a passive glyph, the
-    /// app's name and the controls its tier keeps. The narrowest folds Park and Fill behind ⋯.
+    /// app's name and the controls its tier keeps. Only a panel drops Park and Fill.
     fn into_integrated_element(
         self,
         theme: &'a CompTheme,

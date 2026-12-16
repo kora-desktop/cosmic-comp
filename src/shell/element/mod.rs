@@ -16,7 +16,7 @@ use smithay::{
         input::{InputTime, KeyState},
         renderer::{
             element::{
-                Element, Kind, RenderElement, UnderlyingStorage,
+                Element, Kind, RenderElement, RenderElementStates, UnderlyingStorage,
                 utils::{CropRenderElement, RelocateRenderElement, RescaleRenderElement},
             },
             gles::element::PixelShaderElement,
@@ -1160,6 +1160,13 @@ impl CosmicMapped {
         match &self.element {
             CosmicMappedInternal::Window(w) => w.halo_clearance(),
             _ => 0,
+        }
+    }
+
+    /// Tells the window's header what became of it in the frame `output` just showed.
+    pub fn frame_shown(&self, output: &Output, states: &RenderElementStates) {
+        if let CosmicMappedInternal::Window(w) = &self.element {
+            w.frame_shown(output, states);
         }
     }
 

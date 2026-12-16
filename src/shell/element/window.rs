@@ -27,7 +27,10 @@ use smithay::{
         input::{InputTime, KeyState},
         renderer::{
             ImportAll, ImportMem, Renderer,
-            element::{Element, Id as RendererId, Kind, RenderElement, UnderlyingStorage},
+            element::{
+                Element, Id as RendererId, Kind, RenderElement, RenderElementStates,
+                UnderlyingStorage,
+            },
             gles::element::PixelShaderElement,
             glow::GlowRenderer,
             utils::{CommitCounter, DamageSet, OpaqueRegions},
@@ -1296,6 +1299,10 @@ impl CosmicWindow {
     fn commands_open(&self) -> bool {
         self.0
             .with_program(|p| p.commands_open.load(Ordering::SeqCst))
+    }
+
+    pub fn frame_shown(&self, output: &Output, states: &RenderElementStates) {
+        self.0.frame_shown(output, states);
     }
 
     /// Super+K: open the palette under the pill, or close it if it is up.

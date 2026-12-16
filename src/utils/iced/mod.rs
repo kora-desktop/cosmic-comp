@@ -67,7 +67,7 @@ use smithay::{
         renderer::{
             ImportMem,
             element::{
-                Id, Kind,
+                Element as _, Id, Kind, RenderElementStates,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
                 utils::RescaleRenderElement,
             },
@@ -479,6 +479,10 @@ pub(crate) struct IcedElementInternal<P: Program + Send + 'static> {
     // draw buffer
     additional_scale: f64,
     outputs: HashSet<Output>,
+    /// The outputs whose last frame had this element behind others.
+    covered_on: HashSet<Output>,
+    /// What the buffer for each scale was last drawn as.
+    drawn_as: HashMap<OrderedFloat<f64>, Id>,
     buffers: HashMap<OrderedFloat<f64>, (MemoryRenderBuffer, Option<(Vec<Layer>, Color)>)>,
     pending_realloc: bool,
     blur: BlurState,
@@ -546,6 +550,8 @@ impl<P: Program + Send + Clone + 'static> Clone for IcedElementInternal<P> {
         IcedElementInternal {
             additional_scale: self.additional_scale,
             outputs: self.outputs.clone(),
+            covered_on: HashSet::new(),
+            drawn_as: HashMap::new(),
             buffers: self.buffers.clone(),
             pending_realloc: self.pending_realloc,
             blur: BlurState::default(),
@@ -733,6 +739,8 @@ impl<P: Program + Send + 'static> IcedElement<P> {
         let mut internal = IcedElementInternal {
             additional_scale: 1.0,
             outputs: HashSet::new(),
+            covered_on: HashSet::new(),
+            drawn_as: HashMap::new(),
             buffers: HashMap::new(),
             pending_realloc: false,
             blur: BlurState::default(),
@@ -893,6 +901,27 @@ impl<P: Program + Send + 'static> IcedElement<P> {
 
     pub fn force_update(&self) {
         self.lock().update(UpdateSource::Forced);
+    }
+
+    /// What became of this element in the frame `output` just showed. Covered, it books no
+    /// more frames for what it animates, and goes on once any of it shows again.
+    pub fn frame_shown(&self, output: &Output, states: &RenderElementStates) {
+        let mut internal = self.lock();
+        // A frame that says nothing of the element, such as an empty one, changes nothing.
+        let Some(covered) = internal
+            .drawn_as
+            .values()
+            .filter_map(|id| states.element_render_state(id.clone()))
+            .map(|state| state.visible_area == 0)
+            .reduce(|a, b| a && b)
+        else {
+            return;
+        };
+        if covered {
+            internal.covered_on.insert(output.clone());
+        } else if internal.covered_on.remove(output) {
+            request_redraw(output);
+        }
     }
 
     /// The program must already request hidden visibility. Release queued
@@ -1089,10 +1118,15 @@ impl<P: Program + Send + 'static> IcedElementInternal<P> {
     /// Book the later frame on every output showing this element.
     fn book_redraw(&self) {
         if let Some(at) = self.redraw_at {
-            for output in &self.outputs {
+            for output in self.outputs.difference(&self.covered_on) {
                 request_redraw_at(output, at);
             }
         }
+    }
+
+    /// Whether no output shows any of this element, though it is drawn.
+    fn covered(&self) -> bool {
+        !self.outputs.is_empty() && self.outputs.is_subset(&self.covered_on)
     }
 
     /// Schedule a Task returned by program.update() onto the calloop executor.
@@ -1828,7 +1862,10 @@ impl<P: Program + Send + 'static> SpaceElement for IcedElement<P> {
     }
 
     fn output_leave(&self, output: &Output) {
-        self.lock().outputs.remove(output);
+        let mut internal = self.lock();
+        internal.outputs.remove(output);
+        internal.covered_on.remove(output);
+        drop(internal);
         self.refresh();
     }
 
@@ -1997,7 +2034,8 @@ impl<P: Program + Send + 'static> IcedElement<P> {
         internal_ref.advance_exit(IcedInstant::now());
         let booked_due = internal_ref
             .redraw_at
-            .is_some_and(|at| at <= IcedInstant::now());
+            .is_some_and(|at| at <= IcedInstant::now())
+            && !internal_ref.covered();
         if internal_ref.needs_redraw || booked_due {
             internal_ref.needs_redraw = false;
             internal_ref
@@ -2249,6 +2287,7 @@ impl<P: Program + Send + 'static> IcedElement<P> {
                 Kind::Unspecified,
             ) {
                 Ok(buffer) => {
+                    (internal_ref.drawn_as).insert(OrderedFloat(scale.x), buffer.id().clone());
                     if surface_scale == 1.0 {
                         push_above(buffer.into());
                     } else {
