@@ -11,7 +11,7 @@ use smithay::{
     input::{
         Seat, SeatHandler,
         pointer::{ButtonEvent, ClickGrab},
-        tablet::tool::TabletToolHandle,
+        tablet::tool::{ProximityInEvent, ProximityOutEvent, TabletToolHandle},
         touch::TouchDownGrab,
     },
     utils::{SERIAL_COUNTER, Serial},
@@ -19,6 +19,7 @@ use smithay::{
 };
 
 use crate::{
+    input::fingers,
     shell::{Shell, focus::target::KeyboardFocusTarget},
     state::{Common, State},
     utils::prelude::*,
@@ -38,9 +39,8 @@ pub fn end_grabs<D: SeatHandler + 'static>(seat: &Seat<D>, data: &mut D) {
         pointer.unset_grab(data, SERIAL_COUNTER.next_serial(), InputTime::now());
     }
     if let Some(touch) = seat.get_touch() {
-        // The clients under the fingers get no more of them.
-        touch.cancel(data);
         touch.unset_grab(data);
+        fingers::cancel(seat, data);
     }
 }
 
@@ -167,8 +167,24 @@ impl State {
                 })
             })
         };
+        let (Some(tablet), Some(location)) = (tool.current_tablet(), tool.current_location())
+        else {
+            return;
+        };
         if elsewhere {
-            tool.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+            // Out of reach and back over nothing: ending its grab would first move it there.
+            let serial = SERIAL_COUNTER.next_serial();
+            tool.proximity_out(self, &ProximityOutEvent { serial, time });
+            tool.unset_grab(self, serial, time);
+            tool.frame(self, time);
+            let axis = None;
+            let back = ProximityInEvent {
+                location,
+                axis,
+                serial,
+                time,
+            };
+            tool.proximity_in(self, None, tablet, &back);
         }
     }
 }
