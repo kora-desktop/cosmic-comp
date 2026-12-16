@@ -74,7 +74,7 @@ tikv-jemallocator = { version = "0.6", optional = true, features = [
 tikv-jemalloc-ctl = { version = "0.6", optional = true, features = ["stats"] }
 tikv-jemalloc-sys = { version = "0.6", optional = true }
 jiff = "0.2"
-tiny-skia = "0.11"
+tiny-skia = "0.12"
 tracing = { version = "0.1.44", features = [
     "max_level_trace",
     # Was `release_max_level_info`, which COMPILED OUT every debug!/trace! in
