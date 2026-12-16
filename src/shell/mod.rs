@@ -972,6 +972,68 @@ pub struct Shell {
 pub struct SessionLock {
     pub ext_session_lock: ExtSessionLockV1,
     pub surfaces: HashMap<Output, LockSurface>,
+    /// Outputs that still show the desktop, for the lock screen to fade in over.
+    pub opening: Vec<Output>,
+    /// Since when no output has a lock screen drawn on it.
+    pub blank_since: Option<Instant>,
+}
+
+/// A lock screen that has drawn nothing for this long is taken for hung.
+const LOCK_SCREEN_HUNG: Duration = Duration::from_secs(5);
+
+/// What an output shows while the session is locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockCover {
+    LockScreen,
+    Plain,
+    Desktop,
+}
+
+impl SessionLock {
+    pub fn drawn(surface: &LockSurface) -> bool {
+        smithay::backend::renderer::utils::with_renderer_surface_state(
+            surface.wl_surface(),
+            |state| state.buffer().is_some(),
+        )
+        .unwrap_or(false)
+    }
+
+    pub fn cover(&self, output: &Output, fading_in: bool) -> LockCover {
+        let drawn = self.surfaces.get(output).is_some_and(Self::drawn);
+        lock_cover(drawn, fading_in, self.opening.contains(output))
+    }
+
+    /// Gives each lock screen the size its output has now, and notes when none is drawn.
+    pub fn refresh(&mut self) {
+        for (output, surface) in self.surfaces.iter().filter(|(_, s)| s.alive()) {
+            surface.with_pending_state(|state| {
+                let size = output.geometry().size;
+                state.size = Some(Size::from((size.w as u32, size.h as u32)));
+            });
+            // Sends nothing when the size is the same.
+            surface.send_configure();
+        }
+        if self.surfaces.values().any(Self::drawn) {
+            self.blank_since = None;
+        } else {
+            self.blank_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    pub fn is_hung(&self) -> bool {
+        self.blank_since
+            .is_some_and(|since| since.elapsed() >= LOCK_SCREEN_HUNG)
+    }
+}
+
+fn lock_cover(drawn: bool, fading_in: bool, opening: bool) -> LockCover {
+    if drawn && !fading_in {
+        LockCover::LockScreen
+    } else if opening {
+        LockCover::Desktop
+    } else {
+        LockCover::Plain
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -9589,6 +9651,13 @@ impl Shell {
         self.lock_fade_in_started = false;
     }
 
+    /// While locked: no output shows the desktop any more, with a lock screen or without.
+    pub fn cover_locked_outputs(&mut self) {
+        if let Some(session_lock) = self.session_lock.as_mut() {
+            session_lock.opening.clear();
+        }
+    }
+
     /// Null the timer once opaque (keeping `started`) so order.rs resumes its
     /// lock-only path.
     fn cleanup_lock_fade_in(&mut self) {
@@ -9596,6 +9665,7 @@ impl Shell {
             && start.elapsed() >= LOCK_FADE_IN_DURATION
         {
             self.lock_fade_in = None;
+            self.cover_locked_outputs();
         }
     }
 
@@ -14872,6 +14942,24 @@ mod activation_token_tests {
     #[test]
     fn a_token_outlives_a_slow_launch() {
         assert!(ACTIVATION_TOKEN_EXPIRE_TIME >= Duration::from_secs(20));
+    }
+}
+
+#[cfg(test)]
+mod lock_cover_tests {
+    use super::{LockCover, lock_cover};
+
+    #[test]
+    fn the_desktop_shows_only_under_a_lock_screen_still_opening() {
+        for fading_in in [false, true] {
+            assert_eq!(lock_cover(false, fading_in, true), LockCover::Desktop);
+            // Its client died, it never drew, or the output was plugged in since.
+            assert_eq!(lock_cover(false, fading_in, false), LockCover::Plain);
+        }
+        assert_eq!(lock_cover(true, true, true), LockCover::Desktop);
+        assert_eq!(lock_cover(true, true, false), LockCover::Plain);
+        assert_eq!(lock_cover(true, false, true), LockCover::LockScreen);
+        assert_eq!(lock_cover(true, false, false), LockCover::LockScreen);
     }
 }
 

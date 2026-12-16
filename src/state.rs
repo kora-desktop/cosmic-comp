@@ -266,6 +266,7 @@ impl ClientData for ClientState {
         }
         self.evlh.insert_idle(move |state| {
             crate::display_grants::client_gone(state, &client_id);
+            state.cover_if_lock_client_gone();
             if let BackendData::Kms(kms_state) = &mut state.backend {
                 for device in kms_state.drm_devices.values_mut() {
                     if device.inner.active_clients.remove(&client_id)

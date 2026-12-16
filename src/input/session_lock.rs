@@ -23,7 +23,7 @@ use smithay::{
 
 use crate::{
     input::fingers,
-    shell::{Shell, focus::target::KeyboardFocusTarget},
+    shell::{SessionLock, Shell, focus::target::KeyboardFocusTarget},
     state::{Common, State},
     utils::prelude::*,
     wayland::handlers::xdg_shell::PopupGrabData,
@@ -117,7 +117,8 @@ impl State {
                 end_grabs(&seat, self);
             }
             let focus = seat.get_keyboard().and_then(|k| k.current_focus());
-            let on_lock = matches!(&focus, Some(KeyboardFocusTarget::LockSurface(s)) if s.alive());
+            let on_lock = matches!(&focus, Some(KeyboardFocusTarget::LockSurface(s))
+                if s.alive() && SessionLock::drawn(s));
             if !on_lock {
                 Common::focus_lock_screen(self, &seat);
             }

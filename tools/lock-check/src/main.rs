@@ -4,7 +4,9 @@
 //! a drag on the next move (`drag up`, then `drag cancelled` or `drag dropped`).
 //!
 //! `lock-check lock`: locks the session, draws a lock screen on every output, and prints
-//! `locked` and what reaches it. Esc unlocks it.
+//! `locked`, each `size WxH` it is given and what reaches it. Esc unlocks it, Delete ends it
+//! without unlocking. `lock-check lock silent` draws nothing; `lock-check lock late` draws two
+//! seconds after it starts, and prints `drew`.
 //!
 //! `lock-check ime`: an input method that takes the whole keyboard, as one does while it is
 //! active; prints `key CODE` for what it gets.
@@ -32,6 +34,7 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
 };
 
 const KEY_ESC: u32 = 1;
+const KEY_DELETE: u32 = 111;
 const WINDOW: [u8; 4] = [60, 90, 160, 255];
 const MENU: [u8; 4] = [160, 90, 60, 255];
 const LOCK: [u8; 4] = [20, 20, 24, 255];
@@ -69,6 +72,8 @@ struct App {
     on_menu: bool,
     lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
     lock_surfaces: Vec<wl_surface::WlSurface>,
+    /// `lock late`: the lock surfaces still to draw, with their size.
+    late: Option<Vec<(usize, (u32, u32))>>,
     drawn: bool,
     done: bool,
     // The pools' files stay open until the compositor has their fds.
@@ -161,9 +166,13 @@ impl App {
         say("drag up");
     }
 
-    fn lock(&mut self) {
+    fn lock(&mut self, silent: bool) {
         let manager: ext_session_lock_manager_v1::ExtSessionLockManagerV1 = self.bind(1..=1);
         let lock = manager.lock(&self.qh, ());
+        if silent {
+            self.lock = Some(lock);
+            return;
+        }
         let outputs: Vec<wl_output::WlOutput> = self.globals.contents().with_list(|list| {
             (list.iter().filter(|g| g.interface == "wl_output"))
                 .map(|g| {
@@ -206,13 +215,14 @@ fn main() {
         on_menu: false,
         lock: None,
         lock_surfaces: Vec::new(),
+        late: (args[..] == ["lock", "late"]).then(Vec::new),
         drawn: false,
         done: false,
         files: Vec::new(),
     };
     match args.first() {
         Some(&"window") => app.open_window(),
-        Some(&"lock") => app.lock(),
+        Some(&"lock") => app.lock(args.get(1) == Some(&"silent")),
         Some(&"ime") => {
             let manager: zwp_input_method_manager_v2::ZwpInputMethodManagerV2 = app.bind(1..=1);
             manager
@@ -220,11 +230,23 @@ fn main() {
                 .grab_keyboard(&qh, ());
             say("ime up");
         }
-        _ => panic!("usage: lock-check window [popup|drag] | lock | ime"),
+        _ => panic!("usage: lock-check window [popup|drag] | lock [silent|late] | ime"),
     }
     if args[0] != "ime" {
         app.seat.get_keyboard(&qh, ());
         app.seat.get_pointer(&qh, ());
+    }
+    let born = std::time::Instant::now();
+    while app.late.is_some() && !app.done {
+        queue.roundtrip(&mut app).expect("roundtrip");
+        if born.elapsed() >= std::time::Duration::from_secs(2) {
+            for (index, size) in app.late.take().unwrap_or_default() {
+                let surface = app.lock_surfaces[index].clone();
+                app.draw(&surface, size, LOCK);
+            }
+            say("drew");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     while !app.done {
         queue.blocking_dispatch(&mut app).expect("dispatch");
@@ -261,6 +283,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     if app.on_menu { "popup " } else { "" }
                 ));
                 app.done |= key == KEY_ESC && app.lock.is_some();
+                if key == KEY_DELETE && app.lock.is_some() {
+                    say("died");
+                    std::process::exit(1);
+                }
             }
             _ => {}
         }
@@ -452,6 +478,11 @@ impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, usize> for A
         } = event
         {
             lock.ack_configure(serial);
+            say(format_args!("size {width}x{height}"));
+            if let Some(late) = app.late.as_mut() {
+                late.push((*index, (width, height)));
+                return;
+            }
             let surface = app.lock_surfaces[*index].clone();
             app.draw(&surface, (width, height), LOCK);
         }

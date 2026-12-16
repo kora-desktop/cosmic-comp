@@ -1,5 +1,5 @@
 use crate::{
-    shell::{CosmicSurface, MinimizedWindow, Shell, Trigger, element::CosmicMapped},
+    shell::{CosmicSurface, MinimizedWindow, SessionLock, Shell, Trigger, element::CosmicMapped},
     state::{Common, State},
     utils::prelude::*,
     wayland::handlers::{xdg_shell::PopupGrabData, xwayland_keyboard_grab::XWaylandGrabSeatData},
@@ -16,6 +16,7 @@ use smithay::{
         pointer_constraints::{PointerConstraint, with_pointer_constraint},
         seat::WaylandFocus,
         selection::{data_device::set_data_device_focus, primary_selection::set_primary_focus},
+        session_lock::LockSurface,
         shell::wlr_layer::{KeyboardInteractivity, Layer},
     },
 };
@@ -270,7 +271,9 @@ impl Shell {
         }
 
         // Locked, the window comes forward on unlock at most, and the lock screen keeps the keys.
-        if state.is_locked() && !matches!(target, Some(KeyboardFocusTarget::LockSurface(_))) {
+        if state.is_locked()
+            && !matches!(target, Some(KeyboardFocusTarget::LockSurface(s)) if SessionLock::drawn(s))
+        {
             return;
         }
         update_focus_state(seat, target, state, serial, update_cursor);
@@ -1074,12 +1077,15 @@ pub(crate) fn update_focus_target(
         exclusive_layer_surface_layer(shell),
     );
     if let Some(session_lock) = &shell.session_lock {
+        // Only a lock screen that has drawn hears keys: nothing typed is lost when one that never
+        // draws is replaced (`State::lock_screen_missing`).
+        let ready = |s: &&LockSurface| s.alive() && SessionLock::drawn(s);
         session_lock
             .surfaces
             .get(output)
-            .filter(|surface| surface.alive())
+            .filter(ready)
             // Another output's will do, so typing always reaches the lock screen.
-            .or_else(|| session_lock.surfaces.values().find(|s| s.alive()))
+            .or_else(|| session_lock.surfaces.values().find(ready))
             .cloned()
             .map(KeyboardFocusTarget::from)
     } else if let Some(grab) = overlay.filter(|_| held == KeyboardHeld::GameOverlay) {
