@@ -120,6 +120,7 @@ pub struct SurfaceMotions {
     pub notification: Option<LayerMotion>,
     pub context_menu: Option<LayerMotion>,
     pub modal: Option<LayerMotion>,
+    pub card: Option<LayerMotion>,
 }
 
 impl SurfaceMotions {
@@ -133,6 +134,7 @@ impl SurfaceMotions {
             notification: theme.notification_motion(),
             context_menu: theme.context_menu_motion(),
             modal: theme.modal_motion(),
+            card: theme.card_motion(),
         }
     }
 }
