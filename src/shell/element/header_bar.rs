@@ -1031,7 +1031,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
         } else {
             theme.radius_window()[0]
         };
-        let mut header = app_header(&**theme)
+        let mut header = app_header(theme.header_theme(self.app_identity))
             .window_header_style(WindowHeaderStyle::Integrated)
             .title(Some(&self.title))
             .focused(self.focused)

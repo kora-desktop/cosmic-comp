@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! `inc.kora.Overview1`: lets the shell's command open the compositor's desktop
-//! overview, the way its key does. Anyone in the session may, as with the key.
+//! overview, the way its key does, and set the windows aside to show the desktop. Anyone in
+//! the session may, as with the key.
 
 use std::sync::{Mutex, OnceLock};
 
 use calloop::{LoopHandle, channel::Sender};
+use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures_executor::ThreadPool;
+use futures_util::StreamExt;
 use tracing::{debug, warn};
 
 use crate::state::State;
@@ -17,10 +20,29 @@ pub const PATH: &str = "/inc/kora/Overview1";
 #[derive(Debug, Clone, Copy)]
 pub enum Command {
     Toggle,
+    ShowDesktop(bool),
+}
+
+/// What the bar's Show desktop control shows, for the active screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DesktopState {
+    pub shown: bool,
+    /// There are windows to set aside, or they already are.
+    pub available: bool,
 }
 
 struct Interface {
     cmd: Mutex<Sender<Command>>,
+}
+
+impl Interface {
+    fn send(&self, command: Command) -> zbus::fdo::Result<()> {
+        self.cmd
+            .lock()
+            .unwrap()
+            .send(command)
+            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))
+    }
 }
 
 #[zbus::interface(name = "inc.kora.Overview1")]
@@ -34,12 +56,58 @@ impl Interface {
     ) -> zbus::Result<()>;
 
     fn toggle(&self) -> zbus::fdo::Result<()> {
-        self.cmd
-            .lock()
-            .unwrap()
-            .send(Command::Toggle)
-            .map_err(|_| zbus::fdo::Error::Failed("the compositor is stopping".into()))
+        self.send(Command::Toggle)
     }
+
+    /// Sets the active screen's windows aside, or brings them back. Does nothing where
+    /// `CanShowDesktop` is false.
+    fn show_desktop(&self, show: bool) -> zbus::fdo::Result<()> {
+        self.send(Command::ShowDesktop(show))
+    }
+
+    /// The active screen shows its desktop with the windows set aside.
+    #[zbus(property)]
+    fn desktop_shown(&self) -> bool {
+        DESKTOP.lock().unwrap().shown
+    }
+
+    /// The active screen has windows to set aside, or they already are.
+    #[zbus(property)]
+    fn can_show_desktop(&self) -> bool {
+        DESKTOP.lock().unwrap().available
+    }
+}
+
+static DESKTOP: Mutex<DesktopState> = Mutex::new(DesktopState {
+    shown: false,
+    available: false,
+});
+
+/// Wakes the task that announces changes, so they leave in order.
+static CHANGED: OnceLock<UnboundedSender<()>> = OnceLock::new();
+
+/// Record what the bar should show, and announce it if it changed.
+pub fn publish(state: DesktopState) {
+    let mut current = DESKTOP.lock().unwrap();
+    if *current == state {
+        return;
+    }
+    *current = state;
+    drop(current);
+    if let Some(changed) = CHANGED.get() {
+        let _ = changed.unbounded_send(());
+    }
+}
+
+async fn announce(conn: &zbus::Connection, mut changes: UnboundedReceiver<()>) -> zbus::Result<()> {
+    let interface = conn.object_server().interface::<_, Interface>(PATH).await?;
+    let emitter = interface.signal_emitter();
+    while changes.next().await.is_some() {
+        let served = interface.get().await;
+        served.desktop_shown_changed(emitter).await?;
+        served.can_show_desktop_changed(emitter).await?;
+    }
+    Ok(())
 }
 
 /// Asks whoever shows workspace settings to open them for `workspace`.
@@ -67,10 +135,10 @@ static CONNECTION: OnceLock<zbus::Connection> = OnceLock::new();
 
 pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool) {
     let (tx, rx) = calloop::channel::channel();
-    if let Err(err) = handle.insert_source(rx, |event, _, state| {
-        if let calloop::channel::Event::Msg(Command::Toggle) = event {
-            state.toggle_overview();
-        }
+    if let Err(err) = handle.insert_source(rx, |event, _, state| match event {
+        calloop::channel::Event::Msg(Command::Toggle) => state.toggle_overview(),
+        calloop::channel::Event::Msg(Command::ShowDesktop(show)) => state.show_desktop(show),
+        calloop::channel::Event::Closed => {}
     }) {
         warn!(?err, "Failed to register the overview channel");
         return;
@@ -78,6 +146,8 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool) {
     let interface = Interface {
         cmd: Mutex::new(tx),
     };
+    let (changed, changes) = futures_channel::mpsc::unbounded();
+    let _ = CHANGED.set(changed);
     executor.spawn_ok(async move {
         let served = async {
             let conn = zbus::connection::Builder::session()?
@@ -89,8 +159,11 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool) {
         };
         match served.await {
             Ok(conn) => {
-                let _ = CONNECTION.set(conn);
+                let _ = CONNECTION.set(conn.clone());
                 debug!("Serving {NAME}");
+                if let Err(err) = announce(&conn, changes).await {
+                    warn!(?err, "Show desktop changes are no longer announced");
+                }
             }
             Err(err) => warn!(?err, "Failed to serve {NAME}; no overview requests"),
         }
