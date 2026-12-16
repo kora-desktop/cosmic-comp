@@ -622,6 +622,7 @@ impl Shell {
         if let Some(workspace) = self.space_for_mut(mapped) {
             raise_with_children(&mut workspace.floating_layer, mapped);
         }
+        self.end_aside_with(mapped);
     }
 }
 

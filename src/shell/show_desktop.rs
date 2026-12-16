@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use smithay::{output::Output, wayland::seat::WaylandFocus};
 
-use super::{SeatExt, Shell, focus::target::KeyboardFocusTarget, overview};
+use super::{CosmicMapped, SeatExt, Shell, focus::target::KeyboardFocusTarget, overview};
 use crate::{
     backend::render::animations::motion::cubic_bezier_cp,
     state::{Common, State},
@@ -216,6 +216,18 @@ impl Shell {
         self.asides = asides;
     }
 
+    /// A window came forward without the keyboard: its output's windows come back.
+    pub(super) fn end_aside_with(&mut self, mapped: &CosmicMapped) {
+        let output = self.workspaces().sets.iter().find_map(|(output, set)| {
+            let here = set.sticky_layer.mapped().any(|m| m == mapped)
+                || (set.workspaces.iter()).any(|w| w.mapped().any(|m| m == mapped));
+            here.then(|| output.clone())
+        });
+        if let Some(output) = output {
+            self.set_desktop_shown(&output, false);
+        }
+    }
+
     /// A window took focus: its output's windows come back.
     pub(super) fn end_aside_for(&mut self, target: &KeyboardFocusTarget, active: &Output) {
         let output = match target {
@@ -258,7 +270,8 @@ impl State {
         let changed = shell.set_desktop_shown(&output, shown);
         let back = shell
             .active_space(&output)
-            .filter(|_| changed && !shown)
+            // While locked the keyboard stays on the lock screen.
+            .filter(|_| changed && !shown && shell.session_lock.is_none())
             .and_then(|workspace| workspace.focus_stack.get(&seat).last().cloned());
         drop(shell);
         if changed {
