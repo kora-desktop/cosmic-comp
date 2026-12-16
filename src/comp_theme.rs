@@ -9,16 +9,18 @@
 //! active theme package (e.g., `icetron-theme-playtron`).
 
 use iced_core::{Background, Border, Color};
-use icetron_p::icetron_themes::ThemeInterface;
-use icetron_p::icetron_themes::color::mix_oklch;
+use icetron_p::icetron_themes::color::{mix_oklab, mix_oklch};
 use icetron_p::icetron_themes::dynamic::{DEFAULT_THEME_PAIR, DynamicTheme};
+use icetron_p::icetron_themes::{AppIdentityId, ThemeInterface};
 use icetron_p::utils::color::ws_slot_for;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tracing::info;
 
 const FRAME_FOCUS_WEIGHT: f32 = 0.60;
 const FRAME_RING_ALPHA: f32 = 0.30;
+/// How much of an app's tone its window header wears (design #433).
+const HEADER_TONE: f32 = 0.18;
 
 /// Compositor theme replacing `cosmic::Theme`.
 /// Wraps a `ThemeInterface` for design tokens and carries compositor-specific settings.
@@ -29,6 +31,8 @@ pub struct CompTheme {
     /// The compositor supplies the Halo outline; keep its widget's fill,
     /// layout and shadow, but do not rasterize a second static hairline.
     halo_chrome: Arc<dyn ThemeInterface>,
+    /// `theme` with each app's header surface, made when its first window is drawn.
+    header_tones: Arc<[OnceLock<DynamicTheme>; AppIdentityId::ALL.len()]>,
     /// Whether this is a dark color scheme.
     pub is_dark: bool,
     /// Active window highlight border thickness (pixels).
@@ -84,6 +88,7 @@ impl CompTheme {
         halo_chrome.window_border_color = Color::TRANSPARENT;
         Self {
             halo_chrome: Arc::new(halo_chrome),
+            header_tones: Arc::default(),
             motion: crate::backend::render::animations::motion::Motion::from_theme(&*theme),
             theme,
             is_dark,
@@ -175,6 +180,26 @@ impl CompTheme {
 
     pub(crate) fn halo_chrome_theme(&self) -> &dyn ThemeInterface {
         &*self.halo_chrome
+    }
+
+    /// The theme a window's header is drawn with: a first-party app's tone tints its
+    /// surface. A theme without the app hues, and any other window, keep the plain one.
+    pub(crate) fn header_theme(&self, app: Option<AppIdentityId>) -> &dyn ThemeInterface {
+        let tone = app
+            .filter(|_| self.theme.app_icon_tint_percentage().is_some())
+            .and_then(|app| Some((app, AppIdentityId::ALL.iter().position(|a| *a == app)?)));
+        let Some((app, index)) = tone else {
+            return &*self.theme;
+        };
+        self.header_tones[index].get_or_init(|| {
+            let mut toned = DynamicTheme::from_theme(&*self.theme);
+            toned.surface_2 = mix_oklab(
+                self.theme.surface_2(),
+                self.theme.app_tone(Some(app)),
+                HEADER_TONE,
+            );
+            toned
+        })
     }
 
     /// Neutral mid-gray color for backdrop/indicator effects.

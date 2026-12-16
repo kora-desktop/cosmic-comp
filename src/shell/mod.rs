@@ -117,6 +117,7 @@ pub mod notification_banners;
 pub mod overview;
 pub mod pip;
 mod seats;
+pub mod show_desktop;
 pub mod summon;
 pub mod window_motion;
 mod workspace;
@@ -867,6 +868,8 @@ pub struct Shell {
 
     /// Layer surfaces with active slide animations (visibility-protocol triggered).
     pub layer_slides: Vec<layer_slide::LayerSlide>,
+    /// Desktops whose windows Show desktop set aside.
+    asides: Vec<show_desktop::Aside>,
     /// Neighbours held at one size while a slide animates around them.
     pub slide_held: std::collections::HashSet<ObjectId>,
     /// The sliding panel's zone the held neighbours were arranged under.
@@ -3819,6 +3822,8 @@ impl Common {
             &self.xdg_activation_state,
             &mut self.workspace_state.update(),
         );
+        self.shell.write().settle_asides();
+        self.publish_desktop_shown();
         self.shell.read().update_suspended();
         self.popups.cleanup();
         // The transition is driven by the render clock and has no completion
@@ -5153,6 +5158,7 @@ impl Shell {
 
             // Layer slide animations (visibility-protocol triggered)
             layer_slides: Vec::new(),
+            asides: Vec::new(),
             slide_held: std::collections::HashSet::new(),
             slide_hold_ez: None,
 
@@ -6982,6 +6988,9 @@ impl Shell {
     }
 
     fn non_slide_animations_going(&self) -> bool {
+        if self.asides_animating() {
+            return true;
+        }
         if self.game_mode.active
             && self
                 .game_mode
@@ -8955,14 +8964,14 @@ impl Shell {
                 self.layer_opens
                     .iter()
                     .find(|o| o.surface_id == surface_id)
-                    .map(|o| o.pose())
+                    .map(|o| o.moving())
                     .or_else(|| {
                         self.pending_layer_opens
                             .contains_key(&surface_id)
-                            .then_some(layer_open::Pose {
+                            .then_some(layer_open::Moving::still(layer_open::Pose {
                                 alpha: 0.0,
                                 ..layer_open::Pose::REST
-                            })
+                            }))
                     })
             })
             .flatten();
@@ -8971,7 +8980,7 @@ impl Shell {
                 self.layer_closes
                     .iter()
                     .find(|c| c.surface_id == surface_id)
-                    .map(|c| c.pose())
+                    .map(|c| c.moving())
             })
             .flatten();
 
