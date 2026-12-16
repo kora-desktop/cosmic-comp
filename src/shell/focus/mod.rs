@@ -1,7 +1,5 @@
 use crate::{
-    shell::{
-        CosmicSurface, MinimizedWindow, SessionLock, Shell, Trigger, element::CosmicMapped,
-    },
+    shell::{CosmicSurface, MinimizedWindow, SessionLock, Shell, Trigger, element::CosmicMapped},
     state::{Common, State},
     utils::prelude::*,
     wayland::handlers::{xdg_shell::PopupGrabData, xwayland_keyboard_grab::XWaylandGrabSeatData},
