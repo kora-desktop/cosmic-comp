@@ -141,6 +141,27 @@ impl Pose {
     }
 }
 
+/// A pose and how fast each part of it changes, a second: what a reversal takes over.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Moving {
+    pub pose: Pose,
+    pub speed: Pose,
+}
+
+impl Moving {
+    pub const fn still(pose: Pose) -> Self {
+        Self {
+            pose,
+            speed: Pose {
+                alpha: 0.0,
+                x: 0.0,
+                y: 0.0,
+                scale: 0.0,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Kit {
     pub motion: LayerMotion,
@@ -171,6 +192,45 @@ impl Kit {
                 };
                 motion::cubic_bezier_cp(t, ease)
             }
+        }
+    }
+
+    /// Where `from` is `elapsed` after it set off for `to`. A spring keeps the speed `from` had,
+    /// so a surface that turns does so without a jolt; a tween has none to keep.
+    pub fn toward(&self, from: Moving, to: Pose, elapsed: Duration) -> Moving {
+        let MotionCurve::Spring(token) = self.motion.curve else {
+            return Moving::still(from.pose.toward(to, self.progress(elapsed)));
+        };
+        let [stiffness, damping, mass] = token.map(|value| value.max(f32::EPSILON));
+        let (progress, rate) = Spring::from_token(token).progress(elapsed.as_secs_f32());
+        // From rest the way left is 1 - progress. What a push of 1 a second adds is that curve's
+        // own rate over stiffness/mass, since both solve the same equation.
+        let gain = (stiffness * (1.0 - progress) - damping * rate) / mass;
+        let per = mass / stiffness;
+        let along = |from: f32, speed: f32, to: f32| {
+            (
+                to + (from - to) * (1.0 - progress) + speed * rate * per,
+                (to - from) * rate + speed * gain * per,
+            )
+        };
+        let (at, v) = (from.pose, from.speed);
+        let alpha = along(at.alpha, v.alpha, to.alpha);
+        let x = along(at.x, v.x, to.x);
+        let y = along(at.y, v.y, to.y);
+        let scale = along(at.scale, v.scale, to.scale);
+        Moving {
+            pose: Pose {
+                alpha: alpha.0.clamp(0.0, 1.0),
+                x: x.0,
+                y: y.0,
+                scale: scale.0,
+            },
+            speed: Pose {
+                alpha: alpha.1,
+                x: x.1,
+                y: y.1,
+                scale: scale.1,
+            },
         }
     }
 
@@ -251,7 +311,7 @@ pub struct LayerOpen {
     motion: motion::Motion,
     /// Which motion this surface asked for.
     style: Style,
-    from: Option<Pose>,
+    from: Option<Moving>,
 }
 
 impl LayerOpen {
@@ -279,7 +339,7 @@ impl LayerOpen {
         surface_id: ObjectId,
         motion: motion::Motion,
         style: Style,
-        from: Pose,
+        from: Moving,
     ) -> Self {
         Self {
             from: Some(from),
@@ -405,22 +465,30 @@ impl LayerOpen {
     }
 
     pub fn pose(&self) -> Pose {
-        let pose = match self.style {
-            Style::Kit(kit) => self
-                .from
-                .unwrap_or_else(|| kit.enter())
-                .toward(Pose::REST, kit.progress(self.elapsed())),
+        self.moving().pose
+    }
+
+    /// The current pose and its speed, for a reversal to carry on from.
+    pub fn moving(&self) -> Moving {
+        let moving = match self.style {
+            Style::Kit(kit) => {
+                let from = self.from.unwrap_or_else(|| Moving::still(kit.enter()));
+                kit.toward(from, Pose::REST, self.elapsed())
+            }
             _ => {
                 let (x, y) = self.translate_offset();
-                Pose {
+                Moving::still(Pose {
                     alpha: self.alpha(),
                     x: x as f32,
                     y: y as f32,
                     scale: self.scale(),
-                }
+                })
             }
         };
-        pose.still_if(self.motion.reduced)
+        Moving {
+            pose: moving.pose.still_if(self.motion.reduced),
+            ..moving
+        }
     }
 
     /// True while the animation is still running.
@@ -452,7 +520,7 @@ pub struct LayerClose {
     motion: motion::Motion,
     /// Which motion this surface asked for.
     style: Style,
-    from: Option<Pose>,
+    from: Option<Moving>,
 }
 
 impl LayerClose {
@@ -475,7 +543,7 @@ impl LayerClose {
         surface_id: ObjectId,
         motion: motion::Motion,
         style: Style,
-        from: Pose,
+        from: Moving,
     ) -> Self {
         Self {
             from: Some(from),
@@ -586,22 +654,30 @@ impl LayerClose {
     }
 
     pub fn pose(&self) -> Pose {
-        let pose = match self.style {
-            Style::Kit(kit) => self
-                .from
-                .unwrap_or(Pose::REST)
-                .toward(kit.exit(), kit.progress(self.start.elapsed())),
+        self.moving().pose
+    }
+
+    /// The current pose and its speed, for a reversal to carry on from.
+    pub fn moving(&self) -> Moving {
+        let moving = match self.style {
+            Style::Kit(kit) => {
+                let from = self.from.unwrap_or_else(|| Moving::still(Pose::REST));
+                kit.toward(from, kit.exit(), self.start.elapsed())
+            }
             _ => {
                 let (x, y) = self.translate_offset();
-                Pose {
+                Moving::still(Pose {
                     alpha: self.alpha(),
                     x: x as f32,
                     y: y as f32,
                     scale: self.scale(),
-                }
+                })
             }
         };
-        pose.still_if(self.motion.reduced)
+        Moving {
+            pose: moving.pose.still_if(self.motion.reduced),
+            ..moving
+        }
     }
 
     /// True while the animation is still running.
@@ -782,12 +858,49 @@ mod tests {
         let motion = kit_motion();
         let style = Style::for_role(Role::Launcher, &motion);
         let open = LayerOpen::styled_backdated(ObjectId::null(), 40, motion, style);
-        let reached = open.pose();
+        let reached = open.moving();
         let close = LayerClose::styled_from(ObjectId::null(), motion, style, reached);
         let start = close.pose();
-        assert!((start.y - reached.y).abs() < 0.05 && (start.alpha - reached.alpha).abs() < 1e-2);
-        let reopen = LayerOpen::styled_from(ObjectId::null(), motion, style, start);
+        assert!((start.y - reached.pose.y).abs() < 0.05
+            && (start.alpha - reached.pose.alpha).abs() < 1e-2);
+        let reopen = LayerOpen::styled_from(ObjectId::null(), motion, style, close.moving());
         assert!((reopen.pose().scale - start.scale).abs() < 1e-3);
+    }
+
+    /// Opened, closed, opened and closed again before any of it is done, 120 frames a second: the
+    /// spring's pull is all that may change a step, so no turn starts again from rest.
+    #[test]
+    fn a_turn_keeps_its_speed() {
+        let motion = kit_motion();
+        let Style::Kit(kit) = Style::for_role(Role::Panel, &motion) else {
+            panic!("a panel moves on the kit");
+        };
+        let frame = |n: u32| Duration::from_secs(1) * n / 120;
+        let mut at = Moving::still(kit.enter());
+        let mut poses = vec![at.pose];
+        for (to, frames) in [
+            (Pose::REST, 9),
+            (kit.exit(), 5),
+            (Pose::REST, 8),
+            (kit.exit(), 90),
+        ] {
+            let from = at;
+            for n in 1..=frames {
+                at = kit.toward(from, to, frame(n));
+                poses.push(at.pose);
+            }
+        }
+        let steps: Vec<f32> = poses.windows(2).map(|p| p[1].y - p[0].y).collect();
+        let fastest = steps.iter().fold(0.0_f32, |most, step| most.max(step.abs()));
+        // 8 px of way at 400, and 32 for the speed, over a frame squared.
+        let most = (400.0 * 8.0 + 32.0 * fastest * 120.0) / (120.0 * 120.0) * 1.1;
+        for (n, pair) in steps.windows(2).enumerate() {
+            let change = (pair[1] - pair[0]).abs();
+            assert!(change <= most, "frame {n}: {change} over {most}");
+        }
+        let last = poses[poses.len() - 1];
+        assert!(last.alpha < 1e-3 && (last.y - 6.0).abs() < 0.05, "{last:?}");
+        assert!(poses.iter().all(|pose| (0.0..=1.0).contains(&pose.alpha)));
     }
 
     #[test]
