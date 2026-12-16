@@ -98,6 +98,7 @@ pub mod capture_hold;
 mod desktop_menu;
 pub mod dnd_hover;
 mod escape;
+mod fingers;
 pub mod gestures;
 mod output_bounds;
 pub mod session_lock;
@@ -2012,7 +2013,8 @@ impl State {
                         Shell::set_focus(self, Some(&target), &seat, Some(serial), false);
                     }
 
-                    touch.down(
+                    fingers::down(
+                        &seat,
                         self,
                         under,
                         &DownEvent {
@@ -2068,7 +2070,8 @@ impl State {
                         self.backend.schedule_render(&output);
                         return;
                     }
-                    touch.motion(
+                    fingers::motion(
+                        &seat,
                         self,
                         under,
                         &TouchMotionEvent {
@@ -2101,8 +2104,8 @@ impl State {
                         }
                     }
                     let serial = SERIAL_COUNTER.next_serial();
-                    let touch = seat.get_touch().unwrap();
-                    touch.up(
+                    fingers::up(
+                        &seat,
                         self,
                         &UpEvent {
                             slot: event.slot(),
