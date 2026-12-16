@@ -152,7 +152,8 @@ session each, then types, clicks and types again. It fails unless the lock scree
 and nothing else gets any, and the window that had the keyboard has it again after unlocking. It
 also opens the overview, an input method and a new window once locked. It then ends the lock
 screen without unlocking, starts one that never draws, and plugs in an output (`wlr-randr`): each
-must show one plain colour and pass nothing on. Touch and pen are not
+must show one plain colour and pass nothing on. The lock shortcut must then raise a lock screen,
+and only then. Last, a lock screen must get the new size when its output is scaled or turned. Touch and pen are not
 covered: Xvfb has neither. Inside a Kora workspace, pass a stand-in registry in `CC_BUS_SERVICE`.
 
 ## Display grants

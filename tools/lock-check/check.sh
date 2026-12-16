@@ -61,6 +61,15 @@ plain() {
 outputs() {
 	XDG_RUNTIME_DIR=$(cat "$CC_STATE/runtime") WAYLAND_DISPLAY=$(cat "$CC_STATE/socket") wlr-randr "$@"
 }
+# raises N: the lock shortcut has started N lock screens.
+raises() {
+	local n
+	for _ in $(seq 20); do
+		n=$(grep -c raised "$CC_STATE/comp.log")
+		[ "$n" = "$1" ] && return 0; sleep 0.1
+	done
+	bad "the lock shortcut started $n lock screens, not $1"
+}
 # One session whose lock screen dies or never draws, or where an output without one is plugged in.
 run_uncovered() {
 	local name=$1 ok=1 window= lock= mark heard
@@ -70,9 +79,20 @@ run_uncovered() {
 	"$hl" up >/dev/null || { bad "no session"; return; }
 	start window window
 	saw "$window" "focus true" || bad "the window never had the keyboard"
+	local actions=$CC_STATE/home/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1
+	mkdir -p "$actions"
+	echo "{ LockScreen: \"echo raised; exec $bin lock\" }" >"$actions/system_actions"
 	sleep 0.8
 	mark=$(wc -l <"$window")
 	case $name in
+	resized) start lock lock; saw "$lock" "size 1280x800" || bad "the lock screen got no size"
+		outputs --output WINIT-0 --scale 2; saw "$lock" "size 640x400" || bad "no new size for a scale"
+		outputs --output WINIT-0 --transform 90; saw "$lock" "size 400x640" || bad "no new size for a rotation"
+		sleep 0.4; "$hl" shot "$CC_STATE/resized.png"
+		xdo key super+Escape; sleep 0.5; raises 0
+		"$hl" down >/dev/null 2>&1
+		[ "$ok" = 0 ] || echo "ok   $name"
+		return ;;
 	killed) start lock lock; saw "$lock" locked || bad "the session never locked"
 		sleep 0.6; xdo key Delete; saw "$lock" died || bad "the lock screen never died" ;;
 	silent) start lock lock silent; sleep 1.5 ;;
@@ -86,14 +106,21 @@ run_uncovered() {
 	sleep 0.3
 	heard=$(tail -n +$((mark + 1)) "$window" | grep -E "key|button|focus true" | xargs)
 	[ -z "$heard" ] || bad "the window got: $heard"
-	if [ "$name" = killed ]; then
-		start lock lock
-		saw "$lock" locked || bad "no other lock screen could take over"
-		sleep 0.4; xdo key c
-		saw "$lock" "key $C" || bad "the new lock screen got no keys"
-		xdo key Escape
-		saw "$lock" unlocked || bad "the session never unlocked"
-		sleep 0.3; xdo key z
+	if [ "$name" != plugged ]; then
+		xdo key super+t super+shift+Escape super+Escape
+		# One that never draws is given five seconds.
+		if [ "$name" = silent ]; then
+			sleep 0.5; raises 0
+			sleep 4; xdo key super+Escape
+		fi
+		raises 1
+		sleep 1.5
+		plain "the new lock screen" "${at[@]}"
+		"$hl" shot "$CC_STATE/raised.png"
+		xdo key super+Escape; sleep 0.5; raises 1
+		heard=$(tail -n +$((mark + 1)) "$window" | grep -E "key|button|focus true" | xargs)
+		[ -z "$heard" ] || bad "the window got: $heard"
+		xdo key Escape; sleep 0.8; xdo key z
 		saw "$window" "key $Z" || bad "the window did not get the keyboard back"
 	fi
 	"$hl" down >/dev/null 2>&1
@@ -144,8 +171,8 @@ run() {
 
 cases=("$@")
 [ $# -gt 0 ] || cases=(plain header commands window_menu move resize overview popup drag
-	input_method locked_overview locked_input_method locked_new_window killed silent plugged)
+	input_method locked_overview locked_input_method locked_new_window killed silent plugged resized)
 for one in "${cases[@]}"; do
-	case $one in killed | silent | plugged) run_uncovered "$one" ;; *) run "$one" ;; esac
+	case $one in killed | silent | plugged | resized) run_uncovered "$one" ;; *) run "$one" ;; esac
 done
 exit $fail

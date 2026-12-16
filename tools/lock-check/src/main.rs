@@ -4,7 +4,7 @@
 //! a drag on the next move (`drag up`, then `drag cancelled` or `drag dropped`).
 //!
 //! `lock-check lock`: locks the session, draws a lock screen on every output, and prints
-//! `locked` and what reaches it. Esc unlocks it, Delete ends it
+//! `locked`, each `size WxH` it is given and what reaches it. Esc unlocks it, Delete ends it
 //! without unlocking. `lock-check lock silent` draws nothing.
 //!
 //! `lock-check ime`: an input method that takes the whole keyboard, as one does while it is
@@ -462,6 +462,7 @@ impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, usize> for A
         } = event
         {
             lock.ack_configure(serial);
+            say(format_args!("size {width}x{height}"));
             let surface = app.lock_surfaces[*index].clone();
             app.draw(&surface, (width, height), LOCK);
         }

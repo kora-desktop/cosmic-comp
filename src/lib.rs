@@ -713,6 +713,9 @@ fn refresh(state: &mut State) {
     }
 
     state.common.refresh();
+    if let Some(session_lock) = state.common.shell.write().session_lock.as_mut() {
+        session_lock.refresh();
+    }
     state::Common::refresh_focus(state);
     state.end_capture_hold_if_ready(false);
     state.refresh_game_mode_state();

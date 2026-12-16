@@ -971,7 +971,12 @@ pub struct SessionLock {
     pub surfaces: HashMap<Output, LockSurface>,
     /// Outputs that still show the desktop, for the lock screen to fade in over.
     pub opening: Vec<Output>,
+    /// Since when no output has a lock screen drawn on it.
+    pub blank_since: Option<Instant>,
 }
+
+/// A lock screen that has drawn nothing for this long is taken for hung.
+const LOCK_SCREEN_HUNG: Duration = Duration::from_secs(5);
 
 /// What an output shows while the session is locked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -982,15 +987,39 @@ pub enum LockCover {
 }
 
 impl SessionLock {
+    fn drawn(surface: &LockSurface) -> bool {
+        smithay::backend::renderer::utils::with_renderer_surface_state(
+            surface.wl_surface(),
+            |state| state.buffer().is_some(),
+        )
+        .unwrap_or(false)
+    }
+
     pub fn cover(&self, output: &Output, fading_in: bool) -> LockCover {
-        let drawn = self.surfaces.get(output).is_some_and(|surface| {
-            smithay::backend::renderer::utils::with_renderer_surface_state(
-                surface.wl_surface(),
-                |state| state.buffer().is_some(),
-            )
-            .unwrap_or(false)
-        });
+        let drawn = self.surfaces.get(output).is_some_and(Self::drawn);
         lock_cover(drawn, fading_in, self.opening.contains(output))
+    }
+
+    /// Gives each lock screen the size its output has now, and notes when none is drawn.
+    pub fn refresh(&mut self) {
+        for (output, surface) in self.surfaces.iter().filter(|(_, s)| s.alive()) {
+            surface.with_pending_state(|state| {
+                let size = output.geometry().size;
+                state.size = Some(Size::from((size.w as u32, size.h as u32)));
+            });
+            // Sends nothing when the size is the same.
+            surface.send_configure();
+        }
+        if self.surfaces.values().any(Self::drawn) {
+            self.blank_since = None;
+        } else {
+            self.blank_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    pub fn is_hung(&self) -> bool {
+        self.blank_since
+            .is_some_and(|since| since.elapsed() >= LOCK_SCREEN_HUNG)
     }
 }
 
