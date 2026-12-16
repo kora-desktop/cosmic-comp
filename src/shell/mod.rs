@@ -8902,14 +8902,14 @@ impl Shell {
                 self.layer_opens
                     .iter()
                     .find(|o| o.surface_id == surface_id)
-                    .map(|o| o.pose())
+                    .map(|o| o.moving())
                     .or_else(|| {
                         self.pending_layer_opens
                             .contains_key(&surface_id)
-                            .then_some(layer_open::Pose {
+                            .then_some(layer_open::Moving::still(layer_open::Pose {
                                 alpha: 0.0,
                                 ..layer_open::Pose::REST
-                            })
+                            }))
                     })
             })
             .flatten();
@@ -8918,7 +8918,7 @@ impl Shell {
                 self.layer_closes
                     .iter()
                     .find(|c| c.surface_id == surface_id)
-                    .map(|c| c.pose())
+                    .map(|c| c.moving())
             })
             .flatten();
 
