@@ -303,6 +303,14 @@ impl SpeechToText {
         }
     }
 
+    /// Calls off a hold, or a press waiting to be one: the session locked.
+    pub fn cancel(&mut self) {
+        self.waiting = None;
+        if let Some(session) = self.hold.as_ref().map(|hold| hold.session) {
+            self.end(Hold::Cancelled(session));
+        }
+    }
+
     fn end(&mut self, hold: Hold) {
         self.send(hold);
         self.hold = None;

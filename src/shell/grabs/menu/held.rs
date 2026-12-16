@@ -235,4 +235,47 @@ mod tests {
         );
         assert!(!*window.1.lock().unwrap(), "the window saw Ctrl come up");
     }
+
+    /// A grab that ignores focus changes kept the keys typed on the lock screen.
+    #[test]
+    fn the_lock_screen_gets_the_keys_typed_with_a_palette_open() {
+        let mut seats = SeatState::new();
+        let mut seat = seats.new_seat("test");
+        let mut compositor = Compositor { seats };
+        let keyboard = seat
+            .add_keyboard(XkbConfig::default(), 600, 25)
+            .expect("a keymap");
+        let (window, lock) = (Window::default(), Window::default());
+        keyboard.set_focus(
+            &mut compositor,
+            Some(window.clone()),
+            SERIAL_COUNTER.next_serial(),
+        );
+        let start = GrabStartData {
+            focus: keyboard.current_focus(),
+        };
+        let held = HeldByWindow::new(Some(&keyboard));
+        keyboard.set_grab(
+            &mut compositor,
+            Palette { held, start },
+            SERIAL_COUNTER.next_serial(),
+        );
+        assert!(crate::input::session_lock::is_held(&seat));
+
+        crate::input::session_lock::end_grabs(&seat, &mut compositor);
+        keyboard.set_focus(
+            &mut compositor,
+            Some(lock.clone()),
+            SERIAL_COUNTER.next_serial(),
+        );
+        key(&mut compositor, &keyboard, A, KeyState::Pressed);
+        key(&mut compositor, &keyboard, A, KeyState::Released);
+
+        assert!(!crate::input::session_lock::is_held(&seat));
+        assert_eq!(
+            *lock.0.lock().unwrap(),
+            [(A, KeyState::Pressed), (A, KeyState::Released)]
+        );
+        assert!(window.0.lock().unwrap().is_empty());
+    }
 }

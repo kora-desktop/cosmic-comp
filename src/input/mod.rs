@@ -100,6 +100,7 @@ pub mod dnd_hover;
 mod escape;
 pub mod gestures;
 mod output_bounds;
+pub mod session_lock;
 
 /// Width of the invisible edge grab zone for the `agentos-chat-panel` side panel
 /// (logical px): a left press within this distance of the panel's inner edge starts a
@@ -343,6 +344,9 @@ impl State {
         ) {
             self.common.last_input = std::time::Instant::now();
         }
+        if self.is_locked() {
+            self.keep_input_on_lock();
+        }
 
         use smithay::backend::input::Event;
         match event {
@@ -467,10 +471,7 @@ impl State {
                                 if (matches!(result, FilterResult::Forward)
                                     && !seat.get_keyboard().unwrap().is_grabbed()
                                     && !shortcuts_inhibited
-                                    && !matches!(
-                                        current_focus,
-                                        Some(KeyboardFocusTarget::LockSurface(_))
-                                    ))
+                                    && !data.is_locked())
                                 // we don't want to accidentally leave any keys pressed
                                 // and do more filtering in `xwayland_notify_key_event`
                                 // for released keys
@@ -1108,6 +1109,11 @@ impl State {
                 let serial = SERIAL_COUNTER.next_serial();
                 let button = event.button_code();
 
+                if self.is_locked() {
+                    self.locked_button(&seat, button, event.state(), serial, event.time());
+                    return;
+                }
+
                 // The overview takes every press on its output.
                 if event.state() == ButtonState::Pressed
                     && self.overview_press(&seat, button, serial)
@@ -1488,10 +1494,7 @@ impl State {
                     std::mem::drop(shell);
                 };
 
-                if pass_event
-                    && !matches!(current_focus, Some(KeyboardFocusTarget::LockSurface(_)))
-                    && !shortcuts_inhibited
-                {
+                if pass_event && !shortcuts_inhibited {
                     self.common.xwayland_notify_pointer_button_event(
                         button,
                         event.state(),
@@ -2179,6 +2182,7 @@ impl State {
                     let tool = tablet_seat.get_tool(&event.tool());
 
                     if let Some(tool) = tool {
+                        self.keep_tool_on_lock(&tool, event.time());
                         let frame = tool::AxisFrame {
                             pressure: event.pressure_has_changed().then(|| event.pressure()),
                             distance: event.distance_has_changed().then(|| event.distance()),
@@ -2305,6 +2309,7 @@ impl State {
                     self.common.idle_notifier_state.notify_activity(&seat);
                     notify_cursor_activity(self, &seat);
                     if let Some(tool) = seat.tablet_seat().get_tool(&event.tool()) {
+                        self.keep_tool_on_lock(&tool, event.time());
                         let serial = SERIAL_COUNTER.next_serial();
                         match event.tip_state() {
                             TabletToolTipState::Down => {
@@ -2343,6 +2348,7 @@ impl State {
                     self.common.idle_notifier_state.notify_activity(&seat);
                     notify_cursor_activity(self, &seat);
                     if let Some(tool) = seat.tablet_seat().get_tool(&event.tool()) {
+                        self.keep_tool_on_lock(&tool, event.time());
                         tool.button(
                             self,
                             &tool::ButtonEvent {
@@ -3287,6 +3293,9 @@ impl State {
         shell: &Shell,
         seat: &Seat<State>,
     ) -> Option<KeyboardFocusTarget> {
+        if let Some(lock) = &shell.session_lock {
+            return lock.surfaces.get(output).cloned().map(Into::into);
+        }
         let (previous_workspace, workspace) = shell.workspaces().shown(output)?;
         let (previous_idx, idx) = shell.workspaces().shown_num(output);
         let previous_workspace = previous_workspace
@@ -3308,11 +3317,8 @@ impl State {
             |stage| {
                 match stage {
                     Stage::ZoomUI => {}
-                    Stage::SessionLock(lock_surface) => {
-                        return ControlFlow::Break(Ok(lock_surface
-                            .cloned()
-                            .map(KeyboardFocusTarget::LockSurface)));
-                    }
+                    // Answered above.
+                    Stage::SessionLock(_) => return ControlFlow::Break(Ok(None)),
                     Stage::LayerPopup {
                         layer,
                         popup,
@@ -3493,6 +3499,25 @@ impl State {
         if crate::backend::kms::handoff_active() {
             return None;
         }
+        // Also before the lock screen has drawn, with the desktop still in view.
+        if let Some(lock) = &shell.session_lock {
+            let zoom = shell
+                .zoom_state()
+                .and_then(|zoom| zoom.surface_under(output, global_pos));
+            return zoom.or_else(|| {
+                let (surface, loc) = under_from_surface_tree(
+                    lock.surfaces.get(output)?.wl_surface(),
+                    global_pos.as_logical(),
+                    output.geometry().loc.as_logical(),
+                    WindowSurfaceType::ALL,
+                )?;
+                let toplevel = None;
+                Some((
+                    PointerFocusTarget::WlSurface { surface, toplevel },
+                    loc.as_global().to_f64(),
+                ))
+            });
+        }
         // The overview covers its output and answers the pointer itself: nothing it
         // hides may hover or set the cursor.
         if crate::shell::overview::is_shown(output) {
@@ -3513,7 +3538,6 @@ impl State {
         };
 
         let relative_pos = global_pos.to_local(output);
-        let output_geo = output.geometry();
         let overview = shell.overview_mode().0;
         let seat = shell.seats.last_active();
 
@@ -3533,27 +3557,8 @@ impl State {
                             return ControlFlow::Break(Ok(Some((target, loc))));
                         }
                     }
-                    Stage::SessionLock(lock_surface) => {
-                        return ControlFlow::Break(Ok(lock_surface.and_then(|surface| {
-                            let location = output_geo.loc;
-                            if let Some((surface, surface_loc)) = under_from_surface_tree(
-                                surface.wl_surface(),
-                                global_pos.as_logical(),
-                                location.as_logical(),
-                                WindowSurfaceType::ALL,
-                            ) {
-                                Some((
-                                    PointerFocusTarget::WlSurface {
-                                        surface,
-                                        toplevel: None,
-                                    },
-                                    surface_loc.as_global().to_f64(),
-                                ))
-                            } else {
-                                None
-                            }
-                        })));
-                    }
+                    // Answered above.
+                    Stage::SessionLock(_) => return ControlFlow::Break(Ok(None)),
                     Stage::LayerPopup {
                         popup, location, ..
                     } => {
