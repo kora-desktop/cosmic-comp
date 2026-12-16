@@ -3,7 +3,6 @@
 use crate::{
     shell::SessionLock,
     state::{Common, State},
-    utils::prelude::*,
 };
 use smithay::{
     output::Output,
