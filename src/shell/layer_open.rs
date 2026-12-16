@@ -166,7 +166,12 @@ impl Moving {
 pub struct Kit {
     pub motion: LayerMotion,
     pub duration: Duration,
+    /// How many times as fast as it came the surface leaves, on the same curve.
+    leaves: f32,
 }
+
+/// A panel that was dismissed should be out of the way sooner than it came.
+const PANEL_LEAVES: f32 = 1.5;
 
 impl Kit {
     pub fn new(motion: LayerMotion) -> Self {
@@ -176,7 +181,27 @@ impl Kit {
             }
             MotionCurve::Tween { ms, .. } => motion::ms(ms),
         };
-        Self { motion, duration }
+        Self {
+            motion,
+            duration,
+            leaves: 1.0,
+        }
+    }
+
+    /// The motion for going away.
+    fn leaving(self) -> Self {
+        let MotionCurve::Spring([stiffness, damping, mass]) = self.motion.curve else {
+            return self;
+        };
+        let pace = self.leaves;
+        let curve = MotionCurve::Spring([stiffness * pace * pace, damping * pace, mass]);
+        Self {
+            leaves: pace,
+            ..Self::new(LayerMotion {
+                curve,
+                ..self.motion
+            })
+        }
     }
 
     pub fn progress(&self, elapsed: Duration) -> f32 {
@@ -263,8 +288,25 @@ pub enum Style {
 
 impl Style {
     pub fn for_role(role: Role, motion: &motion::Motion) -> Self {
+        let leaves = if role == Role::Panel {
+            PANEL_LEAVES
+        } else {
+            1.0
+        };
         role.motion(&motion.surfaces)
-            .map_or(Style::FadeRise, |m| Style::Kit(Kit::new(m)))
+            .map_or(Style::FadeRise, |motion| {
+                Style::Kit(Kit {
+                    leaves,
+                    ..Kit::new(motion)
+                })
+            })
+    }
+
+    fn leaving(self) -> Self {
+        match self {
+            Style::Kit(kit) => Style::Kit(kit.leaving()),
+            style => style,
+        }
     }
 }
 
@@ -534,7 +576,7 @@ impl LayerClose {
             surface_id,
             start: Instant::now(),
             motion,
-            style,
+            style: style.leaving(),
             from: None,
         }
     }
@@ -586,7 +628,7 @@ impl LayerClose {
             surface_id,
             start,
             motion,
-            style,
+            style: style.leaving(),
             from: None,
         }
     }
@@ -854,6 +896,20 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_leaves_sooner_than_it_came() {
+        let motion = kit_motion();
+        let style = Style::for_role(Role::Panel, &motion);
+        let at = |ms| {
+            let open = LayerOpen::styled_backdated(ObjectId::null(), ms, motion, style);
+            let close = LayerClose::styled_backdated(ObjectId::null(), ms, motion, style);
+            (open.pose().alpha, 1.0 - close.pose().alpha)
+        };
+        // The same curve, reached in two thirds of the time.
+        assert!((at(120).0 - at(80).1).abs() < 1e-2);
+        assert!(at(140).1 > 0.98, "gone before its surface is taken away");
+    }
+
+    #[test]
     fn a_reversal_starts_from_the_current_pose() {
         let motion = kit_motion();
         let style = Style::for_role(Role::Launcher, &motion);
@@ -888,6 +944,7 @@ mod tests {
         ] {
             let from = at;
             for n in 1..=frames {
+                let kit = if to == Pose::REST { kit } else { kit.leaving() };
                 at = kit.toward(from, to, frame(n));
                 poses.push(at.pose);
             }
@@ -896,8 +953,9 @@ mod tests {
         let fastest = steps
             .iter()
             .fold(0.0_f32, |most, step| most.max(step.abs()));
-        // 8 px of way at 400, and 32 for the speed, over a frame squared.
-        let most = (400.0 * 8.0 + 32.0 * fastest * 120.0) / (120.0 * 120.0) * 1.1;
+        // 8 px of way at 400, and 32 for the speed, over a frame squared; a close is quicker.
+        let pull = 400.0 * 8.0 * PANEL_LEAVES * PANEL_LEAVES;
+        let most = (pull + 32.0 * PANEL_LEAVES * fastest * 120.0) / (120.0 * 120.0) * 1.1;
         for (n, pair) in steps.windows(2).enumerate() {
             let change = (pair[1] - pair[0]).abs();
             assert!(change <= most, "frame {n}: {change} over {most}");
