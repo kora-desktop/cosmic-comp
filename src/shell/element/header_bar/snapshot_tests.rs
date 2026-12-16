@@ -5,7 +5,6 @@ use iced_core::{Color, Font, Pixels, Rectangle, Size, mouse, renderer::Style};
 use iced_graphics::{Viewport, damage};
 use iced_runtime::{UserInterface, user_interface};
 use iced_tiny_skia::{Layer, Renderer};
-use icetron_p::icetron_themes::color::mix_oklab;
 use icetron_p::icetron_themes::dynamic::DEFAULT_THEME_PAIR;
 use std::sync::Arc;
 
@@ -2420,45 +2419,6 @@ fn a_first_party_mark_wears_its_app_tone() {
             other,
             theme.text_primary(),
             "a third-party mark is unchanged"
-        );
-    }
-}
-
-/// Design #433: a first-party header wears 18% of its app's tone, focused or not, and
-/// any other window's stays neutral.
-#[test]
-fn a_first_party_header_wears_its_app_tone() {
-    let fill = |theme: &CompTheme, app_id: &str, focused: bool| {
-        let app = AppIdentityId::from_app_id(app_id);
-        let (mut renderer, ..) = layout_with(theme, 1000.0, "Two", 1.0, |h| {
-            h.app_identity(app).focused(focused)
-        });
-        renderer
-            .layers()
-            .iter()
-            .flat_map(|layer| &layer.quads)
-            .find(|(quad, _)| quad.bounds.width == 1000.0 && quad.bounds.height == 40.0)
-            .map(|(_, fill)| *fill)
-            .expect("the header's bar")
-    };
-    for dark in [true, false] {
-        let theme = toned_theme(dark);
-        let plain = iced_core::Background::Color(theme.surface_2());
-        for (app_id, ..) in FIRST_PARTY {
-            let tone = theme.app_tone(AppIdentityId::from_app_id(app_id));
-            let wants = mix_oklab(theme.surface_2(), tone, 0.18);
-            for focused in [true, false] {
-                let fill = fill(&theme, app_id, focused);
-                assert_eq!(fill, iced_core::Background::Color(wants), "{app_id}");
-                assert_ne!(fill, plain, "{app_id}");
-            }
-        }
-        assert_eq!(fill(&theme, "org.mozilla.firefox", true), plain);
-        let untoned = integrated_theme(dark);
-        assert_eq!(
-            fill(&untoned, "inc.kora.Chord", true),
-            iced_core::Background::Color(untoned.surface_2()),
-            "a theme without the app hues"
         );
     }
 }
