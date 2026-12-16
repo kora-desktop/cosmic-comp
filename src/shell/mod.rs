@@ -987,7 +987,7 @@ pub enum LockCover {
 }
 
 impl SessionLock {
-    fn drawn(surface: &LockSurface) -> bool {
+    pub fn drawn(surface: &LockSurface) -> bool {
         smithay::backend::renderer::utils::with_renderer_surface_state(
             surface.wl_surface(),
             |state| state.buffer().is_some(),

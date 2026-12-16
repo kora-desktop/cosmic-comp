@@ -127,6 +127,39 @@ run_uncovered() {
 	[ "$ok" = 0 ] || echo "ok   $name"
 }
 
+# A lock screen that is slow to draw hears no key before it has drawn, so a lock screen that
+# never draws can be replaced with nothing typed into it, and one that has drawn is kept.
+run_late() {
+	local name=$1 ok=1 window= lock= mark heard
+	export CC_STATE=$root/$name
+	"$hl" up >/dev/null || { bad "no session"; return; }
+	start window window
+	saw "$window" "focus true" || bad "the window never had the keyboard"
+	local actions=$CC_STATE/home/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1
+	mkdir -p "$actions"
+	echo "{ LockScreen: \"echo raised; exec $bin lock\" }" >"$actions/system_actions"
+	sleep 0.8
+	mark=$(wc -l <"$window")
+	start lock lock late
+	saw "$lock" locked || bad "the session never locked"
+	sleep 0.3; xdo key a
+	saw "$lock" drew || bad "the lock screen never drew"
+	! grep -qx "key $A" "$lock" || bad "the lock screen heard a key before it drew"
+	sleep 0.3; xdo key b
+	saw "$lock" "key $B" || bad "the lock screen got no key after it drew"
+	sleep 3.5; xdo key super+Escape; sleep 0.5; raises 0
+	xdo key c
+	saw "$lock" "key $C" || bad "the lock screen lost the keyboard"
+	heard=$(tail -n +$((mark + 1)) "$window" | grep -E "key|button|focus true" | xargs)
+	[ -z "$heard" ] || bad "the window got: $heard"
+	xdo key Escape
+	saw "$lock" unlocked || bad "the session never unlocked"
+	sleep 0.3; xdo key z
+	saw "$window" "key $Z" || bad "the window did not get the keyboard back"
+	"$hl" down >/dev/null 2>&1
+	[ "$ok" = 0 ] || echo "ok   $name"
+}
+
 run() {
 	local name=$1 ok=1 window= lock= ime= other= mark
 	export CC_STATE=$root/$name
@@ -171,8 +204,13 @@ run() {
 
 cases=("$@")
 [ $# -gt 0 ] || cases=(plain header commands window_menu move resize overview popup drag
-	input_method locked_overview locked_input_method locked_new_window killed silent plugged resized)
+	input_method locked_overview locked_input_method locked_new_window killed silent plugged resized
+	late)
 for one in "${cases[@]}"; do
-	case $one in killed | silent | plugged | resized) run_uncovered "$one" ;; *) run "$one" ;; esac
+	case $one in
+	killed | silent | plugged | resized) run_uncovered "$one" ;;
+	late) run_late "$one" ;;
+	*) run "$one" ;;
+	esac
 done
 exit $fail

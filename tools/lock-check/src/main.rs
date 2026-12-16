@@ -5,7 +5,8 @@
 //!
 //! `lock-check lock`: locks the session, draws a lock screen on every output, and prints
 //! `locked`, each `size WxH` it is given and what reaches it. Esc unlocks it, Delete ends it
-//! without unlocking. `lock-check lock silent` draws nothing.
+//! without unlocking. `lock-check lock silent` draws nothing; `lock-check lock late` draws two
+//! seconds after it starts, and prints `drew`.
 //!
 //! `lock-check ime`: an input method that takes the whole keyboard, as one does while it is
 //! active; prints `key CODE` for what it gets.
@@ -71,6 +72,8 @@ struct App {
     on_menu: bool,
     lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
     lock_surfaces: Vec<wl_surface::WlSurface>,
+    /// `lock late`: the lock surfaces still to draw, with their size.
+    late: Option<Vec<(usize, (u32, u32))>>,
     drawn: bool,
     done: bool,
     // The pools' files stay open until the compositor has their fds.
@@ -212,6 +215,7 @@ fn main() {
         on_menu: false,
         lock: None,
         lock_surfaces: Vec::new(),
+        late: (args[..] == ["lock", "late"]).then(Vec::new),
         drawn: false,
         done: false,
         files: Vec::new(),
@@ -226,11 +230,23 @@ fn main() {
                 .grab_keyboard(&qh, ());
             say("ime up");
         }
-        _ => panic!("usage: lock-check window [popup|drag] | lock [silent] | ime"),
+        _ => panic!("usage: lock-check window [popup|drag] | lock [silent|late] | ime"),
     }
     if args[0] != "ime" {
         app.seat.get_keyboard(&qh, ());
         app.seat.get_pointer(&qh, ());
+    }
+    let born = std::time::Instant::now();
+    while app.late.is_some() && !app.done {
+        queue.roundtrip(&mut app).expect("roundtrip");
+        if born.elapsed() >= std::time::Duration::from_secs(2) {
+            for (index, size) in app.late.take().unwrap_or_default() {
+                let surface = app.lock_surfaces[index].clone();
+                app.draw(&surface, size, LOCK);
+            }
+            say("drew");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     while !app.done {
         queue.blocking_dispatch(&mut app).expect("dispatch");
@@ -463,6 +479,10 @@ impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, usize> for A
         {
             lock.ack_configure(serial);
             say(format_args!("size {width}x{height}"));
+            if let Some(late) = app.late.as_mut() {
+                late.push((*index, (width, height)));
+                return;
+            }
             let surface = app.lock_surfaces[*index].clone();
             app.draw(&surface, (width, height), LOCK);
         }
