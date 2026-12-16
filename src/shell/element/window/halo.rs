@@ -141,6 +141,8 @@ pub(super) fn perform_action(
         return;
     }
     match message {
+        // The window opens this menu itself, at its button.
+        Message::Capture => {}
         Message::Screenshot => crate::utils::screenshot::screenshot_window(state, surface),
         Message::Record => crate::utils::recording::toggle(state, surface),
         Message::NewWindow => {
@@ -459,6 +461,110 @@ fn move_and_follow(
     }
 }
 
+/// Where a widget was laid out in its header, read off the tree by id.
+struct BoundsOf {
+    id: iced_core::widget::Id,
+    found: std::sync::Arc<std::sync::Mutex<Option<iced_core::Rectangle>>>,
+}
+
+impl iced_core::widget::Operation<()> for BoundsOf {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced_core::widget::Operation<()>)) {
+        operate(self);
+    }
+
+    fn container(&mut self, id: Option<&iced_core::widget::Id>, bounds: iced_core::Rectangle) {
+        if id == Some(&self.id) {
+            *self.found.lock().unwrap() = Some(bounds);
+        }
+    }
+}
+
+/// The Capture button's menu: Screenshot window and Record window, hung from the button.
+pub(super) fn open_capture_menu(
+    state: &mut State,
+    surface: &CosmicSurface,
+    seat: &Seat<State>,
+    serial: Serial,
+    start: GrabStartData,
+    pressed_at: Point<i32, Global>,
+) {
+    let shell = state.common.shell.read();
+    let theme = shell.theme().clone();
+    let on_desktop = shell
+        .element_for_surface(surface)
+        .and_then(|mapped| match &mapped.element {
+            CosmicMappedInternal::Window(window) => {
+                Some((window.0.clone(), shell.element_geometry(mapped)?.loc))
+            }
+            _ => None,
+        });
+    let Some((ui, origin)) = on_desktop.or_else(|| {
+        shell
+            .workspaces()
+            .spaces()
+            .flat_map(|w| w.fullscreen_surfaces.iter().map(move |f| (f, w.output())))
+            .find(|(fullscreen, _)| &fullscreen.surface == surface)
+            .map(|(fullscreen, output)| (fullscreen.halo.0.clone(), output.geometry().loc))
+    }) else {
+        return;
+    };
+    drop(shell);
+    let found = std::sync::Arc::default();
+    ui.queue_operation(BoundsOf {
+        id: header_bar::capture_button_id(),
+        found: std::sync::Arc::clone(&found),
+    });
+    let position = found.lock().unwrap().map_or(pressed_at, |button| {
+        origin
+            + Point::from((
+                button.x.round() as i32,
+                (button.y + button.height).round() as i32,
+            ))
+    });
+    let item = |title: String, icon, message: Message| {
+        let (surface, seat) = (surface.clone(), seat.clone());
+        Item::new(title, move |handle| {
+            let (surface, seat, message) = (surface.clone(), seat.clone(), message.clone());
+            handle.insert_idle(move |state| {
+                perform_action(state, &surface, Some(&seat), message, None);
+            });
+        })
+        .icon(icon)
+    };
+    use icetron_p::icetron_themes::icons;
+    let items = [
+        item(
+            fl!("halo-screenshot-window"),
+            icons::CAMERA,
+            Message::Screenshot,
+        ),
+        item(fl!("window-menu-record"), icons::CIRCLE, Message::Record),
+    ];
+    let open = ui.with_program(|p| p.menu_open.clone());
+    open.store(true, Ordering::SeqCst);
+    ui.force_update();
+    let grab = MenuGrab::new_halo(
+        start,
+        seat,
+        items.into_iter(),
+        position,
+        state.common.event_loop_handle.clone(),
+        theme,
+    )
+    .on_close(move || {
+        open.store(false, Ordering::SeqCst);
+        ui.force_update();
+    });
+    if grab.is_touch_grab() {
+        if let Some(touch) = seat.get_touch() {
+            touch.set_grab(state, grab, serial);
+        }
+    } else if let Some(pointer) = seat.get_pointer() {
+        pointer.set_grab(state, grab, serial, smithay::input::pointer::Focus::Keep);
+    }
+    super::HaloKeyboardGrab::serve_menu(state, seat);
+}
+
 fn toast(state: &State, message: String) {
     state
         .common
@@ -575,6 +681,7 @@ pub(super) fn open_commands(
         maximized: filled,
         fullscreen: surface.is_fullscreen(false),
         kora_artwork: icetron_p::prelude::draws_kora_artwork(&*theme),
+        capture_button: header_bar::uses_integrated_header(&theme),
         resizable,
         on_desktop,
         app: app.as_ref(),

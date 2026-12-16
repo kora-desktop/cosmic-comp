@@ -37,10 +37,8 @@ pub const RECENT_PREFIX: &str = "recent:";
 /// about what is on screen *now*, on *this* window, without disturbing it.
 const DEFAULT_PINS: [&str; 2] = ["shot", "record"];
 
-/// Capture is baseline chrome in the integrated header, shown at every width.
-pub fn is_fixed_pin(id: &str) -> bool {
-    DEFAULT_PINS.contains(&id)
-}
+/// The commands behind the integrated header's Capture button, in its menu's order.
+pub const CAPTURE: [&str; 2] = DEFAULT_PINS;
 
 /// The edit verbs a window may answer itself, with the chords apps bind them to.
 fn edit_verbs() -> [(&'static str, String, &'static str, Icon); 7] {
@@ -86,6 +84,8 @@ pub struct WindowFacts<'a> {
     pub fullscreen: bool,
     /// The theme draws Kora's artwork, whose header names Fill and Restore apart.
     pub kora_artwork: bool,
+    /// The header has a Capture button, so Screenshot and Record are no pins there.
+    pub capture_button: bool,
     /// A window whose minimum and maximum sizes agree cannot be resized, so
     /// filling the screen is not a shape it has — the same test the tiling
     /// layout uses to spot a dialog.
@@ -163,7 +163,8 @@ pub fn commands(facts: &WindowFacts<'_>) -> Vec<HaloCommand> {
             fl!("halo-screenshot-window"),
             HaloCommandGroup::Capture,
         )
-        .icon(icons::CAMERA),
+        .icon(icons::CAMERA)
+        .pinnable(!facts.capture_button),
         HaloCommand::new(
             "record",
             if facts.recording {
@@ -174,7 +175,8 @@ pub fn commands(facts: &WindowFacts<'_>) -> Vec<HaloCommand> {
             HaloCommandGroup::Capture,
         )
         .icon(icons::CIRCLE)
-        .stateful(facts.recording),
+        .stateful(facts.recording)
+        .pinnable(!facts.capture_button),
     ];
 
     // Edit is the window's own: only the verbs it says it answers.
@@ -380,12 +382,16 @@ pub fn pins(app_id: &str) -> Vec<String> {
         .unwrap_or_else(|| DEFAULT_PINS.iter().map(|id| (*id).to_owned()).collect())
 }
 
-/// Pin or unpin `id` for `app_id`, honouring the tray cap.
-pub fn toggle_pin(app_id: &str, id: &str) -> PinOutcome {
-    let mut current = pins(app_id);
+/// Pin or unpin `id` for `app_id`, honouring the tray cap. With a `capture_button` the
+/// capture pair is no pin, so it takes none of the cap.
+pub fn toggle_pin(app_id: &str, id: &str, capture_button: bool) -> PinOutcome {
+    let (mut kept, mut current): (Vec<_>, Vec<_>) = pins(app_id)
+        .into_iter()
+        .partition(|pin| capture_button && CAPTURE.contains(&pin.as_str()));
     let outcome = icetron_p::prelude::toggle_pin(&mut current, id);
     if outcome != PinOutcome::Full {
-        store().lock().unwrap().insert(app_id.to_owned(), current);
+        kept.append(&mut current);
+        store().lock().unwrap().insert(app_id.to_owned(), kept);
     }
     outcome
 }
@@ -529,6 +535,7 @@ mod tests {
             maximized: false,
             fullscreen: false,
             kora_artwork: false,
+            capture_button: false,
             resizable: true,
             on_desktop: true,
             app,
@@ -652,14 +659,43 @@ mod tests {
     #[test]
     fn pins_start_at_the_capture_pair_and_are_kept_per_app() {
         assert_eq!(pins("pins-test-a"), DEFAULT_PINS);
-        assert_eq!(toggle_pin("pins-test-a", "shot"), PinOutcome::Unpinned);
+        assert_eq!(
+            toggle_pin("pins-test-a", "shot", false),
+            PinOutcome::Unpinned
+        );
         assert_eq!(pins("pins-test-a"), ["record"]);
         assert_eq!(pins("pins-test-b"), DEFAULT_PINS);
-        assert_eq!(toggle_pin("pins-test-a", "minimize"), PinOutcome::Pinned);
-        assert_eq!(toggle_pin("pins-test-a", "maximize"), PinOutcome::Pinned);
+        assert_eq!(
+            toggle_pin("pins-test-a", "minimize", false),
+            PinOutcome::Pinned
+        );
+        assert_eq!(
+            toggle_pin("pins-test-a", "maximize", false),
+            PinOutcome::Pinned
+        );
         assert_eq!(pins("pins-test-a").len(), TRAY_CAP);
-        assert_eq!(toggle_pin("pins-test-a", "fullscreen"), PinOutcome::Full);
+        assert_eq!(
+            toggle_pin("pins-test-a", "fullscreen", false),
+            PinOutcome::Full
+        );
         assert_eq!(pins("pins-test-a").len(), TRAY_CAP);
+    }
+
+    /// Design #429: behind a Capture button the pair is no pin and takes none of the cap.
+    #[test]
+    fn a_capture_button_leaves_the_whole_cap_to_other_pins() {
+        let mut facts = facts(None);
+        facts.capture_button = true;
+        let list = commands(&facts);
+        for id in CAPTURE {
+            assert!(!list.iter().find(|c| c.id == id).unwrap().pinnable, "{id}");
+        }
+        for id in ["minimize", "maximize", "fullscreen"] {
+            assert_eq!(toggle_pin("pins-test-c", id, true), PinOutcome::Pinned);
+        }
+        assert_eq!(toggle_pin("pins-test-c", "movews", true), PinOutcome::Full);
+        let drawn = icetron_p::prelude::pinned_commands(&list, &pins("pins-test-c")).len();
+        assert_eq!(drawn, TRAY_CAP);
     }
 
     fn catalog() -> Catalog {

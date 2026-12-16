@@ -8,11 +8,13 @@ use iced_core::layout::{self, Layout};
 use iced_core::renderer::{self, Quad};
 use iced_core::widget::{Tree, Widget};
 use iced_core::{
-    Border, Color, Element, Length, Point, Rectangle, Size, Transformation, mouse, svg as core_svg,
+    Border, Color, Element, Event, Length, Point, Rectangle, Shell, Size, Transformation, mouse,
+    svg as core_svg,
 };
 use iced_tiny_skia::Renderer;
 use iced_widget::{Svg, button, svg};
 use icetron_p::components::kora_icon::focus_ring;
+use icetron_p::icetron_themes::color::mix_oklab;
 use icetron_p::icetron_themes::icons::kora::{NativeApp, Variant, WindowControl};
 use icetron_p::icetron_themes::{AppIdentityId, Icon, IconArtworkTokens};
 use icetron_p::prelude::{
@@ -51,6 +53,7 @@ pub(super) fn control_art(
         HaloControl::Fullscreen if fullscreen => WindowControl::ExitFullscreen,
         HaloControl::Fullscreen => WindowControl::Fullscreen,
         HaloControl::Close => WindowControl::Close,
+        HaloControl::Capture => WindowControl::ScreenshotWindow,
         _ => return None,
     })
 }
@@ -104,9 +107,47 @@ fn artwork_fill(icon: Icon) -> Option<Color> {
     ))
 }
 
+/// How much of an app's tone a first-party header can wear (design #433).
+const HEADER_TONE: f32 = 0.18;
+/// The least contrast a control's glyph may have with the header (WCAG 1.4.11).
+pub(super) const GLYPH_CONTRAST: f32 = 3.0;
+
+/// Every surface `theme` can draw a header on: its own, and its own in each app's tone.
+pub(super) fn header_grounds(theme: &CompTheme) -> impl Iterator<Item = Color> + '_ {
+    let plain = theme.surface_2();
+    std::iter::once(plain).chain(
+        AppIdentityId::ALL
+            .into_iter()
+            .filter(|_| theme.app_icon_tint_percentage().is_some())
+            .map(move |app| mix_oklab(plain, theme.app_tone(Some(app)), HEADER_TONE)),
+    )
+}
+
+/// The camera's colour: the artwork's own, darkened where a light header would wash it out.
+/// It reads on every header of the theme, so it is the same in all windows.
+pub(super) fn camera_color(theme: &CompTheme) -> Option<Color> {
+    let own = artwork_fill(WindowControl::ScreenshotWindow.icon(variant(theme)))?;
+    let grounds: Vec<Color> = header_grounds(theme).collect();
+    (0..=20)
+        .map(|step| mix_oklab(own, Color::BLACK, step as f32 * 0.05))
+        .find(|color| (grounds.iter()).all(|ground| contrast(*color, *ground) >= GLYPH_CONTRAST))
+}
+
+/// The WCAG contrast ratio of two opaque colours.
+pub(super) fn contrast(a: Color, b: Color) -> f32 {
+    let luminance = |color: Color| {
+        let [r, g, b, _] = color.into_linear();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 /// What a header control draws: a cut of the set, or a glyph the set lacks.
 pub(super) enum ControlGlyph {
     Art(WindowControl),
+    /// A cut that breathes while what it marks goes on.
+    Pulsing(WindowControl),
     Line(Icon),
 }
 
@@ -124,8 +165,22 @@ pub(super) fn control_button<'a, Message: Clone + 'static>(
     let (icon_size, control_size) = (metrics.control_icon_size, metrics.control_size);
     let art: Element<'a, Message, Theme, Renderer> = match glyph {
         // Close is the set's one-colour cut, so it can turn red.
-        ControlGlyph::Art(art) if danger => cut(art.icon(Variant::Mono), icon_size, false),
-        ControlGlyph::Art(art) => cut(art.icon(variant(theme)), icon_size, true),
+        ControlGlyph::Art(art) if danger => cut(art.icon(Variant::Mono), icon_size, None),
+        ControlGlyph::Art(art) => {
+            // Only the camera is one colour too light for a light header.
+            let color = (art == WindowControl::ScreenshotWindow)
+                .then(|| camera_color(theme))
+                .flatten()
+                .unwrap_or(Color::TRANSPARENT);
+            cut(art.icon(variant(theme)), icon_size, Some(color))
+        }
+        ControlGlyph::Pulsing(art) => crate::utils::iced::pulse::PulsingArt::new(
+            core_svg::Handle::from_memory(art.icon(variant(theme)).bytes),
+            icon_size,
+            theme.motion.ease_in_out_cp,
+        )
+        .still(theme.reduced_motion)
+        .into(),
         ControlGlyph::Line(icon) => icetron_p::components::icons::icon_svg_inherit_stroked(
             icon,
             icon_size,
@@ -172,18 +227,16 @@ pub(super) fn control_button<'a, Message: Clone + 'static>(
         .into()
 }
 
+/// A cut in `color`, or in the button's text colour. A transparent one keeps its own fills.
 fn cut<'a, Message: 'a>(
     icon: Icon,
     size: f32,
-    own_colours: bool,
+    color: Option<Color>,
 ) -> Element<'a, Message, Theme, Renderer> {
     Svg::new(core_svg::Handle::from_memory(icon.bytes))
         .width(size)
         .height(size)
-        // A colour cut keeps its fills; the silhouette takes the button's text colour.
-        .style(move |_, _| svg::Style {
-            color: own_colours.then_some(Color::TRANSPARENT),
-        })
+        .style(move |_, _| svg::Style { color })
         .into()
 }
 
@@ -232,6 +285,30 @@ impl<Message> Widget<Message, Theme, Renderer> for Face<'_, Message> {
             (size.height - inner.height) / 2.0,
         ));
         layout::Node::with_children(size, vec![glyph])
+    }
+
+    // A breathing glyph asks for its next frame here.
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(glyph_layout) = layout.children().next() {
+            self.glyph.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                glyph_layout,
+                cursor,
+                renderer,
+                shell,
+                viewport,
+            );
+        }
     }
 
     fn draw(

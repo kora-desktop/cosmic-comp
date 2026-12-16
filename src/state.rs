@@ -1551,6 +1551,7 @@ impl Common {
         // sticky window
         for set in shell.workspaces().sets.values() {
             set.sticky_layer.mapped().for_each(|mapped| {
+                mapped.frame_shown(output, render_element_states);
                 for (window, _) in mapped.windows() {
                     window.with_surfaces(processor(None));
                 }
@@ -1565,6 +1566,7 @@ impl Common {
                     .with_surfaces(owned_processor(None, owner.clone()));
             }
             space.mapped().for_each(|mapped| {
+                mapped.frame_shown(output, render_element_states);
                 for (window, _) in mapped.windows() {
                     window.with_surfaces(owned_processor(None, owner.clone()));
                 }
