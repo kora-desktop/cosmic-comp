@@ -35,6 +35,7 @@ use crate::{
         element::{CosmicMappedKey, window::CosmicWindowRenderElement},
         focus::{FocusTarget, Stage, order::ScaledPopup, render_input_order, target::WindowGroup},
         grabs::{SeatClosingMenus, SeatMenuGrabState, SeatMoveGrabState},
+        show_desktop::Look,
         zoom::ZoomState,
     },
     utils::{prelude::*, quirks::workspace_overview_is_open},
@@ -1278,10 +1279,11 @@ where
             .map(|((w, start), idx)| (w.handle, idx, start))
     });
     let workspace = (workspace.handle, idx);
+    let aside = shell_guard.aside_look(output).gone;
 
     std::mem::drop(shell_guard);
 
-    let element_filter = if workspace_overview_is_open(output) {
+    let element_filter = if workspace_overview_is_open(output) || aside {
         ElementFilter::LayerShellOnly
     } else {
         ElementFilter::All
@@ -1588,6 +1590,33 @@ where
                     .to_physical(output.current_scale().fractional_scale())
                     .to_i32_round(),
                 zoom_scale,
+            ),
+            scale,
+            Rectangle::from_size(output_size),
+        )
+    };
+
+    // Only what the screen shows follows Show desktop; a capture of a desktop or window does not.
+    let aside = if element_filter == ElementFilter::All {
+        shell.aside_look(output)
+    } else {
+        Look::IN_PLACE
+    };
+    // Windows shrink about the middle of the screen; a zoomed screen only fades them.
+    let (window_focal_point, window_scale) = if zoom_scale == 1. {
+        let middle = output.geometry().size.to_f64().to_point().downscale(2.);
+        (middle.as_logical(), aside.scale)
+    } else {
+        (focal_point.as_logical(), zoom_scale)
+    };
+    let crop_window = |element: WorkspaceRenderElement<R>| {
+        CropRenderElement::from_element(
+            RescaleRenderElement::from_element(
+                element,
+                window_focal_point
+                    .to_physical(output.current_scale().fractional_scale())
+                    .to_i32_round(),
+                window_scale,
             ),
             scale,
             Rectangle::from_size(output_size),
@@ -2274,27 +2303,27 @@ where
                     origin,
                     bbox.to_f64(),
                     Scale::from(scale),
-                    1.0,
+                    aside.alpha,
                     false,
                     [0; 4],
                     None,
                     blur_strength,
                     FRAME_TIME_FILTER,
-                    &mut |elem| elements.extend(crop_to_output(elem.into()).map(Into::into)),
+                    &mut |elem| elements.extend(crop_window(elem.into()).map(Into::into)),
                     None,
                 );
             }
             Stage::StickyPopups(layout) => {
-                let alpha = overview.0.dim(theme.motion.animation);
+                let alpha = aside.alpha * overview.0.dim(theme.motion.animation);
 
                 layout.render_popups(renderer, alpha, scanout_node, &mut |elem| {
-                    if let Some(elem) = crop_to_output(elem.into()) {
+                    if let Some(elem) = crop_window(elem.into()) {
                         elements.push(elem.into())
                     }
                 });
             }
             Stage::Sticky(layout) => {
-                let alpha = overview.0.dim(theme.motion.animation);
+                let alpha = aside.alpha * overview.0.dim(theme.motion.animation);
 
                 let current_focus = (!move_active && is_active_space)
                     .then_some(last_active_seat)
@@ -2314,7 +2343,7 @@ where
                     &theme,
                     scanout_node,
                     &mut |elem| {
-                        if let Some(elem) = crop_to_output(elem.into()) {
+                        if let Some(elem) = crop_window(elem) {
                             elements.push(elem.into())
                         }
                     },
@@ -2326,6 +2355,7 @@ where
                 alpha,
                 game_mode_only,
             } => {
+                let alpha = alpha * aside.alpha;
                 workspace.render_popups(
                     renderer,
                     last_active_seat,
@@ -2336,7 +2366,7 @@ where
                     scanout_node,
                     game_mode_only,
                     &mut |elem| {
-                        if let Some(elem) = crop_to_output(elem) {
+                        if let Some(elem) = crop_window(elem) {
                             elements.push(CosmicElement::Workspace(
                                 RelocateRenderElement::from_element(
                                     elem,
@@ -2354,6 +2384,7 @@ where
                 alpha,
                 game_mode_only,
             } => {
+                let alpha = alpha * aside.alpha;
                 // A workspace fully faded out by a crossfade has nothing to
                 // composite: drawing it anyway costs a full-screen pass per
                 // window for zero pixels, and because a translucent surface
@@ -2377,7 +2408,7 @@ where
                         scanout_node,
                         game_mode_only,
                         &mut |elem| {
-                            if let Some(elem) = crop_to_output(elem) {
+                            if let Some(elem) = crop_window(elem) {
                                 elements.push(CosmicElement::Workspace(
                                     RelocateRenderElement::from_element(
                                         elem,
@@ -2928,9 +2959,10 @@ where
     });
     let workspace = (workspace.handle, idx);
     let zoom_state = shell_ref.zoom_state().cloned();
+    let aside = shell_ref.aside_look(output).gone;
     std::mem::drop(shell_ref);
 
-    let element_filter = if workspace_overview_is_open(output) {
+    let element_filter = if workspace_overview_is_open(output) || aside {
         ElementFilter::LayerShellOnly
     } else {
         ElementFilter::All
