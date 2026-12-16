@@ -118,12 +118,10 @@ mod tests {
             data.heard.push((self.0, "up"));
         }
         fn motion(&self, _: &Seat<Compositor>, data: &mut Compositor, event: &MotionEvent) {
-            let what = if event.location == at(1) {
-                "same place"
-            } else {
-                "move"
-            };
-            data.heard.push((self.0, what));
+            // Fingers only go to `at(9)` after the lock; a cancel first moves them where they are.
+            if event.location == at(9) {
+                data.heard.push((self.0, "move"));
+            }
         }
         fn frame(&self, _: &Seat<Compositor>, _: &mut Compositor, _: FrameMarker) {}
         fn cancel(&self, _: &Seat<Compositor>, data: &mut Compositor, frame: FrameMarker) {
@@ -163,9 +161,9 @@ mod tests {
         (f64::from(x), 0.0).into()
     }
 
-    /// Locks with a finger down on each of `windows`, then moves and lifts them all. The first
-    /// window down has every finger until all are up.
-    fn heard_after_the_lock(windows: &[u8], frame: bool) -> Vec<(u8, &'static str)> {
+    /// Locks with a finger down on each of `windows`, `dragged` or not, then moves and lifts them
+    /// all. The first window down has every finger until all are up.
+    fn heard_after_the_lock(windows: &[u8], dragged: bool, frame: bool) -> Vec<(u8, &'static str)> {
         let mut seats = SeatState::new();
         let mut seat = seats.new_seat("test");
         let touch = seat.add_touch();
@@ -188,6 +186,17 @@ mod tests {
                 time,
             };
             down(&seat, &mut data, Some((Window(window), at(0))), &event);
+        }
+        if dragged {
+            touch.frame(&mut data);
+            for (slot, _) in slots() {
+                let event = MotionEvent {
+                    slot,
+                    location: at(5),
+                    time,
+                };
+                motion(&seat, &mut data, None, &event);
+            }
         }
         if frame {
             touch.frame(&mut data);
@@ -214,15 +223,15 @@ mod tests {
 
     #[test]
     fn a_held_finger_is_cancelled_at_the_lock_and_says_no_more() {
-        for frame in [false, true] {
-            assert_eq!(
-                heard_after_the_lock(&[1], frame),
-                [(1, "cancel"), (1, "same place")]
-            );
-            assert_eq!(
-                heard_after_the_lock(&[1, 2], frame),
-                [(1, "cancel"), (1, "same place"), (1, "same place")]
-            );
+        for (dragged, frame) in [(false, false), (false, true), (true, false), (true, true)] {
+            for windows in [&[1][..], &[1, 2]] {
+                assert_eq!(
+                    heard_after_the_lock(windows, dragged, frame),
+                    [(1, "cancel")],
+                    "dragged {dragged}, frame {frame}, fingers {}",
+                    windows.len()
+                );
+            }
         }
     }
 }
