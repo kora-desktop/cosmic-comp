@@ -4,7 +4,8 @@
 //! a drag on the next move (`drag up`, then `drag cancelled` or `drag dropped`).
 //!
 //! `lock-check lock`: locks the session, draws a lock screen on every output, and prints
-//! `locked` and what reaches it. Esc unlocks it.
+//! `locked` and what reaches it. Esc unlocks it, Delete ends it
+//! without unlocking. `lock-check lock silent` draws nothing.
 //!
 //! `lock-check ime`: an input method that takes the whole keyboard, as one does while it is
 //! active; prints `key CODE` for what it gets.
@@ -32,6 +33,7 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
 };
 
 const KEY_ESC: u32 = 1;
+const KEY_DELETE: u32 = 111;
 const WINDOW: [u8; 4] = [60, 90, 160, 255];
 const MENU: [u8; 4] = [160, 90, 60, 255];
 const LOCK: [u8; 4] = [20, 20, 24, 255];
@@ -161,9 +163,13 @@ impl App {
         say("drag up");
     }
 
-    fn lock(&mut self) {
+    fn lock(&mut self, silent: bool) {
         let manager: ext_session_lock_manager_v1::ExtSessionLockManagerV1 = self.bind(1..=1);
         let lock = manager.lock(&self.qh, ());
+        if silent {
+            self.lock = Some(lock);
+            return;
+        }
         let outputs: Vec<wl_output::WlOutput> = self.globals.contents().with_list(|list| {
             (list.iter().filter(|g| g.interface == "wl_output"))
                 .map(|g| {
@@ -212,7 +218,7 @@ fn main() {
     };
     match args.first() {
         Some(&"window") => app.open_window(),
-        Some(&"lock") => app.lock(),
+        Some(&"lock") => app.lock(args.get(1) == Some(&"silent")),
         Some(&"ime") => {
             let manager: zwp_input_method_manager_v2::ZwpInputMethodManagerV2 = app.bind(1..=1);
             manager
@@ -220,7 +226,7 @@ fn main() {
                 .grab_keyboard(&qh, ());
             say("ime up");
         }
-        _ => panic!("usage: lock-check window [popup|drag] | lock | ime"),
+        _ => panic!("usage: lock-check window [popup|drag] | lock [silent] | ime"),
     }
     if args[0] != "ime" {
         app.seat.get_keyboard(&qh, ());
@@ -261,6 +267,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     if app.on_menu { "popup " } else { "" }
                 ));
                 app.done |= key == KEY_ESC && app.lock.is_some();
+                if key == KEY_DELETE && app.lock.is_some() {
+                    say("died");
+                    std::process::exit(1);
+                }
             }
             _ => {}
         }

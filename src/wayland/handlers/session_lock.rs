@@ -7,13 +7,68 @@ use crate::{
 };
 use smithay::{
     output::Output,
-    reexports::wayland_server::{Resource, protocol::wl_output::WlOutput},
+    reexports::{
+        calloop::timer::{TimeoutAction, Timer},
+        wayland_server::{Resource, protocol::wl_output::WlOutput},
+    },
     utils::Size,
     wayland::session_lock::{
         LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
     },
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
+use tracing::warn;
+
+/// How long the desktop may show after locking while the lock screen draws its first frame.
+const LOCK_SCREEN_GRACE: Duration = Duration::from_secs(1);
+
+impl State {
+    fn cover_if_no_lock_screen(&mut self) {
+        let timer = Timer::from_duration(LOCK_SCREEN_GRACE);
+        let armed = (self.common.event_loop_handle).insert_source(timer, |_, _, state| {
+            // A lock screen fading in covers the desktop when it is done.
+            if !(state.common.shell.read()).any_lock_fade_in_in_flight() {
+                state.cover_locked_outputs();
+            }
+            TimeoutAction::Drop
+        });
+        if let Err(err) = armed {
+            warn!(?err, "no timer to cover the desktop, covering it now");
+            self.cover_locked_outputs();
+        }
+    }
+
+    fn cover_locked_outputs(&mut self) {
+        let mut shell = self.common.shell.write();
+        shell.cover_locked_outputs();
+        for output in shell.outputs() {
+            self.backend.schedule_render(output);
+        }
+    }
+
+    /// A client has gone. If it held the lock, the session stays locked and covered until
+    /// another lock screen takes over.
+    pub fn cover_if_lock_client_gone(&mut self) {
+        {
+            let mut shell = self.common.shell.write();
+            let Some(session_lock) = shell.session_lock.as_mut() else {
+                return;
+            };
+            let shows = !session_lock.surfaces.is_empty() || !session_lock.opening.is_empty();
+            let alive = (self.common.display_handle)
+                .get_client(session_lock.ext_session_lock.id())
+                .is_ok();
+            if alive || !shows {
+                return;
+            }
+            warn!("The lock screen's client died while the session is locked");
+            session_lock.surfaces.clear();
+            shell.clear_lock_fade_in();
+        }
+        self.cover_locked_outputs();
+        self.keep_input_on_lock();
+    }
+}
 
 impl SessionLockHandler for State {
     fn lock_state(&mut self) -> &mut SessionLockManagerState {
@@ -34,11 +89,17 @@ impl SessionLockHandler for State {
             return;
         }
 
+        // A lock left by a client that died is already covered, and stays so.
+        let opening = match shell.session_lock {
+            Some(_) => Vec::new(),
+            None => shell.outputs().cloned().collect(),
+        };
         let ext_session_lock = locker.ext_session_lock().clone();
         locker.lock();
         shell.session_lock = Some(SessionLock {
             ext_session_lock,
             surfaces: HashMap::new(),
+            opening,
         });
         shell.clear_unlock_fade();
         shell.clear_lock_fade_in();
@@ -48,6 +109,7 @@ impl SessionLockHandler for State {
         }
         drop(shell);
         self.end_input_for_lock();
+        self.cover_if_no_lock_screen();
     }
 
     fn unlock(&mut self) {
