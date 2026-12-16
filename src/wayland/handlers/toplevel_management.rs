@@ -2,11 +2,11 @@
 
 use smithay::{
     backend::input::InputTime,
-    desktop::{WindowSurfaceType, layer_map_for_output},
+    desktop::{WindowSurfaceType, layer_map_for_output, space::SpaceElement},
     input::{Seat, pointer::MotionEvent},
     output::Output,
     reexports::wayland_server::{DisplayHandle, Resource},
-    utils::{Point, Rectangle, SERIAL_COUNTER, Size},
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Size},
     wayland::seat::WaylandFocus,
 };
 use tracing::{info, warn};
@@ -409,16 +409,52 @@ pub fn minimize_rectangle(output: &Output, window: &CosmicSurface) -> Rectangle<
             })
         })
         .unwrap_or_else(|| {
-            let output_size = output.geometry().size;
-            Rectangle::new(
-                Point::from((
-                    (output_size.w / 2) - 100,
-                    output_size.h - (output_size.h / 3) - 50,
-                )),
-                Size::from((200, 100)),
+            let zone = layer_map_for_output(output).non_exclusive_zone();
+            bar_rectangle(
+                output.geometry().size.as_logical(),
+                zone,
+                window.geometry().size,
             )
         })
         .as_local()
+}
+
+/// Where a window parks when no bar says where its icon is: small, in the middle of the
+/// strip the bar reserves at the bottom, or at the edge itself when nothing is reserved.
+fn bar_rectangle(
+    output: Size<i32, Logical>,
+    zone: Rectangle<i32, Logical>,
+    window: Size<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    const SCALE: f64 = 0.05;
+    let size = window.to_f64().upscale(SCALE).to_i32_round::<i32>();
+    let size = Size::from((size.w.max(1), size.h.max(1)));
+    let top = (zone.loc.y + zone.size.h).clamp(0, output.h);
+    Rectangle::new(
+        Point::from(((output.w - size.w) / 2, top + (output.h - top - size.h) / 2)),
+        size,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(zone: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+        bar_rectangle((1280, 800).into(), zone, (800, 600).into())
+    }
+
+    /// Design #426: without an icon a parked window goes to the bar, not up the screen.
+    #[test]
+    fn a_window_without_an_icon_parks_in_the_middle_of_the_bar() {
+        let bar = Rectangle::from_size((1280, 740).into());
+        assert_eq!(at(bar), Rectangle::new((620, 755).into(), (40, 30).into()));
+        let hidden = Rectangle::from_size((1280, 800).into());
+        assert_eq!(
+            at(hidden),
+            Rectangle::new((620, 785).into(), (40, 30).into())
+        );
+    }
 }
 
 /// The screen whose panel or dock the pointer is on. The request names no screen, and the

@@ -3293,7 +3293,7 @@ impl State {
             .zip(previous_idx)
             .map(|((w, start), idx)| (w.handle, idx, start));
         let workspace = (workspace.handle, idx);
-        let element_filter = if workspace_overview_is_open(output) {
+        let element_filter = if workspace_overview_is_open(output) || shell.desktop_shown(output) {
             ElementFilter::LayerShellOnly
         } else {
             ElementFilter::All
@@ -3506,7 +3506,7 @@ impl State {
             .map(|((w, start), idx)| (w.handle, idx, start));
         let workspace = (workspace.handle, idx);
 
-        let element_filter = if workspace_overview_is_open(output) {
+        let element_filter = if workspace_overview_is_open(output) || shell.desktop_shown(output) {
             ElementFilter::LayerShellOnly
         } else {
             ElementFilter::All
