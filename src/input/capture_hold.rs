@@ -253,6 +253,13 @@ impl State {
         });
     }
 
+    /// Ends a hold and forgets what it held: the session locked.
+    pub fn drop_capture_hold(&mut self) {
+        if let Some(active) = self.capture_hold.take() {
+            self.common.event_loop_handle.remove(active.timer);
+        }
+    }
+
     fn capture_hold_timer(&mut self) -> Option<RegistrationToken> {
         self.capture_hold_timer_for(TIMEOUT)
     }

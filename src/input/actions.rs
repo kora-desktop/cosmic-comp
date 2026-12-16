@@ -146,7 +146,7 @@ impl State {
 
         // Matches the guards on the `NextWorkspace`/`PreviousWorkspace` shortcut arms below;
         // the gesture path reaches the same helpers and must not bypass them.
-        if !workspaces_enabled() {
+        if !workspaces_enabled() || self.is_locked() {
             return;
         }
 
