@@ -1,3 +1,28 @@
+# [2.16.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.15.1...v2.16.0) (2026-12-16)
+
+
+### Bug Fixes
+
+* **header:** pulse the recording button and keep the camera readable ([bb7da7e](https://github.com/kora-desktop/cosmic-comp/commit/bb7da7e961f77798387bbd0ffdd94069f404868d))
+* **input:** cancel a finger held on a window when the session locks ([bd73c3f](https://github.com/kora-desktop/cosmic-comp/commit/bd73c3f0ad4beb510e312888934f15d20ce9cd33))
+* **input:** end menus and grabs when the session locks ([f5761b2](https://github.com/kora-desktop/cosmic-comp/commit/f5761b2ab07ed95a32e9057a387ef105821043c6))
+* **input:** let the lock shortcut replace a missing lock screen ([aa6decc](https://github.com/kora-desktop/cosmic-comp/commit/aa6deccf4dc1794f5116359d02495d047ea626be))
+* **input:** lift a pen off its window when the session locks ([6fe90cd](https://github.com/kora-desktop/cosmic-comp/commit/6fe90cd1eb0823f53b773c2e54c68c6639def1b5))
+* **minimize:** park to the bar when it gives no icon rectangle ([d505d49](https://github.com/kora-desktop/cosmic-comp/commit/d505d49e0f9ebdeb6c9edb6f602bf67f95a9a998))
+* **session-lock:** drop an import the lock handler no longer uses ([2cc9aad](https://github.com/kora-desktop/cosmic-comp/commit/2cc9aadc2f6efa63d8d00c3196b76250e30d4f97))
+* **session-lock:** give keys only to a lock screen that has drawn ([59a390a](https://github.com/kora-desktop/cosmic-comp/commit/59a390a5557411aba7d8655fc31763590417b93b))
+* **shell:** bring windows back when one is activated in a drag ([c0ee697](https://github.com/kora-desktop/cosmic-comp/commit/c0ee69770b5b8979c87ec3def46a6e85056f9be8))
+* **shell:** keep every output covered while the session is locked ([28a6010](https://github.com/kora-desktop/cosmic-comp/commit/28a601039facaf5ce93ed11b7b7c3af0d1f2ce5b))
+
+
+### Features
+
+* **header:** put both captures behind one button ([b1d99b8](https://github.com/kora-desktop/cosmic-comp/commit/b1d99b8b7549097a0a2a1800f5993a5ad3eb142e))
+* **header:** tint a first-party header with its app's colour ([0ca3587](https://github.com/kora-desktop/cosmic-comp/commit/0ca358738d1f9c8f9f43091f3c8e6afb75739f3b))
+* **layers:** keep a panel's speed when it turns back ([d6b65a3](https://github.com/kora-desktop/cosmic-comp/commit/d6b65a38748f306a9050cb0d2aece1f97ba6c6b7))
+* **layers:** let a panel leave sooner than it came ([80929d3](https://github.com/kora-desktop/cosmic-comp/commit/80929d36130394664ece45fdd49da957dceef5fd))
+* **shell:** show the desktop and bring its windows back ([2a99e5d](https://github.com/kora-desktop/cosmic-comp/commit/2a99e5d3ee6613ef6b1071ed55825018044a9acf))
+
 ## [2.15.1](https://github.com/kora-desktop/cosmic-comp/compare/v2.15.0...v2.15.1) (2026-12-13)
 
 
