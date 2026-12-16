@@ -1,3 +1,10 @@
+## [2.16.1](https://github.com/kora-desktop/cosmic-comp/compare/v2.16.0...v2.16.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **header:** draw first-party headers without an app colour ([46f011f](https://github.com/kora-desktop/cosmic-comp/commit/46f011fce26fa359ed7e766fb75f6993381ac488))
+
 # [2.16.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.15.1...v2.16.0) (2026-12-16)
 
 
