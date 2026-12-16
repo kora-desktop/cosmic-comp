@@ -144,6 +144,15 @@ Inside a Kora workspace every client lands in that workspace's realm, which
 shows only while a registry calls it active: pass a stand-in
 `inc.kora.Workspaces1` service in `CC_BUS_SERVICE`.
 
+## Input while locked
+
+`tools/lock-check/check.sh` locks the session with a header menu, the command palette, the window
+menu, a window move or resize, the overview, an app's popup, a drag or an input method active, one
+session each, then types, clicks and types again. It fails unless the lock screen gets every key
+and nothing else gets any, and the window that had the keyboard has it again after unlocking. It
+also opens the overview, an input method and a new window once locked. Touch and pen are not
+covered: Xvfb has neither. Inside a Kora workspace, pass a stand-in registry in `CC_BUS_SERVICE`.
+
 ## Display grants
 
 `tools/grants-check/check.sh` checks what the session, another sandbox (Flatpak's engine) and an

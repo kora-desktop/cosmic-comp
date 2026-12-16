@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{shell::SessionLock, state::State, utils::prelude::*};
+use crate::{
+    shell::SessionLock,
+    state::{Common, State},
+    utils::prelude::*,
+};
 use smithay::{
     output::Output,
     reexports::wayland_server::{Resource, protocol::wl_output::WlOutput},
@@ -42,6 +46,8 @@ impl SessionLockHandler for State {
         for output in shell.outputs() {
             self.backend.schedule_render(output);
         }
+        drop(shell);
+        self.end_input_for_lock();
     }
 
     fn unlock(&mut self) {
@@ -58,6 +64,9 @@ impl SessionLockHandler for State {
         for output in shell.outputs() {
             self.backend.schedule_render(output);
         }
+        drop(shell);
+        // The window that had the keyboard gets the next key.
+        Common::refresh_focus(self);
     }
 
     fn new_surface(&mut self, lock_surface: LockSurface, wl_output: WlOutput) {
@@ -73,6 +82,9 @@ impl SessionLockHandler for State {
             session_lock
                 .surfaces
                 .insert(output.clone(), lock_surface.clone());
+            drop(shell);
+            // The next focus refresh can be 150 ms off.
+            self.keep_input_on_lock();
         }
     }
 }

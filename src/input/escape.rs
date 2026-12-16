@@ -205,4 +205,40 @@ mod tests {
         );
         assert!(ends_pointer_grab(&pointer, |_| false));
     }
+
+    #[test]
+    fn a_lock_ends_a_grab_and_a_held_finger_but_not_a_press_made_since() {
+        use crate::input::session_lock::{end_grabs, is_held};
+        use smithay::{backend::input::InputTime, input::touch::DownEvent};
+
+        let (mut compositor, mut seat, pointer) = seat();
+        let touch = seat.add_touch();
+        let start = GrabStartData {
+            focus: None,
+            button: 0x110,
+            location: Point::default(),
+        };
+        pointer.set_grab(
+            &mut compositor,
+            OwnGrab(start),
+            SERIAL_COUNTER.next_serial(),
+            Focus::Clear,
+        );
+        let down = DownEvent {
+            slot: Some(0).into(),
+            location: Point::default(),
+            serial: SERIAL_COUNTER.next_serial(),
+            time: InputTime::from_millis(0),
+        };
+        touch.down(&mut compositor, None, &down);
+        assert!(is_held(&seat) && touch.is_grabbed());
+
+        end_grabs(&seat, &mut compositor);
+        assert!(!pointer.is_grabbed() && !touch.is_grabbed());
+
+        pointer.button(&mut compositor, &left(ButtonState::Pressed));
+        touch.down(&mut compositor, None, &down);
+        assert!(pointer.is_grabbed() && touch.is_grabbed());
+        assert!(!is_held(&seat), "a press on the lock screen is its own");
+    }
 }
