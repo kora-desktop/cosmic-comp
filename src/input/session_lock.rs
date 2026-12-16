@@ -11,7 +11,10 @@ use smithay::{
     input::{
         Seat, SeatHandler,
         pointer::{ButtonEvent, ClickGrab},
-        tablet::tool::{ProximityInEvent, ProximityOutEvent, TabletToolHandle},
+        tablet::{
+            TabletSeatTrait,
+            tool::{ProximityInEvent, ProximityOutEvent, TabletToolHandle},
+        },
         touch::TouchDownGrab,
     },
     utils::{SERIAL_COUNTER, Serial},
@@ -97,6 +100,10 @@ impl State {
             seat.modifiers_shortcut_queue().clear();
             end_popups(&seat);
             end_grabs(&seat, self);
+            // The lock screen has no surface yet, so every pen takes leave of what it was over.
+            for tool in seat.tablet_seat().get_tools().into_values() {
+                self.lift_tool(&tool, InputTime::now());
+            }
         }
         Common::refresh_focus(self);
     }
@@ -167,24 +174,29 @@ impl State {
                 })
             })
         };
+        if elsewhere {
+            self.lift_tool(tool, time);
+        }
+    }
+
+    /// Takes a pen in reach off what it is over, then back over nothing: the client sees it
+    /// lift and leave, as a cancelled finger. Ending its grab alone would first move it there.
+    fn lift_tool(&mut self, tool: &TabletToolHandle<State>, time: InputTime) {
         let (Some(tablet), Some(location)) = (tool.current_tablet(), tool.current_location())
         else {
             return;
         };
-        if elsewhere {
-            // Out of reach and back over nothing: ending its grab would first move it there.
-            let serial = SERIAL_COUNTER.next_serial();
-            tool.proximity_out(self, &ProximityOutEvent { serial, time });
-            tool.unset_grab(self, serial, time);
-            tool.frame(self, time);
-            let axis = None;
-            let back = ProximityInEvent {
-                location,
-                axis,
-                serial,
-                time,
-            };
-            tool.proximity_in(self, None, tablet, &back);
-        }
+        let serial = SERIAL_COUNTER.next_serial();
+        tool.proximity_out(self, &ProximityOutEvent { serial, time });
+        tool.unset_grab(self, serial, time);
+        tool.frame(self, time);
+        let axis = None;
+        let back = ProximityInEvent {
+            location,
+            axis,
+            serial,
+            time,
+        };
+        tool.proximity_in(self, None, tablet, &back);
     }
 }
