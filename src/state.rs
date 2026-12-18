@@ -266,6 +266,7 @@ impl ClientData for ClientState {
         }
         self.evlh.insert_idle(move |state| {
             crate::display_grants::client_gone(state, &client_id);
+            state.cover_if_lock_client_gone();
             if let BackendData::Kms(kms_state) = &mut state.backend {
                 for device in kms_state.drm_devices.values_mut() {
                     if device.inner.active_clients.remove(&client_id)
@@ -1550,6 +1551,7 @@ impl Common {
         // sticky window
         for set in shell.workspaces().sets.values() {
             set.sticky_layer.mapped().for_each(|mapped| {
+                mapped.frame_shown(output, render_element_states);
                 for (window, _) in mapped.windows() {
                     window.with_surfaces(processor(None));
                 }
@@ -1564,6 +1566,7 @@ impl Common {
                     .with_surfaces(owned_processor(None, owner.clone()));
             }
             space.mapped().for_each(|mapped| {
+                mapped.frame_shown(output, render_element_states);
                 for (window, _) in mapped.windows() {
                     window.with_surfaces(owned_processor(None, owner.clone()));
                 }

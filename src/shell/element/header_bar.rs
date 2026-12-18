@@ -334,8 +334,19 @@ pub struct TrayEntry<Message> {
     pub label: String,
     /// A stateful command that is currently running.
     pub on: bool,
-    /// Baseline chrome (Screenshot, Record) that the integrated header shows at every width.
-    pub fixed: bool,
+}
+
+/// The integrated header's one capture button.
+#[derive(Clone, Debug)]
+struct Capture<Message> {
+    recording: bool,
+    menu: Message,
+    stop: Message,
+}
+
+/// The capture button's widget id, which its menu hangs from.
+pub(crate) fn capture_button_id() -> iced_core::widget::Id {
+    iced_core::widget::Id::new("header-capture")
 }
 
 /// A control the keyboard can stand on in a Halo, in the order Tab walks them.
@@ -343,6 +354,8 @@ pub struct TrayEntry<Message> {
 pub enum HaloControl {
     Glyph,
     Chip,
+    /// Screenshot and Record behind one button, which stops a recording directly.
+    Capture,
     Tray(usize),
     /// An app's toggle on its Halo; the entries are [`TrayEntry`]s with `on` as its state.
     QuickSetting(usize),
@@ -385,6 +398,7 @@ pub struct HeaderBar<'a, Message> {
     on_right_click: Option<Message>,
     /// The app glyph's own press — the window's commands.
     on_commands: Option<Message>,
+    capture: Option<Capture<Message>>,
     tray: Vec<TrayEntry<Message>>,
     quick_settings: Vec<TrayEntry<Message>>,
     on_new_window: Option<Message>,
@@ -425,6 +439,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             on_maximize: None,
             on_right_click: None,
             on_commands: None,
+            capture: None,
             tray: Vec::new(),
             quick_settings: Vec::new(),
             on_new_window: None,
@@ -577,6 +592,16 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
         self
     }
 
+    /// The capture button: `menu` opens its choices, `stop` ends the recording in progress.
+    pub fn capture(mut self, recording: bool, menu: Message, stop: Message) -> Self {
+        self.capture = Some(Capture {
+            recording,
+            menu,
+            stop,
+        });
+        self
+    }
+
     /// The window's most urgent run, and what a press on its chip sends.
     pub fn run(mut self, run: Option<HaloRun>, on_press: Message) -> Self {
         self.run = run.map(|run| (run, on_press));
@@ -592,11 +617,17 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
     /// The controls this header shows at its width, in Tab order.
     pub fn controls(&self) -> Vec<HaloControl> {
         use HaloControl::*;
-        [Glyph, Chip]
+        // The integrated header keeps Fullscreen with the optional actions.
+        let window = if self.theme.is_some_and(uses_integrated_header) {
+            [NewWindow, Fullscreen, Minimize, Maximize, More, Close]
+        } else {
+            [NewWindow, Minimize, Maximize, Fullscreen, More, Close]
+        };
+        [Glyph, Chip, Capture]
             .into_iter()
             .chain((0..self.tray.len()).map(Tray))
             .chain((0..self.quick_settings.len()).map(QuickSetting))
-            .chain([NewWindow, Minimize, Maximize, Fullscreen, More, Close])
+            .chain(window)
             .filter(|control| self.shows(*control))
             .collect()
     }
@@ -612,23 +643,17 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                 // The glyph is passive; at the narrowest tier it carries the run's action.
                 Glyph => false,
                 Chip => self.run.is_some(),
-                Tray(idx) => self
-                    .tray
-                    .get(idx)
-                    .is_some_and(|entry| wide || entry.fixed || entry.on),
+                Capture => self.capture.is_some(),
+                Tray(idx) => self.tray.get(idx).is_some_and(|entry| wide || entry.on),
                 QuickSetting(idx) => self
                     .quick_settings
                     .get(idx)
                     .is_some_and(|entry| wide || entry.on),
                 NewWindow => wide && self.on_new_window.is_some(),
-                Minimize => tier <= 3 && self.on_minimize.is_some(),
-                Maximize => tier <= 3 && self.on_maximize.is_some(),
+                Minimize => !self.panel && self.on_minimize.is_some(),
+                Maximize => !self.panel && self.on_maximize.is_some(),
                 Fullscreen => wide && self.on_fullscreen.is_some(),
-                More => {
-                    tier == 4
-                        && self.on_commands.is_some()
-                        && (self.on_minimize.is_some() || self.on_maximize.is_some())
-                }
+                More => false,
                 Close => self.on_close.is_some(),
             };
         }
@@ -636,6 +661,8 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
         match control {
             Glyph => self.on_commands.is_some(),
             Chip => tier < 4 && self.run.is_some(),
+            // The Halo keeps Screenshot and Record as pins.
+            Capture => false,
             Tray(idx) => self
                 .tray
                 .get(idx)
@@ -654,6 +681,13 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
         match control {
             HaloControl::Glyph | HaloControl::More => self.on_commands.clone(),
             HaloControl::Chip => self.run.as_ref().map(|(_, message)| message.clone()),
+            HaloControl::Capture => self.capture.as_ref().map(|capture| {
+                if capture.recording {
+                    capture.stop.clone()
+                } else {
+                    capture.menu.clone()
+                }
+            }),
             HaloControl::Tray(idx) => self.tray.get(idx).map(|entry| entry.message.clone()),
             HaloControl::QuickSetting(idx) => self
                 .quick_settings
@@ -783,7 +817,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
     }
 
     /// Design #308: one opaque row inside the frame with a passive glyph, the
-    /// app's name and the controls its tier keeps. The narrowest folds Park and Fill behind ⋯.
+    /// app's name and the controls its tier keeps. Only a panel drops Park and Fill.
     fn into_integrated_element(
         self,
         theme: &'a CompTheme,
@@ -881,11 +915,20 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             .compositor_managed(true);
 
         // Capture, active pins and enabled quick settings stay at every width;
-        // the rest of the optional actions only on wide headers.
+        // the other pins and quick settings only on wide headers.
         let mut optional = row![]
             .spacing(theme.spacing_0_5())
             .align_y(Alignment::Center);
         let mut any_optional = false;
+        if let Some((capture, message)) = self
+            .capture
+            .as_ref()
+            .zip(self.control_message(HaloControl::Capture))
+        {
+            let button = capture_button(capture.recording, message, controls, theme);
+            optional = optional.push(container(button).id(capture_button_id()));
+            any_optional = true;
+        }
         for (idx, entry) in self.tray.iter().enumerate() {
             if self.shows(HaloControl::Tray(idx)) {
                 let button = halo_button(
@@ -920,12 +963,15 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                 any_optional = true;
             }
         }
+        let mut actions = row![]
+            .spacing(theme.spacing_0_5())
+            .align_y(Alignment::Center);
         if let Some(message) = self
             .on_new_window
             .clone()
             .filter(|_| self.shows(HaloControl::NewWindow))
         {
-            optional = optional.push(window_control(
+            actions = actions.push(window_control(
                 HaloControl::NewWindow,
                 icons::PLUS,
                 message,
@@ -933,12 +979,26 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                 controls,
                 theme,
             ));
-            any_optional = true;
         }
-
-        let mut actions = row![]
-            .spacing(theme.spacing_0_5())
-            .align_y(Alignment::Center);
+        if let Some(message) = self
+            .on_fullscreen
+            .clone()
+            .filter(|_| self.shows(HaloControl::Fullscreen))
+        {
+            let icon = if self.fullscreen {
+                icons::SHRINK
+            } else {
+                icons::FULLSCREEN
+            };
+            actions = actions.push(window_control(
+                HaloControl::Fullscreen,
+                icon,
+                message,
+                fullscreen_label(self.fullscreen),
+                controls,
+                theme,
+            ));
+        }
         for (control, icon, message, label) in [
             (
                 HaloControl::Minimize,
@@ -951,22 +1011,6 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                 icons::MAXIMIZE_2,
                 self.on_maximize.clone(),
                 fill_label(controls.filled, theme),
-            ),
-            (
-                HaloControl::Fullscreen,
-                if self.fullscreen {
-                    icons::SHRINK
-                } else {
-                    icons::FULLSCREEN
-                },
-                self.on_fullscreen.clone(),
-                fullscreen_label(self.fullscreen),
-            ),
-            (
-                HaloControl::More,
-                icons::MORE_HORIZONTAL,
-                self.on_commands.clone(),
-                fl!("halo-all-commands"),
             ),
             (
                 HaloControl::Close,
@@ -987,7 +1031,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
         } else {
             theme.radius_window()[0]
         };
-        let mut header = app_header(theme.header_theme(self.app_identity))
+        let mut header = app_header(&**theme)
             .window_header_style(WindowHeaderStyle::Integrated)
             .title(Some(&self.title))
             .focused(self.focused)
@@ -1653,6 +1697,47 @@ fn window_control<'a, Message: Clone + 'static>(
     control_tooltip(button, label, controls.menu_open, theme)
 }
 
+/// Capture opens its menu; while the window records it is a red, breathing Stop recording.
+fn capture_button<'a, Message: Clone + 'static>(
+    recording: bool,
+    message: Message,
+    controls: Controls,
+    theme: &'a CompTheme,
+) -> Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> {
+    use icetron_p::icetron_themes::icons::kora::WindowControl;
+    let label = if recording {
+        fl!("window-menu-stop-recording")
+    } else {
+        fl!("halo-capture")
+    };
+    if kora::draws(theme) && recording {
+        let focused = controls.focus == Some((HaloControl::Capture, true));
+        let glyph = kora::ControlGlyph::Pulsing(WindowControl::RecordingActive);
+        let button = kora::control_button(glyph, Some(message), false, focused, theme);
+        return control_tooltip(button, label, controls.menu_open, theme);
+    }
+    if recording {
+        let role = HaloButtonRole::Tray { on: true };
+        let button = halo_button(
+            icons::CIRCLE,
+            Some(message),
+            label,
+            role,
+            controls.menu_open,
+            theme,
+        );
+        return ringed(controls.focus, HaloControl::Capture, button, theme);
+    }
+    window_control(
+        HaloControl::Capture,
+        icons::CAMERA,
+        message,
+        label,
+        controls,
+        theme,
+    )
+}
+
 fn halo_button<'a, Message: Clone + 'static>(
     icon: icetron_p::icetron_themes::Icon,
     message: Option<Message>,
@@ -1781,7 +1866,6 @@ pub(crate) fn capture_tray(recording: bool) -> Vec<TrayEntry<()>> {
             message: (),
             label: fl!("halo-screenshot-window"),
             on: false,
-            fixed: true,
         },
         TrayEntry {
             icon: icons::CIRCLE,
@@ -1792,9 +1876,20 @@ pub(crate) fn capture_tray(recording: bool) -> Vec<TrayEntry<()>> {
                 fl!("window-menu-record")
             },
             on: recording,
-            fixed: true,
         },
     ]
+}
+
+#[cfg(test)]
+impl HeaderBar<'_, ()> {
+    /// Screenshot and Record as the theme's header offers them: one button, or two pins.
+    pub(crate) fn captures(self, recording: bool) -> Self {
+        if self.theme.is_some_and(uses_integrated_header) {
+            self.capture(recording, (), ())
+        } else {
+            self.tray(capture_tray(recording))
+        }
+    }
 }
 
 /// Explorer's Show hidden files quick setting, as the design draws it.
@@ -1805,7 +1900,6 @@ pub(crate) fn hidden_files(on: bool) -> Vec<TrayEntry<()>> {
         message: (),
         label: "Show hidden files".to_owned(),
         on,
-        fixed: false,
     }]
 }
 
@@ -1903,14 +1997,12 @@ mod tests {
                     message: 6,
                     label: String::new(),
                     on: false,
-                    fixed: false,
                 }])
                 .quick_settings(vec![TrayEntry {
                     icon: icons::EYE_OFF,
                     message: 7,
                     label: String::new(),
                     on: false,
-                    fixed: false,
                 }])
                 .window_width(width)
         };

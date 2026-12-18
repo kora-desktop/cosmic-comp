@@ -267,9 +267,25 @@ pub fn is_animating(output: &Output) -> bool {
 }
 
 impl State {
+    /// Takes the overview down at once, wherever it shows: the session locked.
+    pub fn close_overview(&mut self) {
+        let outputs: Vec<Output> = self.common.shell.read().outputs().cloned().collect();
+        for output in outputs.iter().filter(|output| is_shown(output)) {
+            with(output, |s| {
+                s.interaction = Interaction::default();
+                s.close(Instant::now(), Duration::ZERO);
+            });
+            self.backend.schedule_render(output);
+        }
+        self.common.shell.read().update_suspended();
+    }
+
     /// Opens the overview on the active output, or closes it wherever it shows.
     pub fn toggle_overview(&mut self) {
         let shell = self.common.shell.read();
+        if shell.session_lock.is_some() {
+            return;
+        }
         let theme = shell.theme();
         let duration = if theme.reduced_motion {
             Duration::ZERO

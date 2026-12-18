@@ -1,5 +1,5 @@
 use crate::{
-    shell::{CosmicSurface, MinimizedWindow, Shell, Trigger, element::CosmicMapped},
+    shell::{CosmicSurface, MinimizedWindow, SessionLock, Shell, Trigger, element::CosmicMapped},
     state::{Common, State},
     utils::prelude::*,
     wayland::handlers::{xdg_shell::PopupGrabData, xwayland_keyboard_grab::XWaylandGrabSeatData},
@@ -16,6 +16,7 @@ use smithay::{
         pointer_constraints::{PointerConstraint, with_pointer_constraint},
         seat::WaylandFocus,
         selection::{data_device::set_data_device_focus, primary_selection::set_primary_focus},
+        session_lock::LockSurface,
         shell::wlr_layer::{KeyboardInteractivity, Layer},
     },
 };
@@ -144,6 +145,17 @@ impl FocusStackMut<'_> {
         self.0.insert(target);
     }
 
+    /// Adds `target` behind the window in front, which stays there.
+    pub fn append_behind(&mut self, target: impl Into<FocusTarget>) {
+        let target = target.into();
+        self.0.retain(|w| w.alive());
+        if self.0.contains(&target) {
+            return;
+        }
+        let front = self.0.iter().rposition(|w| !w.is_minimized());
+        self.0.shift_insert(front.unwrap_or(self.0.len()), target);
+    }
+
     pub fn remove<T>(&mut self, target: &T) -> bool
     where
         T: Hash + indexmap::Equivalent<FocusTarget>,
@@ -258,6 +270,12 @@ impl Shell {
             drop(shell);
         }
 
+        // Locked, the window comes forward on unlock at most, and the lock screen keeps the keys.
+        if state.is_locked()
+            && !matches!(target, Some(KeyboardFocusTarget::LockSurface(s)) if SessionLock::drawn(s))
+        {
+            return;
+        }
         update_focus_state(seat, target, state, serial, update_cursor);
 
         state.common.shell.write().update_active();
@@ -296,6 +314,7 @@ impl Shell {
         let workspace = target
             .wl_surface()
             .and_then(|surface| self.workspace_for_surface(&surface));
+        let locked = self.session_lock.is_some();
         let workspace = if let Some(workspace) = workspace {
             self.workspaces_mut()
                 .space_for_handle_mut(&workspace.0)
@@ -307,6 +326,11 @@ impl Shell {
         };
 
         let mut focus_stack = workspace.focus_stack.get_mut(seat);
+        // The window that had the keyboard when the session locked gets it back.
+        if locked {
+            focus_stack.append_behind(target);
+            return;
+        }
         if Some(&target) != focus_stack.last() {
             trace!(?target, "Focusing window.");
             focus_stack.append(target);
@@ -570,7 +594,10 @@ fn update_focus_state(
             }
         } else {
             seat.set_focused_output(None);
-            seat.set_window_output(None);
+            // Locked with no lock screen yet: which window comes back still depends on it.
+            if !state.is_locked() {
+                seat.set_window_output(None);
+            }
         };
     }
 }
@@ -701,8 +728,25 @@ fn raise_with_children(floating_layer: &mut FloatingLayout, focused: &CosmicMapp
 }
 
 impl Common {
+    /// Moves the keyboard to the lock screen, or off everything before it has a surface.
+    pub fn focus_lock_screen(state: &mut State, seat: &Seat<State>) {
+        let target = update_focus_target(
+            &state.common.shell.read(),
+            seat,
+            &seat.active_window_output(),
+        );
+        if seat.get_keyboard().and_then(|k| k.current_focus()) == target {
+            return;
+        }
+        update_focus_state(seat, target.as_ref(), state, None, false);
+        state.common.shell.write().update_active();
+    }
+
     #[profiling::function]
     pub fn refresh_focus(state: &mut State) {
+        if state.is_locked() {
+            state.keep_input_on_lock();
+        }
         let seats = state
             .common
             .shell
@@ -1033,9 +1077,15 @@ pub(crate) fn update_focus_target(
         exclusive_layer_surface_layer(shell),
     );
     if let Some(session_lock) = &shell.session_lock {
+        // Only a lock screen that has drawn hears keys: nothing typed is lost when one that never
+        // draws is replaced (`State::lock_screen_missing`).
+        let ready = |s: &&LockSurface| s.alive() && SessionLock::drawn(s);
         session_lock
             .surfaces
             .get(output)
+            .filter(ready)
+            // Another output's will do, so typing always reaches the lock screen.
+            .or_else(|| session_lock.surfaces.values().find(ready))
             .cloned()
             .map(KeyboardFocusTarget::from)
     } else if let Some(grab) = overlay.filter(|_| held == KeyboardHeld::GameOverlay) {

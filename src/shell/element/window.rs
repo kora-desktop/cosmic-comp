@@ -27,7 +27,10 @@ use smithay::{
         input::{InputTime, KeyState},
         renderer::{
             ImportAll, ImportMem, Renderer,
-            element::{Element, Id as RendererId, Kind, RenderElement, UnderlyingStorage},
+            element::{
+                Element, Id as RendererId, Kind, RenderElement, RenderElementStates,
+                UnderlyingStorage,
+            },
             gles::element::PixelShaderElement,
             glow::GlowRenderer,
             utils::{CommitCounter, DamageSet, OpaqueRegions},
@@ -1298,6 +1301,10 @@ impl CosmicWindow {
             .with_program(|p| p.commands_open.load(Ordering::SeqCst))
     }
 
+    pub fn frame_shown(&self, output: &Output, states: &RenderElementStates) {
+        self.0.frame_shown(output, states);
+    }
+
     /// Super+K: open the palette under the pill, or close it if it is up.
     pub fn toggle_commands(&self, seat: &Seat<State>, loop_handle: &LoopHandle<'static, State>) {
         if !self.0.with_program(|p| p.uses_shell_palette()) {
@@ -2044,6 +2051,8 @@ pub enum Message {
     Action(String),
     Screenshot,
     Record,
+    /// The header's Capture button, which opens its menu.
+    Capture,
     Fullscreen,
     NewWindow,
     /// The run chip: a receipt of the window's most urgent run.
@@ -2171,6 +2180,19 @@ impl Program for CosmicWindowInternal {
                 loop_handle.insert_idle(move |state| {
                     halo::perform_command(state, &surface, seat.as_ref(), &id, app.as_ref());
                 });
+            }
+            Message::Capture => {
+                if let Some((seat, serial)) = last_seat.cloned() {
+                    let query_input = halo::menu_input_query(seat.clone(), serial);
+                    let surface = self.window.clone();
+                    loop_handle.insert_idle(move |state| {
+                        if let Some((start, position)) = query_input() {
+                            halo::open_capture_menu(
+                                state, &surface, &seat, serial, start, position,
+                            );
+                        }
+                    });
+                }
             }
             Message::Commands => {
                 if let Some((seat, serial)) = last_seat.cloned() {
@@ -2447,6 +2469,7 @@ impl CosmicWindowInternal {
             .window_width(fullscreen_width.unwrap_or(win.window.geometry().size.w) as f32)
             .panel(win.window.has_parent())
             .run(runs::halo_run(&win.window), Message::RunChip)
+            .capture(win.window.is_recording(), Message::Capture, Message::Record)
             .app_identity(icetron_p::icetron_themes::AppIdentityId::from_app_id(
                 &win.window.app_id(),
             ));
@@ -2468,12 +2491,21 @@ impl CosmicWindowInternal {
             .window
             .wl_surface()
             .and_then(|surface| crate::wayland::protocols::app_commands::committed(&surface));
+        // One lock for both: a second in the literal below would wait on the first for ever.
+        let (kora_artwork, capture_button) = {
+            let theme = win.theme.lock().unwrap();
+            (
+                icetron_p::prelude::draws_kora_artwork(&**theme),
+                super::header_bar::uses_integrated_header(&theme),
+            )
+        };
         let facts = commands::WindowFacts {
             recording: win.window.is_recording(),
             maximized: win.window.is_maximized(false)
                 || win.fills_output_zone.load(Ordering::Acquire),
             fullscreen: win.fullscreen_output.is_some() || win.window.is_fullscreen(false),
-            kora_artwork: icetron_p::prelude::draws_kora_artwork(&**win.theme.lock().unwrap()),
+            kora_artwork,
+            capture_button,
             resizable: !(min.is_some() && min == win.window.max_size_without_ssd()),
             // A pinned Move to Desktop always opens; the chooser says where it can go.
             on_desktop: true,
@@ -2504,7 +2536,6 @@ impl CosmicWindowInternal {
                     }),
                     label: command.label.clone(),
                     on: command.stateful && command.on,
-                    fixed: commands::is_fixed_pin(&command.id),
                 })
                 .collect(),
         );
@@ -2517,7 +2548,6 @@ impl CosmicWindowInternal {
                         message: Message::Action(format!("{}{}", commands::APP_PREFIX, command.id)),
                         label: command.name.clone(),
                         on: command.active,
-                        fixed: false,
                     })
                     .collect(),
             );

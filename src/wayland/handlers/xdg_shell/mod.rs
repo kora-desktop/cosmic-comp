@@ -99,6 +99,11 @@ impl XdgShellHandler for State {
 
     fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
         let seat = Seat::from_resource(&seat).unwrap();
+        // Nothing but the lock screen has the keyboard while the session is locked.
+        if self.is_locked() {
+            surface.send_popup_done();
+            return;
+        }
         let kind = PopupKind::Xdg(surface);
         let maybe_root = find_popup_root_surface(&kind).ok();
         if maybe_root.is_none() {

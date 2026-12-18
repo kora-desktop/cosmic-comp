@@ -36,6 +36,32 @@ fn propagate_by_default(action: &shortcuts::Action) -> bool {
     )
 }
 
+/// `lock_screen_missing`: nothing on the screen can unlock the session.
+fn allowed_while_locked(action: &Action, lock_screen_missing: bool) -> bool {
+    use shortcuts::action::System;
+    // TODO: Detect if started from login manager or tty, and only allow
+    // `Terminate` if it will return to login manager.
+    match action {
+        Action::Shortcut(shortcuts::Action::System(System::LockScreen)) => lock_screen_missing,
+        Action::Shortcut(
+            shortcuts::Action::Terminate
+            | shortcuts::Action::Debug
+            | shortcuts::Action::System(
+                System::InputSourceSwitch
+                | System::KeyboardBrightnessDown
+                | System::KeyboardBrightnessUp
+                | System::KeyboardBrightnessToggle
+                | System::BrightnessDown
+                | System::BrightnessUp
+                | System::VolumeLower
+                | System::VolumeRaise
+                | System::Mute,
+            ),
+        ) => true,
+        _ => false,
+    }
+}
+
 impl State {
     pub fn handle_action(
         &mut self,
@@ -46,26 +72,7 @@ impl State {
         pattern: shortcuts::Binding,
         direction: Option<Direction>,
     ) {
-        // TODO: Detect if started from login manager or tty, and only allow
-        // `Terminate` if it will return to login manager.
-        if self.common.shell.read().session_lock.is_some()
-            && !matches!(
-                action,
-                Action::Shortcut(shortcuts::Action::Terminate)
-                    | Action::Shortcut(shortcuts::Action::Debug)
-                    | Action::Shortcut(shortcuts::Action::System(
-                        shortcuts::action::System::InputSourceSwitch
-                            | shortcuts::action::System::KeyboardBrightnessDown
-                            | shortcuts::action::System::KeyboardBrightnessUp
-                            | shortcuts::action::System::KeyboardBrightnessToggle
-                            | shortcuts::action::System::BrightnessDown
-                            | shortcuts::action::System::BrightnessUp
-                            | shortcuts::action::System::VolumeLower
-                            | shortcuts::action::System::VolumeRaise
-                            | shortcuts::action::System::Mute,
-                    ))
-            )
-        {
+        if self.is_locked() && !allowed_while_locked(&action, self.lock_screen_missing()) {
             return;
         }
 
@@ -146,7 +153,7 @@ impl State {
 
         // Matches the guards on the `NextWorkspace`/`PreviousWorkspace` shortcut arms below;
         // the gesture path reaches the same helpers and must not bypass them.
-        if !workspaces_enabled() {
+        if !workspaces_enabled() || self.is_locked() {
             return;
         }
 
@@ -1455,4 +1462,29 @@ fn to_previous_workspace(
         },
         workspace_state,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, allowed_while_locked, shortcuts};
+    use shortcuts::action::System;
+
+    #[test]
+    fn the_lock_shortcut_works_while_locked_only_to_replace_a_missing_lock_screen() {
+        let system = |action| Action::Shortcut(shortcuts::Action::System(action));
+        assert!(!allowed_while_locked(&system(System::LockScreen), false));
+        assert!(allowed_while_locked(&system(System::LockScreen), true));
+        for missing in [false, true] {
+            assert!(allowed_while_locked(&system(System::Mute), missing));
+            for action in [
+                system(System::LogOut),
+                system(System::Terminal),
+                system(System::Screenshot),
+                Action::Shortcut(shortcuts::Action::Spawn("loginctl".into())),
+                Action::Shortcut(shortcuts::Action::Close),
+            ] {
+                assert!(!allowed_while_locked(&action, missing), "{action:?}");
+            }
+        }
+    }
 }

@@ -647,7 +647,11 @@ impl Program for ContextMenu {
                 self.keep_open.store(true, Ordering::SeqCst);
                 if let Some(palette) = self.palette.as_ref() {
                     use crate::shell::element::window::commands;
-                    let outcome = commands::toggle_pin(&palette.app_id, &id);
+                    let capture_button = palette
+                        .commands
+                        .iter()
+                        .any(|c| commands::CAPTURE.contains(&c.id.as_str()) && !c.pinnable);
+                    let outcome = commands::toggle_pin(&palette.app_id, &id, capture_button);
                     let app_id = palette.app_id.clone();
                     loop_handle.insert_idle(move |state| {
                         if outcome != icetron_p::prelude::PinOutcome::Full {
@@ -2524,6 +2528,13 @@ pub(crate) fn close_halo_menu(seat: &Seat<State>, state: &mut State) {
             }
         });
     }
+    if let Some(touch) = seat.get_touch() {
+        state.common.event_loop_handle.insert_idle(move |state| {
+            if touch.is_grabbed() {
+                touch.unset_grab(state);
+            }
+        });
+    }
 }
 
 fn route_menu_key(
@@ -2679,6 +2690,7 @@ pub(crate) fn close_palette(seat: &Seat<State>, state: &mut State) {
 
 /// The palette's keyboard grab lives and dies with its pointer grab.
 fn release_palette_keyboard(seat: &Seat<State>, data: &mut State) {
+    crate::shell::element::window::HaloKeyboardGrab::menu_closed(seat, data);
     if let Some(keyboard) = seat.get_keyboard()
         && keyboard.with_grab(|_, grab| grab.is::<PaletteKeyboardGrab>()) == Some(true)
     {
