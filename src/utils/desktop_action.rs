@@ -226,7 +226,7 @@ fn for_app_in(app_id: &str, dirs: Vec<std::path::PathBuf>) -> Option<DesktopApp>
     }
     let mut seen = HashSet::new();
     let mut best: Option<(Closeness, DesktopEntry)> = None;
-    for path in freedesktop_desktop_entry::Iter::new(dirs.into_iter()) {
+    for path in freedesktop_desktop_entry::Iter::new(dirs.clone().into_iter()) {
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -247,6 +247,27 @@ fn for_app_in(app_id: &str, dirs: Vec<std::path::PathBuf>) -> Option<DesktopApp>
         }
     }
     best.and_then(|(_, entry)| DesktopApp::from_entry(&entry))
+        .or_else(|| extended(id, &dirs))
+}
+
+/// The entry whose reverse-DNS desktop id `id` extends by dotted parts, as a helper window of an
+/// app names itself (`org.example.App.picker`): the taskbar's rule too.
+fn extended(id: &str, dirs: &[std::path::PathBuf]) -> Option<DesktopApp> {
+    let mut rest = id;
+    while let Some((head, _)) = rest.rsplit_once('.') {
+        // Never a bare domain part such as `org`.
+        if !head.contains('.') {
+            return None;
+        }
+        for dir in dirs {
+            let path = dir.join(format!("{head}.desktop"));
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                return DesktopApp::from_content(&path, &content);
+            }
+        }
+        rest = head;
+    }
+    None
 }
 
 /// How closely a window's app id names a desktop entry; later variants are closer.
@@ -386,6 +407,24 @@ mod tests {
         for_app_in(app_id, vec![dir.to_path_buf()]).and_then(|app| app.name)
     }
 
+    /// The file picker Files opens for another app names itself after Files' id, and its
+    /// header shows Files' icon.
+    #[test]
+    fn a_helper_window_takes_the_entry_its_id_extends() {
+        let dir = apps_dir(
+            "extends",
+            &[(
+                "inc.kora.explorer.desktop",
+                "Name=Files\nIcon=inc.kora.explorer",
+            )],
+        );
+        let picker = for_app_in("inc.kora.explorer.picker", vec![dir.clone()]).unwrap();
+        assert_eq!(picker.name.as_deref(), Some("Files"));
+        assert_eq!(picker.icon.as_deref(), Some("inc.kora.explorer"));
+        assert!(name_for("inc.kora.explorers", &dir).is_none());
+        assert!(name_for("inc.other.picker", &dir).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
     /// Audacity 4's entry says `StartupWMClass=Audacity 4`, its window `Audacity4`.
     #[test]
     fn a_window_finds_its_entry_despite_case_and_punctuation() {
