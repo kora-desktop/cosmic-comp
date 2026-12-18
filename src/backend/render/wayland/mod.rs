@@ -110,6 +110,7 @@ pub fn push_render_elements_from_surface_tree<R>(
                                 renderer,
                                 states,
                                 blur_geo,
+                                location.to_logical(scale),
                                 scale.x,
                                 radii,
                                 blur_strength,

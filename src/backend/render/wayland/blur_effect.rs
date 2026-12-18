@@ -17,7 +17,7 @@ use smithay::{
                 UniformName, UniformType, UniformValue, ffi,
             },
             sync::SyncPoint,
-            utils::{CommitCounter, DamageSet},
+            utils::{CommitCounter, DamageSet, RendererSurfaceStateUserData, SurfaceView},
         },
     },
     utils::{
@@ -29,7 +29,7 @@ use tracing::trace;
 
 use crate::{
     backend::render::{
-        element::AsGlowRenderer, thread_user_data, wayland::clipped_surface::ClippingShader,
+        element::AsGlowRenderer, thread_user_data, wayland::clipped_surface::CLIPPING_SHADER,
     },
     wayland::handlers::background_effect::ComputedBlurRegionCachedState,
 };
@@ -321,10 +321,28 @@ static BLUR_PARAMS: LazyLock<Vec<BlurParameters>> = LazyLock::new(|| {
 pub struct BlurShaders {
     down: GlesTexProgram,
     up: GlesTexProgram,
+    /// Draws the blurred backdrop: the clipping program, following its surface's content.
+    backdrop: GlesTexProgram,
 }
 
 impl BlurShaders {
     pub fn compile(renderer: &mut GlesRenderer) -> Result<BlurShaders, GlesError> {
+        let backdrop = renderer.compile_custom_texture_shader(
+            CLIPPING_SHADER.replace("//_DEFINES_", "//_DEFINES_\n#define FOLLOW_CONTENT"),
+            &[
+                UniformName::new("geo_size", UniformType::_2f),
+                UniformName::new("corner_radius", UniformType::_4f),
+                UniformName::new("input_to_geo", UniformType::Matrix3x3),
+                UniformName::new("noise", UniformType::_1f),
+                UniformName::new("scale", UniformType::_1f),
+                UniformName::new("saturation", UniformType::_1f),
+                UniformName::new("frost_tint", UniformType::_1f),
+                UniformName::new("border", UniformType::_1f),
+                UniformName::new("content", UniformType::_1i),
+                UniformName::new("content_alpha", UniformType::_1f),
+                UniformName::new("content_map", UniformType::_4f),
+            ],
+        )?;
         let up = renderer.compile_custom_texture_shader(
             BLUR_UPSAMPLE_SHADER,
             &[
@@ -340,7 +358,7 @@ impl BlurShaders {
             ],
         )?;
 
-        Ok(BlurShaders { up, down })
+        Ok(BlurShaders { up, down, backdrop })
     }
 
     pub fn get<R: AsGlowRenderer>(renderer: &R) -> Self {
@@ -506,6 +524,76 @@ pub struct BlurElement {
     /// and the blur pops instead of fading.
     alpha: f32,
     uniforms: Vec<Uniform<'static>>,
+    content: Option<BlurContent>,
+}
+
+/// The surface drawn over a backdrop. The backdrop's strength follows it pixel by pixel, so the
+/// two fade as one picture: drawn at the surface's alpha alone, the backdrop shows through
+/// translucent content and leads it while the surface fades in.
+#[derive(Debug, Clone)]
+struct BlurContent {
+    texture: GlesTexture,
+    /// The alpha the surface's content is drawn with.
+    alpha: f32,
+    /// Where the backdrop's rect lies in `texture`: origin, then span.
+    map: [f32; 4],
+}
+
+/// Where `rect` lies in the texture of a surface whose buffer is drawn at `origin` through
+/// `view`, as origin and span in texture coordinates. All in output-local logical space.
+fn content_map(
+    rect: Rectangle<f64, Logical>,
+    origin: Point<f64, Logical>,
+    view: SurfaceView,
+    buffer: Size<f64, Logical>,
+    y_inverted: bool,
+) -> Option<[f32; 4]> {
+    if view.dst.w <= 0 || view.dst.h <= 0 || buffer.w <= 0. || buffer.h <= 0. {
+        return None;
+    }
+    let (sx, sy) = (
+        view.src.size.w / view.dst.w as f64,
+        view.src.size.h / view.dst.h as f64,
+    );
+    let x = (view.src.loc.x + (rect.loc.x - origin.x) * sx) / buffer.w;
+    let y = (view.src.loc.y + (rect.loc.y - origin.y) * sy) / buffer.h;
+    let (w, h) = (rect.size.w * sx / buffer.w, rect.size.h * sy / buffer.h);
+    let (y, h) = if y_inverted { (1. - y, -h) } else { (y, h) };
+    Some([x as f32, y as f32, w as f32, h as f32])
+}
+
+/// Binds the content texture to unit 1 for the backdrop program. False when it cannot be
+/// sampled as a 2D texture (an external image), and the backdrop then follows alpha alone.
+fn bind_content(frame: &mut GlesFrame<'_, '_>, texture: &GlesTexture) -> bool {
+    frame
+        .with_context(|gl| unsafe {
+            for _ in 0..8 {
+                if gl.GetError() == ffi::NO_ERROR {
+                    break;
+                }
+            }
+            gl.ActiveTexture(ffi::TEXTURE1);
+            gl.BindTexture(ffi::TEXTURE_2D, texture.tex_id());
+            let bound = gl.GetError() == ffi::NO_ERROR;
+            if bound {
+                // A texture never drawn yet has the mipmapped default, which reads as incomplete.
+                gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MIN_FILTER, ffi::LINEAR as i32);
+                gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MAG_FILTER, ffi::LINEAR as i32);
+            } else {
+                gl.BindTexture(ffi::TEXTURE_2D, 0);
+            }
+            gl.ActiveTexture(ffi::TEXTURE0);
+            bound
+        })
+        .unwrap_or(false)
+}
+
+fn unbind_content(frame: &mut GlesFrame<'_, '_>) {
+    let _ = frame.with_context(|gl| unsafe {
+        gl.ActiveTexture(ffi::TEXTURE1);
+        gl.BindTexture(ffi::TEXTURE_2D, 0);
+        gl.ActiveTexture(ffi::TEXTURE0);
+    });
 }
 
 impl BlurElement {
@@ -574,20 +662,41 @@ impl BlurElement {
         )
     }
 
+    /// `origin` is where the surface's own buffer is drawn, so the backdrop can follow it.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_surface<R: ImportAll + AsGlowRenderer>(
         renderer: &mut R,
         states: &SurfaceData,
         geometry: Rectangle<f64, Logical>,
+        origin: Point<f64, Logical>,
         output_scale: f64,
         radii: [u8; 4],
         strength: usize,
         alpha: f32,
-    ) -> Result<Vec<Self>, R::Error> {
+    ) -> Result<Vec<Self>, R::Error>
+    where
+        R::TextureId: 'static,
+    {
         // Blur disabled in config means no blur element at all, rather than a
         // zero-strength one that still pays for the blit and the passes.
         if !blur_enabled() {
             return Ok(Vec::new());
         }
+
+        let surface_content = states
+            .data_map
+            .get::<RendererSurfaceStateUserData>()
+            .and_then(|data| {
+                let data = data.lock().unwrap();
+                if data.buffer_transform() != Transform::Normal {
+                    return None;
+                }
+                let view = data.view()?;
+                let buffer = data.buffer_size()?.to_f64();
+                let texture = data.texture::<R::TextureId>(renderer.context_id())?;
+                let texture = R::tex_to_gl(&renderer.glow_renderer().context_id(), texture)?;
+                Some((texture, view, buffer))
+            });
 
         let mut blur_region_state = states.cached_state.get::<ComputedBlurRegionCachedState>();
         let blur = blur_region_state.current().clone();
@@ -775,7 +884,25 @@ impl BlurElement {
             );
             slot += 1;
             match element {
-                Ok(Some(element)) => elements.push(element),
+                Ok(Some(mut element)) => {
+                    element.content =
+                        surface_content
+                            .as_ref()
+                            .and_then(|(texture, view, buffer)| {
+                                Some(BlurContent {
+                                    texture: texture.clone(),
+                                    alpha,
+                                    map: content_map(
+                                        rect_geo,
+                                        origin,
+                                        *view,
+                                        *buffer,
+                                        texture.is_y_inverted(),
+                                    )?,
+                                })
+                            });
+                    elements.push(element)
+                }
                 Ok(None) => {}
                 Err(err) => {
                     // `seen` was taken above; a renderer error must not wipe
@@ -924,7 +1051,7 @@ impl BlurElement {
             extended_offset,
             element_size,
             scaling_shaders: BlurShaders::get(renderer),
-            render_shader: ClippingShader::get(renderer),
+            render_shader: BlurShaders::get(renderer).backdrop,
             offset: state.offset,
             passes: state.passes,
             alpha,
@@ -956,6 +1083,7 @@ impl BlurElement {
                 })
                 .collect(),
             uniforms,
+            content: None,
         }))
     }
 }
@@ -1157,9 +1285,20 @@ where
 
         // `render_blur` swaps an even number of times, so the result is in `tex`.
         if let Some(tex) = texture_ref.as_ref().map(|entry| &entry.tex) {
-            BorrowMut::<GlesFrame>::borrow_mut(<R as AsGlowRenderer>::glow_frame_mut(frame))
-                .override_default_tex_program(self.render_shader.clone(), self.uniforms.clone());
-            frame.render_texture_from_to(
+            let gles_frame =
+                BorrowMut::<GlesFrame>::borrow_mut(<R as AsGlowRenderer>::glow_frame_mut(frame));
+            let content = self
+                .content
+                .as_ref()
+                .filter(|content| bind_content(gles_frame, &content.texture));
+            let mut uniforms = self.uniforms.clone();
+            uniforms.extend([
+                Uniform::new("content", UniformValue::_1i(1)),
+                Uniform::new("content_alpha", content.map_or(-1., |content| content.alpha)),
+                Uniform::new("content_map", content.map_or([0.; 4], |content| content.map)),
+            ]);
+            gles_frame.override_default_tex_program(self.render_shader.clone(), uniforms);
+            let drawn = frame.render_texture_from_to(
                 tex,
                 src,
                 dst,
@@ -1170,9 +1309,14 @@ where
                 // otherwise keeps an opaque blur until it is destroyed, so the
                 // blur pops rather than fading with everything else.
                 self.alpha,
-            )?;
-            BorrowMut::<GlesFrame>::borrow_mut(<R as AsGlowRenderer>::glow_frame_mut(frame))
-                .clear_tex_program_override();
+            );
+            let gles_frame =
+                BorrowMut::<GlesFrame>::borrow_mut(<R as AsGlowRenderer>::glow_frame_mut(frame));
+            gles_frame.clear_tex_program_override();
+            if content.is_some() {
+                unbind_content(gles_frame);
+            }
+            drawn?;
         }
         Ok(())
     }
@@ -1421,6 +1565,10 @@ fn render_blur(
     // since we render PASSES * 2 (downscale and upscale), so the number of swaps is always even.
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "blur_gl_tests.rs"]
+mod gl_tests;
 
 #[cfg(test)]
 mod tests {

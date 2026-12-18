@@ -41,6 +41,29 @@ uniform float saturation;  // 1.0 leaves saturation unchanged
 uniform float frost_tint;  // 0.0 disables the white overlay
 uniform float border;      // 0.0 disables the hairline border
 
+#if defined(FOLLOW_CONTENT)
+// The blur backdrop's variant: the surface drawn over it, so the backdrop fades
+// as if the two were one picture faded together.
+uniform sampler2D content;
+// The alpha the surface's content is drawn with; below 0 when there is none.
+uniform float content_alpha;
+// Where the backdrop's rect lies in the content texture: origin, then span.
+uniform vec4 content_map;
+
+// How strongly to draw the backdrop under content drawn at coverage `covered`,
+// so the screen behind shows through as much as the whole faded at `alpha`.
+float follow_content(float alpha, vec2 coords) {
+    if (content_alpha < 0.0) {
+        return alpha;
+    }
+    float covered = content_alpha * texture2D(content, content_map.xy + coords * content_map.zw).a;
+    if (covered >= 0.999) {
+        return alpha;
+    }
+    return clamp((alpha - covered) / (1.0 - covered), 0.0, 1.0);
+}
+#endif
+
 float rounding_alpha(vec2 coords, vec2 size, float half_px) {
     vec2 center;
     float radius;
@@ -152,7 +175,11 @@ void main() {
     }
 
     // Apply final alpha and tint.
+    #if defined(FOLLOW_CONTENT)
+    color *= follow_content(alpha, coords_geo.xy);
+    #else
     color *= alpha;
+    #endif
 
     #if defined(DEBUG_FLAGS)
     if (tint == 1.0)
