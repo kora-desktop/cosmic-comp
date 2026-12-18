@@ -51,8 +51,9 @@ use crate::{
     wayland::{
         handlers::image_copy_capture::{
             LIVE_CAPTURE_TICK, ParkedTarget, SessionData, SessionUserData, ask_to_draw,
-            constraints_for_output_sized, constraints_for_toplevel, toplevel_capture_size,
-            workspace_capture_size, workspace_damage_tracker,
+            constraints_for_output_sized, constraints_for_toplevel, toplevel_capture_scale,
+            toplevel_capture_size, toplevel_damage_tracker, tracks_scale, workspace_capture_size,
+            workspace_damage_tracker,
         },
         protocols::{kora_image_capture_size::capture_size_hint, workspace::WorkspaceHandle},
     },
@@ -789,12 +790,20 @@ pub fn render_window_to_buffer(
         session.update_constraints(constraints);
 
         if let Some(data) = session.user_data().get::<SessionData>() {
-            let size = capture_size.to_logical(1, Transform::Normal).to_physical(1);
             *data.lock().unwrap() =
-                SessionUserData::new(OutputDamageTracker::new(size, 1.0, Transform::Normal));
+                SessionUserData::new(toplevel_damage_tracker(geometry.size, capture_size));
         }
         frame.fail(CaptureFailureReason::BufferConstraints);
         return;
+    }
+    if let Some(data) = session.user_data().get::<SessionData>() {
+        let mut data = data.lock().unwrap();
+        if !tracks_scale(
+            &data.dt,
+            toplevel_capture_scale(geometry.size, capture_size),
+        ) {
+            data.dt = toplevel_damage_tracker(geometry.size, capture_size);
+        }
     }
 
     // A live preview gets at most one picture per tick, however often the window draws.
@@ -842,17 +851,17 @@ pub fn render_window_to_buffer(
     {
         let _capture = CapturePass::begin();
         // A preview-sized capture draws the window scaled down into it.
-        let scale = if geometry.size.w > 0 {
-            f64::from(capture_size.w) / f64::from(geometry.size.w)
-        } else {
-            1.0
-        };
-        let captured = capture_size.to_logical(1, Transform::Normal);
+        let scale = toplevel_capture_scale(geometry.size, capture_size);
         let mut elements: Vec<_> = additional_damage
             .into_iter()
             .filter_map(|rect| {
-                let logical_rect = rect.to_logical(1, Transform::Normal, &capture_size);
-                logical_rect.intersection(Rectangle::from_size(captured))
+                // The damage tracker measures at `scale`, so buffer damage is shrunk back.
+                let logical_rect = rect
+                    .to_logical(1, Transform::Normal, &capture_size)
+                    .to_f64()
+                    .downscale(scale)
+                    .to_i32_up();
+                logical_rect.intersection(Rectangle::from_size(geometry.size))
             })
             .map(DamageElement::new)
             .map(WindowCaptureElement::<R>::from)
