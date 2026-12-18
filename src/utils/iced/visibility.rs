@@ -439,6 +439,7 @@ mod tests {
     fn a_context_menu_moves_on_the_theme_s_motion() {
         use icetron_p::icetron_themes::{LayerMotion, MotionCurve, MotionPose};
         let mut motion = CompTheme::default().motion;
+        motion.surfaces.context_menu = None; // Themes now default to the kit's menu motion.
         assert_eq!(
             Visibility::context_menu(motion),
             Visibility::fade_rise(motion),
