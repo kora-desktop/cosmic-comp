@@ -1006,9 +1006,20 @@ mod tests {
     }
 
     #[test]
+    fn popovers_and_menus_the_theme_leaves_alone_move_as_the_kit_s() {
+        let motion = CompTheme::default().motion;
+        let kit = kit();
+        assert_eq!(Role::Popover.motion(&motion.surfaces), kit.popover);
+        assert_eq!(Role::ContextMenu.motion(&motion.surfaces), kit.context_menu);
+    }
+
+    #[test]
     fn a_role_the_theme_leaves_alone_is_fade_rise() {
         let motion = CompTheme::default().motion;
-        for role in ROLES {
+        let alone = ROLES
+            .into_iter()
+            .filter(|role| !matches!(role, Role::Popover | Role::ContextMenu));
+        for role in alone {
             assert_eq!(role.motion(&motion.surfaces), None);
             assert_eq!(Style::for_role(role, &motion), Style::FadeRise);
         }
