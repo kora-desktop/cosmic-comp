@@ -1294,8 +1294,14 @@ where
             let mut uniforms = self.uniforms.clone();
             uniforms.extend([
                 Uniform::new("content", UniformValue::_1i(1)),
-                Uniform::new("content_alpha", content.map_or(-1., |content| content.alpha)),
-                Uniform::new("content_map", content.map_or([0.; 4], |content| content.map)),
+                Uniform::new(
+                    "content_alpha",
+                    content.map_or(-1., |content| content.alpha),
+                ),
+                Uniform::new(
+                    "content_map",
+                    content.map_or([0.; 4], |content| content.map),
+                ),
             ]);
             gles_frame.override_default_tex_program(self.render_shader.clone(), uniforms);
             let drawn = frame.render_texture_from_to(

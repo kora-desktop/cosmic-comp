@@ -201,7 +201,12 @@ fn gles_the_backdrop_fades_with_its_surface_as_one_picture() -> anyhow::Result<(
             }
         }
         // Outside the card the screen is untouched at every step.
-        for (x, y) in [(4, 4), (AT - 3, AT + 10), (AT + SIDE + 2, AT + 10), (60, 60)] {
+        for (x, y) in [
+            (4, 4),
+            (AT - 3, AT + 10),
+            (AT + SIDE + 2, AT + 10),
+            (60, 60),
+        ] {
             let (got, want) = (pixel(&now, x, y), pixel(&behind, x, y));
             assert!(
                 (0..3).all(|c| (got[c] - want[c]).abs() <= 1.0 / 255.0),
@@ -225,11 +230,24 @@ fn a_rect_maps_into_the_surface_buffer() {
         offset: (0, 0).into(),
     };
     let rect = Rectangle::new((120.0, 70.0).into(), (100.0, 50.0).into());
-    let map = content_map(rect, (100.0, 50.0).into(), view, (200.0, 100.0).into(), false).unwrap();
+    let map = content_map(
+        rect,
+        (100.0, 50.0).into(),
+        view,
+        (200.0, 100.0).into(),
+        false,
+    )
+    .unwrap();
     // 20 logical px in is 10 buffer px into the crop, which starts at 10.
     assert_eq!(map, [0.1, 0.1, 0.25, 0.25]);
-    let flipped =
-        content_map(rect, (100.0, 50.0).into(), view, (200.0, 100.0).into(), true).unwrap();
+    let flipped = content_map(
+        rect,
+        (100.0, 50.0).into(),
+        view,
+        (200.0, 100.0).into(),
+        true,
+    )
+    .unwrap();
     assert_eq!(flipped, [0.1, 0.9, 0.25, -0.25]);
     assert!(content_map(rect, (0.0, 0.0).into(), view, (0.0, 100.0).into(), false).is_none());
 }
