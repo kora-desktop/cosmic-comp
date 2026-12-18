@@ -2,7 +2,6 @@
 
 use std::{
     borrow::Borrow,
-    collections::HashMap,
     sync::Mutex,
     time::{Duration, Instant},
 };

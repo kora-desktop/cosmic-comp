@@ -71,7 +71,7 @@ pub(crate) fn halo_visibility(theme: &CompTheme, visible: bool) -> crate::utils:
 }
 
 /// The integrated header over a fullscreen window drops in from above the output.
-/// `duration_slow` is the design's 200ms `--duration-moderate`.
+/// `durations().moderate` is the design's 200ms `--duration-moderate`.
 pub(crate) fn fullscreen_integrated_visibility(
     theme: &CompTheme,
     visible: bool,
@@ -82,7 +82,7 @@ pub(crate) fn fullscreen_integrated_visibility(
         duration: if theme.reduced_motion {
             std::time::Duration::ZERO
         } else {
-            crate::backend::render::animations::motion::ms(theme.duration_slow())
+            crate::backend::render::animations::motion::ms(theme.durations().moderate)
         },
         opacity_curve: standard,
         translation_curve: standard,
@@ -103,7 +103,7 @@ pub(crate) fn halo_focus_outline(
     crate::utils::iced::FocusOutline {
         focused,
         bottom_border: true,
-        animate: !fullscreen && theme.duration_slower() > 0.0 && theme.window_focus_sweep() > 0.0,
+        animate: !fullscreen && theme.durations().slow > 0.0 && theme.window_focus_sweep() > 0.0,
         duration: std::time::Duration::from_millis(
             theme.window_focus_sweep().max(0.0).round() as u64
         ),
