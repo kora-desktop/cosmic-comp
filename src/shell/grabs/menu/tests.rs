@@ -12,6 +12,7 @@ fn exit_test_grab(
 ) -> MenuGrab {
     let mut theme = CompTheme::default();
     theme.motion.layer_open = std::time::Duration::ZERO;
+    theme.motion.surfaces.context_menu = None; // These menus time their exit by `layer_open`.
     let mut menu = ContextMenu::new(vec![Item::new("New window", |_| {})]);
     menu.halo = halo;
     // Start settled, then enable a long exit: lifecycle tests need no GPU,
@@ -179,7 +180,7 @@ fn halo_dropdown_opts_into_surface_motion_but_legacy_menus_do_not() {
     menu.halo = true;
     assert_eq!(
         menu.visibility(&theme),
-        Some(crate::utils::iced::Visibility::fade_rise(theme.motion))
+        Some(crate::utils::iced::Visibility::context_menu(theme.motion))
     );
 }
 
@@ -265,6 +266,7 @@ fn halo_dropdown_is_transparent_outside_its_blurred_body_and_anchored_at_click()
     let event_loop = calloop::EventLoop::<State>::try_new().unwrap();
     let mut theme = CompTheme::new(Arc::new(DEFAULT_THEME_PAIR.load(true)), true);
     theme.motion.layer_open = std::time::Duration::ZERO; // This test measures the settled body.
+    theme.motion.surfaces.context_menu = None;
     let mut menu = ContextMenu::new(vec![
         Item::new("New Window", |_| {}),
         Item::Separator,

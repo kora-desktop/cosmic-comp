@@ -36,7 +36,7 @@
     - Can be shown instantly without Wayland roundtrip overhead
   </description>
 
-  <interface name="zcosmic_layer_surface_visibility_manager_v1" version="7">
+  <interface name="zcosmic_layer_surface_visibility_manager_v1" version="8">
     <description summary="manager for layer surface visibility">
       This interface allows layer-shell clients to control the visibility
       of their surfaces.
@@ -62,7 +62,7 @@
     </request>
   </interface>
 
-  <interface name="zcosmic_layer_surface_visibility_v1" version="7">
+  <interface name="zcosmic_layer_surface_visibility_v1" version="8">
     <description summary="visibility controller for a layer surface">
       This interface controls whether a layer surface is visible or hidden.
 
@@ -90,6 +90,7 @@
       <entry name="notification" value="8" since="5" summary="a notification toast: the theme's notification motion, or fade"/>
       <entry name="context_menu" value="9" since="5" summary="a context menu: the theme's context menu motion, or fade"/>
       <entry name="modal" value="10" since="5" summary="a modal dialog: the theme's modal motion, or fade"/>
+      <entry name="card" value="11" since="8" summary="a card a dock or panel raises above itself: the theme's card motion, or its panel motion"/>
     </enum>
 
     <request name="destroy" type="destructor">

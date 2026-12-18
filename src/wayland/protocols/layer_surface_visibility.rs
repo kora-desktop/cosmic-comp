@@ -96,7 +96,7 @@ impl LayerSurfaceVisibilityState {
             D,
             zcosmic_layer_surface_visibility_manager_v1::ZcosmicLayerSurfaceVisibilityManagerV1,
             _,
-        >(7, ());
+        >(8, ());
         LayerSurfaceVisibilityState { global }
     }
 
@@ -326,6 +326,9 @@ where
                     }
                     WEnum::Value(zcosmic_layer_surface_visibility_v1::Transition::Modal) => {
                         LayerTransition::Role(Role::Modal)
+                    }
+                    WEnum::Value(zcosmic_layer_surface_visibility_v1::Transition::Card) => {
+                        LayerTransition::Role(Role::Card)
                     }
                     other => {
                         warn!(?other, "SetTransition called with unknown transition value");

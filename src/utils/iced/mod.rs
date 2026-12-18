@@ -1164,6 +1164,9 @@ impl<P: Program + Send + 'static> IcedElementInternal<P> {
         // lock of it would end the session: skip the frame instead.
         // The panic hook logs each panic; this says once that the session carries on.
         static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        // Controls ease on this element's theme, whatever another thread published.
+        use icetron_p::icetron_themes::motion::{ForceStateMotion, StateMotion};
+        let _motion = ForceStateMotion::new(StateMotion::of(&*self.theme));
         let frame = std::panic::AssertUnwindSafe(|| self.update_frame(source));
         if std::panic::catch_unwind(frame).is_err()
             && !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed)

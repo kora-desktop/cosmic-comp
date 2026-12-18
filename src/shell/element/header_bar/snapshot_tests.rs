@@ -2306,7 +2306,7 @@ fn the_integrated_run_keeps_its_dot_when_its_words_have_no_room() {
 /// Kora's first-party window ids, the name each had before design #352 and the one it has now.
 const FIRST_PARTY: [(&str, &str, &str); 15] = [
     ("inc.kora.Chord", "Chord", "Chat"),
-    ("slate", "Slate", "Edit"),
+    ("slate", "Edit", "Create"),
     ("inc.kora.explorer", "Explorer", "Files"),
     ("inc.kora.Discover", "Discover", "Store"),
     ("inc.kora.Intelligence", "Memory", "Remember"),

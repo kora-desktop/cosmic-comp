@@ -72,6 +72,7 @@ pub enum Role {
     Notification,
     ContextMenu,
     Modal,
+    Card,
 }
 
 impl Role {
@@ -85,6 +86,7 @@ impl Role {
             Role::Notification => surfaces.notification,
             Role::ContextMenu => surfaces.context_menu,
             Role::Modal => surfaces.modal,
+            Role::Card => surfaces.card,
         }
     }
 }
@@ -288,7 +290,7 @@ pub enum Style {
 
 impl Style {
     pub fn for_role(role: Role, motion: &motion::Motion) -> Self {
-        let leaves = if role == Role::Panel {
+        let leaves = if matches!(role, Role::Panel | Role::Card) {
             PANEL_LEAVES
         } else {
             1.0
@@ -779,6 +781,14 @@ mod tests {
                 pose(0.0, -8.0, 0.96),
                 pose(0.0, -4.0, 0.97),
             )),
+            card: Some(role(
+                MotionCurve::Tween {
+                    ms: 200.0,
+                    ease: [0.16, 1.0, 0.3, 1.0],
+                },
+                pose(0.0, 8.0, 0.97),
+                pose(0.0, 8.0, 0.97),
+            )),
         }
     }
 
@@ -791,10 +801,11 @@ mod tests {
             Role::Modal => ([0.0, 0.186741, 0.553639, 0.746477, 0.978180], Some(504)),
             Role::ControlPanel => ([0.0, 0.128941, 0.585682, 0.871059, 1.0], None),
             Role::ContextMenu => ([0.0, 0.902844, 0.997116, 1.0, 1.0], None),
+            Role::Card => ([0.0, 0.752126, 0.955169, 0.987965, 1.0], None),
         }
     }
 
-    const ROLES: [Role; 8] = [
+    const ROLES: [Role; 9] = [
         Role::Popover,
         Role::Panel,
         Role::ControlPanel,
@@ -803,6 +814,7 @@ mod tests {
         Role::Notification,
         Role::ContextMenu,
         Role::Modal,
+        Role::Card,
     ];
 
     fn kit_motion() -> motion::Motion {
@@ -994,9 +1006,20 @@ mod tests {
     }
 
     #[test]
+    fn popovers_and_menus_the_theme_leaves_alone_move_as_the_kit_s() {
+        let motion = CompTheme::default().motion;
+        let kit = kit();
+        assert_eq!(Role::Popover.motion(&motion.surfaces), kit.popover);
+        assert_eq!(Role::ContextMenu.motion(&motion.surfaces), kit.context_menu);
+    }
+
+    #[test]
     fn a_role_the_theme_leaves_alone_is_fade_rise() {
         let motion = CompTheme::default().motion;
-        for role in ROLES {
+        let alone = ROLES
+            .into_iter()
+            .filter(|role| !matches!(role, Role::Popover | Role::ContextMenu));
+        for role in alone {
             assert_eq!(role.motion(&motion.surfaces), None);
             assert_eq!(Style::for_role(role, &motion), Style::FadeRise);
         }

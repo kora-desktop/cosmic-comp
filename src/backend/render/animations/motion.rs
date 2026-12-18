@@ -120,6 +120,7 @@ pub struct SurfaceMotions {
     pub notification: Option<LayerMotion>,
     pub context_menu: Option<LayerMotion>,
     pub modal: Option<LayerMotion>,
+    pub card: Option<LayerMotion>,
 }
 
 impl SurfaceMotions {
@@ -133,6 +134,7 @@ impl SurfaceMotions {
             notification: theme.notification_motion(),
             context_menu: theme.context_menu_motion(),
             modal: theme.modal_motion(),
+            card: theme.card_motion(),
         }
     }
 }
@@ -147,18 +149,18 @@ impl Motion {
             fullscreen: ms(theme.duration_normal()),
             scroll: ms(theme.duration_normal()),
             slide_crossfade: ms(theme.duration_normal()),
-            game_crossfade: ms(theme.duration_slower()),
-            realm_fade: ms(theme.duration_slow()),
-            realm_shatter: ms(theme.duration_slower()) * 2,
+            game_crossfade: ms(theme.durations().slow),
+            realm_fade: ms(theme.durations().moderate),
+            realm_shatter: ms(theme.durations().slow) * 2,
             layer_open: ms(theme.duration_normal()),
-            minimize: ms(theme.duration_slow()),
-            overview: ms(theme.duration_slow()),
+            minimize: ms(theme.durations().moderate),
+            overview: ms(theme.durations().moderate),
             overview_ease_cp: theme.ease_out_quart(),
-            panel_slide: ms(theme.duration_slower()),
-            panel_hide: ms(theme.duration_slowest()),
+            panel_slide: ms(theme.durations().slow),
+            panel_hide: ms(theme.durations().slower),
             panel_ease_cp: theme.ease_out_expo(),
             ease_in_out_cp: theme.ease_in_out(),
-            screenshot_flash: ms(theme.duration_slower()),
+            screenshot_flash: ms(theme.durations().slow),
             ease_standard_cp: theme.ease_default(),
             window_spring: spring_params(theme.spring_window()),
             summon_spring: spring_params(theme.spring_summon()),
