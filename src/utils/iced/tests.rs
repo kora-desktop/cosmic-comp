@@ -989,7 +989,11 @@ fn header_transition_requests_frames_with_a_stationary_pointer_then_stops() {
             "request must be consumed once"
         );
     }
+    // Finish the running fades, and make the leave below start none.
     settle_button_transitions();
+    let mut tokens = icetron_p::icetron_themes::dynamic::DynamicTheme::from_theme(&*theme);
+    tokens.duration_fast = 0.0;
+    internal.theme = CompTheme::new(Arc::new(tokens), true);
     // This test concerns button transitions; leaving also cancels the new tooltip delay.
     internal.cursor_pos = None;
     internal.update(UpdateSource::Forced);
