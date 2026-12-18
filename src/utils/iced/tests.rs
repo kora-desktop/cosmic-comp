@@ -41,6 +41,14 @@ fn theme() -> CompTheme {
     CompTheme::new(Arc::new(theme), true)
 }
 
+/// A running button transition keeps the timing it started with, so a theme change cannot
+/// stop it: move this thread's transition clock past its end instead.
+fn settle_button_transitions() {
+    iced_core::animation::transition::set_clock(|| {
+        IcedInstant::now() + std::time::Duration::from_secs(60)
+    });
+}
+
 #[test]
 fn focus_outline_uses_one_redraw_clock_and_live_halo_geometry() {
     struct FocusHeader {
@@ -816,11 +824,9 @@ fn halo_tooltip_delay_and_suppression_delegate_fades_to_the_compositor() {
     assert_eq!(last.opacity, 1.0);
     assert_eq!(last.bounds, first.bounds);
     assert_eq!(last.bounds, middle.bounds);
-    // Native Iced button transitions still read wall time. Stop those independently
+    // Native Iced button transitions run on their own clock. Finish those independently
     // before checking that the tooltip itself has no remaining frame requests.
-    let mut tokens = icetron_p::icetron_themes::dynamic::DynamicTheme::from_theme(&*internal.theme);
-    tokens.duration_fast = 0.0;
-    internal.theme = CompTheme::new(Arc::new(tokens), true);
+    settle_button_transitions();
     step(&mut internal, 536);
     assert!(
         !internal.needs_redraw,
@@ -983,9 +989,7 @@ fn header_transition_requests_frames_with_a_stationary_pointer_then_stops() {
             "request must be consumed once"
         );
     }
-    let mut tokens = icetron_p::icetron_themes::dynamic::DynamicTheme::from_theme(&*theme);
-    tokens.duration_fast = 0.0;
-    internal.theme = CompTheme::new(Arc::new(tokens), true);
+    settle_button_transitions();
     // This test concerns button transitions; leaving also cancels the new tooltip delay.
     internal.cursor_pos = None;
     internal.update(UpdateSource::Forced);
