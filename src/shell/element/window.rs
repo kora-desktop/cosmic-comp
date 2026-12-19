@@ -1742,6 +1742,8 @@ impl CosmicWindow {
         // `compute_corner_radius` on its own, while the content below it was
         // never clipped at all.
         let halo_focus = focused && halo_header && !is_embedded;
+        // Focus is neutral: the same edge in every workspace, so no ring.
+        let frame_focus = focused && !is_embedded;
         let halo_header = has_ssd && halo_header;
         let clip = ((!is_tiled && appearance.clip_floating_windows)
             || (is_tiled && appearance.clip_tiled_windows)
@@ -1841,13 +1843,12 @@ impl CosmicWindow {
             let window_key =
                 CosmicMappedKey(CosmicMappedKeyInner::Window(Arc::downgrade(&self.0.0)));
 
-            let (border_color, border_thickness, ring, neutral) = self.0.with_program(|p| {
+            let (border_color, border_thickness, neutral) = self.0.with_program(|p| {
                 let theme = p.theme.lock().unwrap();
                 (
-                    theme.focused_window_border(halo_focus),
+                    theme.focused_window_border(frame_focus),
                     theme.window_border_width() as u8,
-                    theme.focused_window_ring(halo_focus),
-                    theme.window_border_color(),
+                    theme.focused_window_border(false),
                 )
             });
             // SSD windows: draw the border inset (inside the geo) so the
@@ -1862,12 +1863,8 @@ impl CosmicWindow {
                 alpha,
                 scale.x,
                 border_color,
-                if ring.is_some() {
-                    border_thickness.into()
-                } else {
-                    0.0
-                },
-                ring.unwrap_or(Color::TRANSPARENT),
+                0.0,
+                Color::TRANSPARENT,
                 // An as-yet unlaid-out Halo has no frame to sample. Hold the
                 // neutral border instead of briefly falling back to a fully
                 // accented static outline before the first measured draw.

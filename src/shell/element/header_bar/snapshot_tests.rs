@@ -2342,6 +2342,7 @@ fn integrated_mark(
     let (mut renderer, _, cache) = render(theme, 1000.0, 1.0, |header| {
         let header = header
             .title("Home")
+            .focused(true)
             .app_identity(identity)
             .app_icon(AppIcon::Svg {
                 bytes: TEST_ICON,
@@ -3160,5 +3161,32 @@ mod kora_artwork {
                 save(&mut renderer, &viewport, &dir, &name);
             }
         }
+    }
+}
+
+#[test]
+fn a_background_window_softens_its_name_and_title_and_the_front_one_restores_them() {
+    let mut tokens = DEFAULT_THEME_PAIR.load(true);
+    tokens.window_header_style = WindowHeaderStyle::Integrated;
+    let theme = CompTheme::new(Arc::new(tokens), true);
+    for focused in [true, false, true] {
+        let (mut renderer, _, _cache) = render(&theme, 1024.0, 1.0, |header| {
+            files(header.title("Documents")).focused(focused)
+        });
+        let drawn = drawn_text(&mut renderer);
+        let find = |source: &str| {
+            drawn
+                .iter()
+                .find(|text| text.source == source)
+                .unwrap_or_else(|| panic!("{source} is drawn"))
+                .color
+        };
+        let (name, selection) = if focused {
+            (theme.text_primary(), theme.text_secondary())
+        } else {
+            (theme.text_tertiary(), theme.text_tertiary())
+        };
+        assert_eq!(find("Files"), name, "focused: {focused}");
+        assert_eq!(find("Documents"), selection, "focused: {focused}");
     }
 }
