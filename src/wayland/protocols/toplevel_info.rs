@@ -65,6 +65,10 @@ pub struct ToplevelInfoState<D, W: Window> {
     dirty: bool,
     last_dirty: bool,
     last_live: Option<Instant>,
+    // A refresh was asked for and not sent yet.
+    pending: bool,
+    // Something was followed on the last run, so one more run sends where it settled.
+    settling: bool,
     pub(in crate::wayland) foreign_toplevel_list: ForeignToplevelListState,
     global: GlobalId,
     _dispatch_data: std::marker::PhantomData<D>,
@@ -375,6 +379,8 @@ where
             dirty: false,
             last_dirty: false,
             last_live: None,
+            pending: false,
+            settling: false,
             foreign_toplevel_list,
             global,
             _dispatch_data: std::marker::PhantomData,
@@ -594,21 +600,35 @@ where
         self.last_dirty = dirty;
     }
 
-    /// Run [`Self::refresh`] at most once per `frame`, so a window moved or resized by
-    /// the pointer is followed frame by frame. Returns when to call again for a place
-    /// held back.
+    /// Ask for a [`Self::refresh`]; [`Self::refresh_live`] sends it within a frame.
+    pub fn request_refresh(&mut self) {
+        self.pending = true;
+    }
+
+    /// Run [`Self::refresh`] at most once per `frame`, and only when one was asked
+    /// for or a window is moved, resized or `animating`, so a window the pointer
+    /// moves is followed frame by frame. Returns when to call again for a run held
+    /// back.
     pub fn refresh_live(
         &mut self,
         workspace_state: &WorkspaceState<D>,
         now: Instant,
         frame: Duration,
+        animating: bool,
     ) -> Option<Instant> {
+        let live = animating || self.following();
+        if !live && !self.pending && !self.settling {
+            return None;
+        }
         if let Some(due) = self.last_live.map(|last| last + frame)
             && now < due
         {
-            return self.geometry_waiting().then_some(due);
+            let waiting = self.pending || !live || self.geometry_waiting();
+            return waiting.then_some(due);
         }
         self.last_live = Some(now);
+        self.pending = false;
+        self.settling = live;
         self.refresh(workspace_state);
         None
     }
@@ -616,6 +636,16 @@ where
     /// When [`Self::refresh_live`] last sent.
     pub fn live_ran_at(&self) -> Option<Instant> {
         self.last_live
+    }
+
+    fn following(&self) -> bool {
+        self.toplevels.iter().any(|window| {
+            window.is_resizing()
+                || window
+                    .user_data()
+                    .get::<ToplevelState>()
+                    .is_some_and(|state| state.lock().unwrap().moved.is_some())
+        })
     }
 
     fn geometry_waiting(&self) -> bool {

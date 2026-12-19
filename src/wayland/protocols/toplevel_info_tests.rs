@@ -465,7 +465,7 @@ fn a_dragged_window_is_followed_frame_by_frame() {
         &rig.window,
         Some(Rectangle::new((700, 150).into(), (300, 200).into())),
     );
-    let due = rig.model.info.refresh_live(workspaces, start, frame);
+    let due = rig.model.info.refresh_live(workspaces, start, frame, false);
     assert_eq!(due, None);
     assert_eq!(
         rig.places(),
@@ -482,12 +482,13 @@ fn a_dragged_window_is_followed_frame_by_frame() {
         &rig.model.workspaces,
         start + Duration::from_millis(4),
         frame,
+        false,
     );
     assert_eq!(due, Some(start + frame));
     assert_eq!(rig.places(), Vec::<[i32; 4]>::new());
     rig.model
         .info
-        .refresh_live(&rig.model.workspaces, start + frame, frame);
+        .refresh_live(&rig.model.workspaces, start + frame, frame, false);
     assert_eq!(rig.places(), vec![[720, 160, 300, 200]]);
 
     // The drop hands the place back to the layout.
@@ -495,8 +496,78 @@ fn a_dragged_window_is_followed_frame_by_frame() {
     put(&rig.window, 730, 170);
     rig.model
         .info
-        .refresh_live(&rig.model.workspaces, start + frame * 2, frame);
+        .refresh_live(&rig.model.workspaces, start + frame * 2, frame, false);
     assert_eq!(rig.places(), vec![[730, 170, 300, 200]]);
+}
+
+/// Following ran the whole refresh at frame rate while nothing moved, under a game too.
+#[test]
+fn a_still_window_waits_for_a_requested_refresh() {
+    use std::time::{Duration, Instant};
+    let mut rig = Rig::new();
+    let frame = Duration::from_millis(16);
+    let start = Instant::now();
+    put(&rig.window, 700, 150);
+    let due = rig
+        .model
+        .info
+        .refresh_live(&rig.model.workspaces, start, frame, false);
+    assert_eq!(due, None);
+    assert_eq!(rig.places(), Vec::<[i32; 4]>::new(), "nothing live");
+
+    rig.model.info.request_refresh();
+    rig.model
+        .info
+        .refresh_live(&rig.model.workspaces, start + frame, frame, false);
+    assert_eq!(rig.places(), vec![[700, 150, 300, 200]]);
+
+    put(&rig.window, 710, 150);
+    rig.model
+        .info
+        .refresh_live(&rig.model.workspaces, start + frame * 2, frame, true);
+    assert_eq!(
+        rig.places(),
+        vec![[710, 150, 300, 200]],
+        "an animation runs"
+    );
+}
+
+/// The throttled refresh sent a place 2 ms after a followed one.
+#[test]
+fn a_requested_refresh_keeps_to_the_frame_limit() {
+    use std::time::{Duration, Instant};
+    let mut rig = Rig::new();
+    let frame = Duration::from_millis(16);
+    let start = Instant::now();
+    toplevel_moved(
+        &rig.window,
+        Some(Rectangle::new((700, 150).into(), (300, 200).into())),
+    );
+    rig.model
+        .info
+        .refresh_live(&rig.model.workspaces, start, frame, false);
+    assert_eq!(rig.places(), vec![[700, 150, 300, 200]]);
+
+    toplevel_moved(&rig.window, None);
+    put(&rig.window, 730, 170);
+    rig.model.info.request_refresh();
+    let due = rig.model.info.refresh_live(
+        &rig.model.workspaces,
+        start + Duration::from_millis(2),
+        frame,
+        false,
+    );
+    assert_eq!(due, Some(start + frame));
+    assert_eq!(rig.places(), Vec::<[i32; 4]>::new());
+    rig.model
+        .info
+        .refresh_live(&rig.model.workspaces, start + frame, frame, false);
+    assert_eq!(rig.places(), vec![[730, 170, 300, 200]]);
+    let due = rig
+        .model
+        .info
+        .refresh_live(&rig.model.workspaces, start + frame * 2, frame, false);
+    assert_eq!(due, None, "settled");
 }
 
 /// Places were held back while a window was in a resize grab.

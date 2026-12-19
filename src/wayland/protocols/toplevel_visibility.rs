@@ -40,7 +40,7 @@ pub struct Visibility {
 }
 
 impl Visibility {
-    fn flags(self) -> Flags {
+    pub fn flags(self) -> Flags {
         let mut flags = Flags::empty();
         if self.active_workspace {
             flags |= Flags::ActiveWorkspace;

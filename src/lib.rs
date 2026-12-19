@@ -681,13 +681,13 @@ fn init_wayland_display(
     Ok((handle, socket_name))
 }
 
-/// Window places and visibility, once per frame of the fastest output: an outline drawn
-/// around a window the pointer moves cannot wait for the throttled refresh below.
+/// Window places and visibility, once per frame of the fastest output while a window is
+/// moved, resized or animated: an outline drawn around a window the pointer moves cannot
+/// wait for the throttled refresh below. Otherwise only what that refresh asked for.
 fn refresh_live(state: &mut State) {
-    let frame = state
-        .common
-        .shell
-        .read()
+    let shell = state.common.shell.read();
+    let animating = shell.animations_going();
+    let frame = shell
         .outputs()
         .filter_map(|output| output.current_mode())
         .map(|mode| mode.refresh)
@@ -696,12 +696,14 @@ fn refresh_live(state: &mut State) {
         .map_or(Duration::from_millis(16), |millihertz| {
             Duration::from_nanos(1_000_000_000_000 / millihertz as u64)
         });
+    drop(shell);
     let now = Instant::now();
-    let due =
-        state
-            .common
-            .toplevel_info_state
-            .refresh_live(&state.common.workspace_state, now, frame);
+    let due = state.common.toplevel_info_state.refresh_live(
+        &state.common.workspace_state,
+        now,
+        frame,
+        animating,
+    );
     if state.common.toplevel_info_state.live_ran_at() == Some(now)
         && state.common.toplevel_visibility_state.is_watched()
     {
@@ -735,8 +737,11 @@ fn refresh(state: &mut State) {
     // our blur backdrop cache is replaced by upstream's framebuffer-capture blur
     // (src/backend/render/wayland/blur_effect.rs), which owns no per-window textures.
 
+    refresh_throttled(state);
     refresh_live(state);
+}
 
+fn refresh_throttled(state: &mut State) {
     if matches!(state.last_refresh, LastRefresh::Scheduled(_)) {
         return;
     }
