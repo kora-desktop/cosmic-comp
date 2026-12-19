@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{collections::HashSet, sync::Mutex};
+use std::{
+    collections::HashSet,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use smithay::{
     output::Output,
@@ -60,6 +64,7 @@ pub struct ToplevelInfoState<D, W: Window> {
     instances: Vec<ZcosmicToplevelInfoV1>,
     dirty: bool,
     last_dirty: bool,
+    last_live: Option<Instant>,
     pub(in crate::wayland) foreign_toplevel_list: ForeignToplevelListState,
     global: GlobalId,
     _dispatch_data: std::marker::PhantomData<D>,
@@ -82,6 +87,8 @@ pub(super) struct ToplevelStateInner {
     instances: Vec<(Weak<ZcosmicToplevelInfoV1>, ZcosmicToplevelHandleV1)>,
     outputs: Vec<Output>,
     workspaces: Vec<WorkspaceHandle>,
+    /// Where a move grab draws the window; the layout places it only on the drop.
+    moved: Option<Rectangle<i32, Global>>,
     pub(super) rectangles: Vec<(Weak<WlSurface>, Rectangle<i32, Logical>)>,
 }
 pub(super) type ToplevelState = Mutex<ToplevelStateInner>;
@@ -307,6 +314,20 @@ pub fn toplevel_leave_output(toplevel: &impl Window, output: &Output) {
     }
 }
 
+/// Report where a move grab draws `toplevel`, or `None` once it is dropped.
+pub fn toplevel_moved(toplevel: &impl Window, geometry: Option<Rectangle<i32, Global>>) {
+    if let Some(state) = toplevel.user_data().get::<ToplevelState>() {
+        state.lock().unwrap().moved = geometry;
+    }
+}
+
+fn shown_geometry(
+    window: &impl Window,
+    state: &ToplevelStateInner,
+) -> Option<Rectangle<i32, Global>> {
+    state.moved.or_else(|| window.global_geometry())
+}
+
 pub fn toplevel_enter_workspace(toplevel: &impl Window, workspace: &WorkspaceHandle) {
     if let Some(state) = toplevel.user_data().get::<ToplevelState>() {
         state.lock().unwrap().workspaces.push(*workspace);
@@ -350,6 +371,7 @@ where
             instances: Vec::new(),
             dirty: false,
             last_dirty: false,
+            last_live: None,
             foreign_toplevel_list,
             global,
             _dispatch_data: std::marker::PhantomData,
@@ -569,6 +591,47 @@ where
         self.last_dirty = dirty;
     }
 
+    /// Run [`Self::refresh`] at most once per `frame`, so a window moved or resized by
+    /// the pointer is followed frame by frame. Returns when to call again for a place
+    /// held back.
+    pub fn refresh_live(
+        &mut self,
+        workspace_state: &WorkspaceState<D>,
+        now: Instant,
+        frame: Duration,
+    ) -> Option<Instant> {
+        if let Some(due) = self.last_live.map(|last| last + frame)
+            && now < due
+        {
+            return self.geometry_waiting().then_some(due);
+        }
+        self.last_live = Some(now);
+        self.refresh(workspace_state);
+        None
+    }
+
+    /// When [`Self::refresh_live`] last sent.
+    pub fn live_ran_at(&self) -> Option<Instant> {
+        self.last_live
+    }
+
+    fn geometry_waiting(&self) -> bool {
+        self.toplevels.iter().any(|window| {
+            let state = window
+                .user_data()
+                .get::<ToplevelState>()
+                .unwrap()
+                .lock()
+                .unwrap();
+            let shown = shown_geometry(window, &state);
+            state.instances.iter().any(|(_, handle)| {
+                handle
+                    .data::<ToplevelHandleState<W>>()
+                    .is_some_and(|sent| sent.lock().unwrap().geometry != shown)
+            })
+        })
+    }
+
     pub fn global_id(&self) -> GlobalId {
         self.global.clone()
     }
@@ -666,17 +729,12 @@ where
         None
     };
 
-    let geometry_changed = if !window.is_resizing() {
-        let geometry = window.global_geometry();
-        if handle_state.geometry != geometry {
-            handle_state.geometry = geometry;
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    // Sent during a resize too: an outline drawn around the window has to follow it.
+    let geometry = shown_geometry(window, &state);
+    let geometry_changed = handle_state.geometry != geometry;
+    if geometry_changed {
+        handle_state.geometry = geometry;
+    }
 
     let outputs_changed = state.outputs != handle_state.outputs
         || handle_state.wl_outputs.iter().any(|o| !o.is_alive());

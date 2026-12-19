@@ -4999,6 +4999,59 @@ impl Shell {
         })
     }
 
+    /// Whether `window` is on a desktop on screen, and whether a fullscreen window is
+    /// drawn over it there.
+    pub fn toplevel_visibility(
+        &self,
+        window: &CosmicSurface,
+    ) -> crate::wayland::protocols::toplevel_visibility::Visibility {
+        use crate::wayland::protocols::toplevel_visibility::Visibility;
+        let minimized = window.is_minimized();
+        let hidden = Visibility {
+            minimized,
+            ..Visibility::default()
+        };
+        let Some(surface) = window.wl_surface() else {
+            return hidden;
+        };
+        if !self.listed_in_active_realm(window) {
+            return hidden;
+        }
+        if self.dragging(&surface) {
+            return Visibility {
+                active_workspace: true,
+                ..hidden
+            };
+        }
+        let workspaces = self.workspaces();
+        let desktop = match workspaces.space_holding(&surface) {
+            Some(space) => workspaces.output_showing(&space.handle).map(|_| space),
+            // A sticky window shows on whichever desktop its output shows.
+            None => workspaces
+                .iter()
+                .find(|(_, set)| {
+                    set.sticky_layer
+                        .mapped()
+                        .any(|m| m.has_surface(&surface, WindowSurfaceType::ALL))
+                })
+                .and_then(|(output, _)| workspaces.active(output))
+                .map(|(_, space)| space),
+        };
+        let covered = desktop.is_some_and(|space| {
+            self.seats.last_active_checked().is_some_and(|seat| {
+                space.fullscreen_on_top(seat)
+                    && space
+                        .get_fullscreen(seat)
+                        .is_some_and(|fullscreen| &fullscreen.surface != window)
+            })
+        });
+        Visibility {
+            active_workspace: desktop.is_some(),
+            minimized,
+            covered,
+        }
+    }
+
     // These four take the seats, which Shell owns. Reaching them through
     // `workspaces_mut()` would borrow all of Shell and lock `seats` out for the
     // duration — the disjoint field borrow a `pub` field used to allow. Inside

@@ -40,7 +40,7 @@ use tracing::{debug, error, info, warn};
 use wayland::protocols::{
     keyboard_layout::KeyboardLayoutState, kora_toplevel_identity::IdentityState,
     kora_workspace_realm::RealmState, layer_usable_area::UsableAreaState,
-    overlap_notify::OverlapNotifyState,
+    overlap_notify::OverlapNotifyState, toplevel_visibility::VisibilityState,
 };
 
 use crate::wayland::handlers::compositor::client_compositor_state;
@@ -681,6 +681,48 @@ fn init_wayland_display(
     Ok((handle, socket_name))
 }
 
+/// Window places and visibility, once per frame of the fastest output: an outline drawn
+/// around a window the pointer moves cannot wait for the throttled refresh below.
+fn refresh_live(state: &mut State) {
+    let frame = state
+        .common
+        .shell
+        .read()
+        .outputs()
+        .filter_map(|output| output.current_mode())
+        .map(|mode| mode.refresh)
+        .max()
+        .filter(|millihertz| *millihertz > 0)
+        .map_or(Duration::from_millis(16), |millihertz| {
+            Duration::from_nanos(1_000_000_000_000 / millihertz as u64)
+        });
+    let now = Instant::now();
+    let due =
+        state
+            .common
+            .toplevel_info_state
+            .refresh_live(&state.common.workspace_state, now, frame);
+    if state.common.toplevel_info_state.live_ran_at() == Some(now)
+        && state.common.toplevel_visibility_state.is_watched()
+    {
+        VisibilityState::refresh(state);
+    }
+    if let Some(due) = due
+        && !state.live_refresh_scheduled
+        && state
+            .common
+            .event_loop_handle
+            .insert_source(Timer::from_deadline(due), |_, _, state| {
+                state.live_refresh_scheduled = false;
+                refresh_live(state);
+                TimeoutAction::Drop
+            })
+            .is_ok()
+    {
+        state.live_refresh_scheduled = true;
+    }
+}
+
 fn refresh(state: &mut State) {
     // Run the loop-bound work iced elements deferred to this thread: idle
     // callbacks parked by programs running on a render thread, and the teardown
@@ -692,6 +734,8 @@ fn refresh(state: &mut State) {
     // MERGE: dropped `crate::backend::render::blur::reap_dead_blur_textures()` —
     // our blur backdrop cache is replaced by upstream's framebuffer-capture blur
     // (src/backend/render/wayland/blur_effect.rs), which owns no per-window textures.
+
+    refresh_live(state);
 
     if matches!(state.last_refresh, LastRefresh::Scheduled(_)) {
         return;

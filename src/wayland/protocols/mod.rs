@@ -39,6 +39,7 @@ pub mod surface_embed;
 pub mod tooltip;
 pub mod toplevel_info;
 pub mod toplevel_management;
+pub mod toplevel_visibility;
 pub mod workspace;
 pub mod workspace_preview;
 pub mod workspace_transition;
