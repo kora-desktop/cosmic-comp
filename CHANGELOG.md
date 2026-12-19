@@ -1,3 +1,33 @@
+# [2.17.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.16.1...v2.17.0) (2026-12-19)
+
+
+### Bug Fixes
+
+* **build:** keep one global allocator in all-features builds ([90c6e4e](https://github.com/kora-desktop/cosmic-comp/commit/90c6e4e1dacde587139a17194258cec8f188da60))
+* **capture:** shrink the whole window into a preview-sized capture ([7d2e302](https://github.com/kora-desktop/cosmic-comp/commit/7d2e302d5b09d9e6890745c0eb9f6df807203c81))
+* **deps:** draw the workspace mark as the kit's filled tile ([463cd10](https://github.com/kora-desktop/cosmic-comp/commit/463cd1027858dc992c0006657de5eb09abec77a3))
+* **deps:** ease each element's controls on its own theme ([dc2b5f6](https://github.com/kora-desktop/cosmic-comp/commit/dc2b5f657d6e1a77d48678834205dd7f2e86fa0b))
+* **deps:** lock the theme crate's main with the menu defaults ([8785d14](https://github.com/kora-desktop/cosmic-comp/commit/8785d14913ff9ab18dd3df3c62d8785e068bdc1f))
+* **deps:** move popovers and menus on the kit's motion by default ([890b9de](https://github.com/kora-desktop/cosmic-comp/commit/890b9dea7078f5a6957b982ae2a179fc9362dbe2))
+* **deps:** take icetron-themes with a card's motion, and its iced ([3328798](https://github.com/kora-desktop/cosmic-comp/commit/33287983c9dfc64cbdda1969682057dd2a315c39))
+* **header:** give a helper window its app's entry and icon ([f4cb10e](https://github.com/kora-desktop/cosmic-comp/commit/f4cb10e0d3e1fb8ceb04b69646b16ec390023e14))
+* **header:** keep the title chip edge and Integrated focus neutral ([8f36b74](https://github.com/kora-desktop/cosmic-comp/commit/8f36b74b545a4554eefab79b6abea4559bc7ab64))
+* **header:** skip the accent ring for tiled and dragged Integrated windows ([0d7415f](https://github.com/kora-desktop/cosmic-comp/commit/0d7415fcaa30f24ff74df100fd1deba332dbd58d))
+* read the design's duration rungs by their names ([20464d5](https://github.com/kora-desktop/cosmic-comp/commit/20464d5ff02325023a590554552256352817cb3a))
+* **render:** fade a surface's blur with it as one picture ([adbf986](https://github.com/kora-desktop/cosmic-comp/commit/adbf9860eadab290b6e7e3c53327708e9df1bd53))
+* **shell:** skip the workspace cue while the session is locked ([83d54a5](https://github.com/kora-desktop/cosmic-comp/commit/83d54a589ef2f07a692bf69d7fe7b78a84bf575e))
+* **tools:** refresh layer-card's lock ([9ffe204](https://github.com/kora-desktop/cosmic-comp/commit/9ffe204e8bc3d15906aa4431646963c8eb92ce85))
+* **toplevel-info:** follow at frame rate only while something moves ([1a26b09](https://github.com/kora-desktop/cosmic-comp/commit/1a26b09db1eca868c979483f1c18aa176a78035d))
+* **toplevel-info:** keep a dragged window on its outputs ([2ee3c82](https://github.com/kora-desktop/cosmic-comp/commit/2ee3c82e1d37e546146220286083180bfc5efbab))
+
+
+### Features
+
+* **header:** show the active window through a neutral edge ([387ef71](https://github.com/kora-desktop/cosmic-comp/commit/387ef71e2c1854592a03e80e29ac9d74eb2e0a98))
+* **layer-shell:** move a card the panel raises on its own motion ([38a0ea4](https://github.com/kora-desktop/cosmic-comp/commit/38a0ea46ec7e92f8d4cdb8c5baaa062de56396f1))
+* **shell:** name the workspace arrived in at the centre ([1bbb72b](https://github.com/kora-desktop/cosmic-comp/commit/1bbb72b3466a78922654d59664f29ad630c1c6f6))
+* **toplevel-info:** follow drags and report window visibility ([8daf798](https://github.com/kora-desktop/cosmic-comp/commit/8daf798672a829fa96cf77bd2afca3f1c9982822))
+
 ## [2.16.1](https://github.com/kora-desktop/cosmic-comp/compare/v2.16.0...v2.16.1) (2026-12-16)
 
 
