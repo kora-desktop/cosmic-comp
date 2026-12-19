@@ -4820,7 +4820,10 @@ impl Shell {
 
     /// The switch's wash while it plays, with how far through it is.
     pub fn switch_wash(&self) -> Option<(&element::switch_banner::SwitchWash, f32)> {
-        let wash = self.switch_wash.as_ref().filter(|_| self.session_lock.is_none())?;
+        let wash = self
+            .switch_wash
+            .as_ref()
+            .filter(|_| self.session_lock.is_none())?;
         Some((wash, wash.progress()?))
     }
 

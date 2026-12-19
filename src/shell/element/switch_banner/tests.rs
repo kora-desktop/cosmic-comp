@@ -240,7 +240,10 @@ fn the_card_holds_the_mark_then_the_name_at_display_size_on_neutral_glass() {
             };
             for (dx, dy) in [(2.0, 0.0), (2.0, -9.0), (30.0, 9.0)] {
                 let tile = px(left + dx, pad.top + body_h / 2.0 + dy);
-                assert!(off(tile) < 24, "tile {tile:?} at {dx},{dy} in {mode} at {scale}x");
+                assert!(
+                    off(tile) < 24,
+                    "tile {tile:?} at {dx},{dy} in {mode} at {scale}x"
+                );
             }
             // The name is written after the mark and the 12px gap.
             let start = left + 32.0 + comp.spacing_3();
@@ -331,9 +334,21 @@ fn review_frames() {
     }
     // The design's seeded workspaces: registry accents (dark-mode hex), seeded icons.
     let marks = [
-        ("ws-personal", "Personal", Color::from_rgb8(0xe9, 0x7c, 0x86)),
-        ("ws-driftlands", "Driftlands", Color::from_rgb8(0x45, 0xbb, 0x82)),
-        ("ws-meridian", "Meridian", Color::from_rgb8(0x92, 0xaf, 0x47)),
+        (
+            "ws-personal",
+            "Personal",
+            Color::from_rgb8(0xe9, 0x7c, 0x86),
+        ),
+        (
+            "ws-driftlands",
+            "Driftlands",
+            Color::from_rgb8(0x45, 0xbb, 0x82),
+        ),
+        (
+            "ws-meridian",
+            "Meridian",
+            Color::from_rgb8(0x92, 0xaf, 0x47),
+        ),
     ];
     for (mode, theme) in &themes {
         for (id, name, accent) in marks {
