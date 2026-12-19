@@ -18,7 +18,10 @@ use crate::{
         },
         protocols::{
             backdrop_color::get_surface_backdrop_color,
-            toplevel_info::{toplevel_enter_output, toplevel_enter_workspace, toplevel_moved},
+            toplevel_info::{
+                toplevel_enter_output, toplevel_enter_workspace, toplevel_leave_output,
+                toplevel_moved,
+            },
         },
     },
 };
@@ -642,8 +645,17 @@ impl MoveGrab {
                     .unwrap_or_else(|| self.window.geometry().size)
                     .as_global(),
             );
-            for (window, _) in self.window.windows() {
-                toplevel_moved(&window, Some(moved));
+            // A move starts by taking the window off its output; places are sent per output.
+            for output in shell.outputs() {
+                let on = output.geometry().intersection(moved).is_some();
+                for (window, _) in self.window.windows() {
+                    toplevel_moved(&window, Some(moved));
+                    if on {
+                        toplevel_enter_output(&window, output);
+                    } else {
+                        toplevel_leave_output(&window, output);
+                    }
+                }
             }
 
             for output in shell.outputs() {
@@ -1074,6 +1086,9 @@ impl Drop for MoveGrab {
                     }
 
                     for (window, _) in grab_state.window.windows() {
+                        for old_output in shell.outputs().filter(|o| *o != &output) {
+                            toplevel_leave_output(&window, old_output);
+                        }
                         toplevel_enter_output(&window, &output);
                         if previous != ManagedLayer::Sticky {
                             toplevel_enter_workspace(&window, &workspace_handle);

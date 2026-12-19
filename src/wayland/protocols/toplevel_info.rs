@@ -304,7 +304,10 @@ pub fn mapped_toplevel_identifier(toplevel: &impl Window) -> Option<String> {
 
 pub fn toplevel_enter_output(toplevel: &impl Window, output: &Output) {
     if let Some(state) = toplevel.user_data().get::<ToplevelState>() {
-        state.lock().unwrap().outputs.push(output.clone());
+        let mut state = state.lock().unwrap();
+        if !state.outputs.contains(output) {
+            state.outputs.push(output.clone());
+        }
     }
 }
 
