@@ -51,6 +51,7 @@ use crate::{
             tooltip::TooltipManagerState,
             toplevel_info::ToplevelInfoState,
             toplevel_management::{ManagementCapabilities, ToplevelManagementState},
+            toplevel_visibility::VisibilityState,
             workspace::{WorkspaceState, WorkspaceUpdateGuard},
             workspace_preview::WorkspacePreviewState,
             workspace_transition::WorkspaceTransitionState,
@@ -316,6 +317,8 @@ pub struct State {
     pub common: Common,
     pub ready: Once,
     pub last_refresh: LastRefresh,
+    /// A timer is set to send window places held back by the frame limit.
+    pub live_refresh_scheduled: bool,
     pub capture_hold: Option<crate::input::capture_hold::Active>,
     pub kiosk_command: Option<Command>,
 }
@@ -413,6 +416,7 @@ pub struct Common {
     /// Tells a switcher which workspace each desktop group belongs to.
     pub realm_state: RealmState,
     pub toplevel_identity_state: IdentityState,
+    pub toplevel_visibility_state: VisibilityState,
     pub xdg_pip_state: XdgPipState,
     pub capture_size_state: CaptureSizeState,
     pub workspace_preview_state: WorkspacePreviewState,
@@ -1000,6 +1004,8 @@ impl State {
         };
         let toplevel_info_state =
             ToplevelInfoState::new(dh, display_grants.filter_open(Class::Screen));
+        let toplevel_visibility_state =
+            VisibilityState::new::<State, _>(dh, display_grants.filter_open(Class::Screen));
         let toplevel_management_state = ToplevelManagementState::new::<State, _>(
             dh,
             vec![
@@ -1072,6 +1078,7 @@ impl State {
                 size_transition_state,
                 realm_state,
                 toplevel_identity_state,
+                toplevel_visibility_state,
                 xdg_pip_state,
                 capture_size_state,
                 workspace_preview_state,
@@ -1158,6 +1165,7 @@ impl State {
             backend: BackendData::Unset,
             ready: Once::new(),
             last_refresh: LastRefresh::None,
+            live_refresh_scheduled: false,
             capture_hold: None,
             kiosk_command,
         }

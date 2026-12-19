@@ -18,7 +18,7 @@ use crate::{
         },
         protocols::{
             backdrop_color::get_surface_backdrop_color,
-            toplevel_info::{toplevel_enter_output, toplevel_enter_workspace},
+            toplevel_info::{toplevel_enter_output, toplevel_enter_workspace, toplevel_moved},
         },
     },
 };
@@ -634,6 +634,18 @@ impl MoveGrab {
                 }
             }
 
+            // Window lists follow the drag, not just the drop.
+            let moved = Rectangle::new(
+                (grab_state.location.to_i32_round() + grab_state.window_offset).as_global(),
+                grab_state
+                    .target_size
+                    .unwrap_or_else(|| self.window.geometry().size)
+                    .as_global(),
+            );
+            for (window, _) in self.window.windows() {
+                toplevel_moved(&window, Some(moved));
+            }
+
             for output in shell.outputs() {
                 if let Some(overlap) = output.geometry().as_logical().intersection(window_geo) {
                     if self.window_outputs.insert(output.clone()) {
@@ -1037,6 +1049,9 @@ impl Drop for MoveGrab {
                 .get::<SeatMoveGrabState>()
                 .and_then(|s| s.lock().unwrap().take())
             {
+                for (window, _) in grab_state.window.windows() {
+                    toplevel_moved(&window, None);
+                }
                 // Unmark this window as grabbed - cleanup can now orphan children if window closes
                 let parent_surface_id = grab_state
                     .window
