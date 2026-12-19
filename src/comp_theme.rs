@@ -10,15 +10,11 @@
 
 use iced_core::{Background, Border, Color};
 use icetron_p::icetron_themes::ThemeInterface;
-use icetron_p::icetron_themes::color::mix_oklch;
 use icetron_p::icetron_themes::dynamic::{DEFAULT_THEME_PAIR, DynamicTheme};
 use icetron_p::utils::color::ws_slot_for;
 use std::ops::Deref;
 use std::sync::Arc;
 use tracing::info;
-
-const FRAME_FOCUS_WEIGHT: f32 = 0.60;
-const FRAME_RING_ALPHA: f32 = 0.30;
 
 /// Compositor theme replacing `cosmic::Theme`.
 /// Wraps a `ThemeInterface` for design tokens and carries compositor-specific settings.
@@ -204,34 +200,34 @@ impl CompTheme {
         ws_slot_for(accent, &self.ws_palette()).map(|slot| self.ws_color(slot))
     }
 
-    /// WindowFrame's Halo focus treatment; other chrome styles keep their border.
+    /// WindowFrame's neutral focus: a stronger edge in front, the plain border behind,
+    /// whatever the workspace colour. The bar style keeps its single border.
     pub(crate) fn focused_window_border(&self, focused: bool) -> Color {
-        let border = self.window_border_color();
-        if focused
-            && self.window_header_style() == icetron_p::icetron_themes::WindowHeaderStyle::Halo
-        {
-            mix_oklch(border, self.halo_accent(), FRAME_FOCUS_WEIGHT)
-        } else {
-            border
+        use icetron_p::icetron_themes::WindowHeaderStyle;
+        match self.window_header_style() {
+            WindowHeaderStyle::Halo | WindowHeaderStyle::Integrated if focused => {
+                self.stroke_strong()
+            }
+            WindowHeaderStyle::Halo | WindowHeaderStyle::Integrated => self.border(),
+            _ => self.window_border_color(),
         }
     }
 
-    pub(crate) fn halo_pill_border(&self) -> Color {
-        mix_oklch(
-            self.window_border_color(),
-            self.halo_accent(),
-            icetron_p::prelude::HALO_ACCENT_BORDER_WEIGHT,
-        )
+    /// How strongly a background window draws its passive mark, title and idle
+    /// controls (`--opacity-text-tertiary`); the front window draws them at full strength.
+    pub(crate) fn header_rest_opacity(&self, focused: bool) -> f32 {
+        let primary = self.text_primary().a;
+        if focused || primary <= 0.0 {
+            1.0
+        } else {
+            (self.text_tertiary().a / primary).clamp(0.0, 1.0)
+        }
     }
 
-    pub(crate) fn focused_window_ring(&self, focused: bool) -> Option<Color> {
-        (focused
-            && self.window_header_style() == icetron_p::icetron_themes::WindowHeaderStyle::Halo)
-            .then(|| {
-                let mut accent = self.halo_accent();
-                accent.a *= FRAME_RING_ALPHA;
-                accent
-            })
+    /// The floating title chip's edge when its window is in front: the same neutral
+    /// stroke as the frame, whatever the workspace colour.
+    pub(crate) fn halo_pill_border(&self) -> Color {
+        self.focused_window_border(true)
     }
 
     pub fn on_accent_color(&self) -> Color {
@@ -372,6 +368,7 @@ pub struct WindowHintColor {
 mod focus_border_tests {
     use super::*;
     use icetron_p::icetron_themes::WindowHeaderStyle;
+    use icetron_p::icetron_themes::color::mix_oklch;
 
     fn theme(style: WindowHeaderStyle) -> CompTheme {
         let mut tokens = DEFAULT_THEME_PAIR.load(true);
@@ -411,23 +408,56 @@ mod focus_border_tests {
     }
 
     #[test]
-    fn halo_focus_uses_workspace_accent_with_prototype_opacities() {
-        let mut theme = hued(true);
-        let neutral = theme.focused_window_border(false);
-        theme.workspace_accent = Some(Color::from_rgb(0.0, 0.4, 1.0));
-        let azure = theme.ws_color(5);
-        let focused = theme.focused_window_border(true);
-        // Alpha is stored in 8 bits, as Chromium stores it.
-        assert!((focused.a - (0.60 + 0.40 * neutral.a)).abs() <= 0.5 / 255.0);
-        assert_ne!(focused, neutral);
-        assert_eq!(
-            theme.focused_window_ring(true),
-            Some(Color { a: 0.30, ..azure })
-        );
-        assert_eq!(theme.focused_window_ring(false), None);
-        theme.workspace_accent = Some(Color::from_rgb(1.0, 0.3, 0.0));
-        assert_ne!(theme.focused_window_border(true), focused);
-        assert_eq!(theme.focused_window_border(false), neutral);
+    fn window_focus_is_neutral_in_every_workspace_colour() {
+        for style in [WindowHeaderStyle::Halo, WindowHeaderStyle::Integrated] {
+            for dark in [true, false] {
+                let mut theme = hued(dark);
+                let mut tokens = DEFAULT_THEME_PAIR.load(dark);
+                tokens.window_header_style = style;
+                theme.theme = Arc::new(tokens);
+                let front = theme.focused_window_border(true);
+                let behind = theme.focused_window_border(false);
+                assert_eq!(front, theme.stroke_strong(), "{style:?} dark={dark}");
+                assert_eq!(behind, theme.border(), "{style:?} dark={dark}");
+                assert!(front.a > behind.a, "the front edge is the stronger one");
+                for accent in [
+                    Color::from_rgb(0.0, 0.4, 1.0),
+                    Color::from_rgb(1.0, 0.3, 0.0),
+                ] {
+                    theme.workspace_accent = Some(accent);
+                    assert_eq!(theme.focused_window_border(true), front);
+                    assert_eq!(theme.focused_window_border(false), behind);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_title_chip_edge_is_the_neutral_stroke_in_every_workspace_colour() {
+        for dark in [true, false] {
+            let mut theme = hued(dark);
+            let plain = theme.halo_pill_border();
+            assert_eq!(plain, theme.stroke_strong(), "dark={dark}");
+            for accent in [
+                Color::from_rgb(0.0, 0.4, 1.0),
+                Color::from_rgb(1.0, 0.3, 0.0),
+            ] {
+                theme.workspace_accent = Some(accent);
+                assert_eq!(theme.halo_pill_border(), plain, "dark={dark}");
+            }
+        }
+    }
+
+    #[test]
+    fn background_headers_rest_at_tertiary_strength() {
+        for dark in [true, false] {
+            let theme = hued(dark);
+            assert_eq!(theme.header_rest_opacity(true), 1.0);
+            let rest = theme.header_rest_opacity(false);
+            // Tertiary text is primary ink at `--opacity-text-tertiary`.
+            assert!((rest * theme.text_primary().a - theme.text_tertiary().a).abs() < 1e-3);
+            assert!(rest > 0.0 && rest < 1.0, "{rest}");
+        }
     }
 
     // The registry keeps a dark-mode hex, or a colour off the palette (GameFrame's
@@ -454,18 +484,8 @@ mod focus_border_tests {
             theme.primary(),
             "the default atmosphere"
         );
-        let mut tokens = DEFAULT_THEME_PAIR.load(true);
-        tokens.window_header_style = WindowHeaderStyle::Halo;
-        let jade = Color::from_rgb(0.27, 0.73, 0.51);
-        tokens.atmosphere = Some(jade);
-        let theme = CompTheme::new(Arc::new(tokens), true);
-        assert_eq!(
-            theme.focused_window_border(true),
-            mix_oklch(theme.window_border_color(), jade, FRAME_FOCUS_WEIGHT)
-        );
         let bar = super::focus_border_tests::theme(WindowHeaderStyle::Bar);
         assert_eq!(bar.focused_window_border(true), bar.window_border_color());
-        assert!(bar.focused_window_ring(true).is_none());
     }
 
     #[test]

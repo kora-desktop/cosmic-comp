@@ -159,6 +159,7 @@ pub(super) fn control_button<'a, Message: Clone + 'static>(
     message: Option<Message>,
     danger: bool,
     focused: bool,
+    rest: f32,
     theme: &'a CompTheme,
 ) -> Element<'a, Message, Theme, Renderer> {
     let metrics = header_control_metrics(&**theme);
@@ -195,6 +196,7 @@ pub(super) fn control_button<'a, Message: Clone + 'static>(
         plate: Plate::feedback(icon_size, &tokens),
         state: state.clone(),
         focused,
+        rest,
         ring: focus_ring(&**theme),
         ring_gap: theme.focus_ring_gap(),
         reduced_motion: theme.reduced_motion,
@@ -227,6 +229,14 @@ pub(super) fn control_button<'a, Message: Clone + 'static>(
         .into()
 }
 
+fn rest_opacity(state: IconState, focused: bool, rest: f32) -> f32 {
+    if state == IconState::Rest && !focused {
+        rest
+    } else {
+        1.0
+    }
+}
+
 /// A cut in `color`, or in the button's text colour. A transparent one keeps its own fills.
 fn cut<'a, Message: 'a>(
     icon: Icon,
@@ -248,6 +258,8 @@ struct Face<'a, Message> {
     plate: Plate,
     state: Rc<Cell<IconState>>,
     focused: bool,
+    /// The glyph's strength while idle; hover, press and keyboard focus draw it whole.
+    rest: f32,
     ring: (f32, Color),
     ring_gap: f32,
     reduced_motion: bool,
@@ -383,8 +395,9 @@ impl<Message> Widget<Message, Theme, Renderer> for Face<'_, Message> {
                 renderer.with_transformation(about, draw);
             }
         };
-        if feedback.opacity < 1.0 {
-            renderer.with_opacity(layout.bounds(), feedback.opacity, scaled);
+        let opacity = feedback.opacity * rest_opacity(self.state.get(), self.focused, self.rest);
+        if opacity < 1.0 {
+            renderer.with_opacity(layout.bounds(), opacity, scaled);
         } else {
             scaled(renderer);
         }
@@ -394,5 +407,27 @@ impl<Message> Widget<Message, Theme, Renderer> for Face<'_, Message> {
 impl<'a, Message: 'a> From<Face<'a, Message>> for Element<'a, Message, Theme, Renderer> {
     fn from(face: Face<'a, Message>) -> Self {
         Element::new(face)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_controls_soften_until_hovered_pressed_or_focused() {
+        assert_eq!(rest_opacity(IconState::Rest, false, 0.6), 0.6);
+        assert_eq!(rest_opacity(IconState::Hovered, false, 0.6), 1.0);
+        assert_eq!(rest_opacity(IconState::Pressed, false, 0.6), 1.0);
+        assert_eq!(
+            rest_opacity(IconState::Rest, true, 0.6),
+            1.0,
+            "keyboard focus"
+        );
+        assert_eq!(
+            rest_opacity(IconState::Rest, false, 1.0),
+            1.0,
+            "front window"
+        );
     }
 }

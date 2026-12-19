@@ -212,7 +212,7 @@ impl MoveGrabState {
             .element()
             .corner_radius(window_geo.size, self.indicator_thickness);
 
-        if self.indicator_thickness > 0 {
+        if self.indicator_thickness > 0 && !self.element().frame_draws_focus(theme) {
             push(
                 IndicatorShader::focus_element(
                     renderer,

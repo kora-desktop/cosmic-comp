@@ -5596,8 +5596,8 @@ fn render_new_tree_windows<R>(
             if swap_desc.as_ref().map(|desc| &desc.node) == Some(&node_id)
                 || focused.as_ref() == Some(&node_id)
             {
-                // A Halo window's own frame draws its focus, as when floating.
-                let halo_frame = matches!(data, Data::Mapped { mapped, .. } if mapped.halo_clearance() > 0)
+                // A Halo or Integrated window's own frame draws its focus, as when floating.
+                let halo_frame = matches!(data, Data::Mapped { mapped, .. } if mapped.frame_draws_focus(theme))
                     && swap_desc.as_ref().map(|desc| &desc.node) != Some(&node_id);
                 // A window left out of the capture takes its ring with it.
                 let left_out =

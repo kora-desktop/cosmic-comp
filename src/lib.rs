@@ -85,7 +85,8 @@ pub mod wayland;
 pub mod workspace_tag;
 pub mod xwayland;
 
-#[cfg(feature = "profile-with-tracy")]
+// With heap-profile on too (an all-features build), jemalloc stays the allocator.
+#[cfg(all(feature = "profile-with-tracy", not(feature = "heap-profile")))]
 #[global_allocator]
 static GLOBAL: profiling::tracy_client::ProfiledAllocator<std::alloc::System> =
     profiling::tracy_client::ProfiledAllocator::new(std::alloc::System, 10);

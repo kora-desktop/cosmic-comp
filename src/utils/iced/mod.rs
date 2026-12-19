@@ -2157,7 +2157,7 @@ impl<P: Program + Send + 'static> IcedElement<P> {
                         progress: frame.progress,
                         tip: 0.0,
                         halo: true,
-                        neutral: theme.window_border_color(),
+                        neutral: theme.focused_window_border(false),
                     }),
                     frame.bottom_border,
                 ),

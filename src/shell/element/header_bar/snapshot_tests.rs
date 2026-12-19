@@ -2342,6 +2342,7 @@ fn integrated_mark(
     let (mut renderer, _, cache) = render(theme, 1000.0, 1.0, |header| {
         let header = header
             .title("Home")
+            .focused(true)
             .app_identity(identity)
             .app_icon(AppIcon::Svg {
                 bytes: TEST_ICON,
@@ -3159,6 +3160,58 @@ mod kora_artwork {
                 let name = format!("kora-halo-run-{state:?}.png").to_lowercase();
                 save(&mut renderer, &viewport, &dir, &name);
             }
+        }
+    }
+}
+
+#[test]
+fn a_background_window_softens_its_name_and_title_and_the_front_one_restores_them() {
+    let mut tokens = DEFAULT_THEME_PAIR.load(true);
+    tokens.window_header_style = WindowHeaderStyle::Integrated;
+    let theme = CompTheme::new(Arc::new(tokens), true);
+    for focused in [true, false, true] {
+        let (mut renderer, _, _cache) = render(&theme, 1024.0, 1.0, |header| {
+            files(header.title("Documents")).focused(focused)
+        });
+        let drawn = drawn_text(&mut renderer);
+        let find = |source: &str| {
+            drawn
+                .iter()
+                .find(|text| text.source == source)
+                .unwrap_or_else(|| panic!("{source} is drawn"))
+                .color
+        };
+        let (name, selection) = if focused {
+            (theme.text_primary(), theme.text_secondary())
+        } else {
+            (theme.text_tertiary(), theme.text_tertiary())
+        };
+        assert_eq!(find("Files"), name, "focused: {focused}");
+        assert_eq!(find("Documents"), selection, "focused: {focused}");
+    }
+}
+
+/// With `INTEGRATED_SNAPSHOT_DIR` set, writes a front and a background header in each
+/// installed Kora theme, for side-by-side review against the design.
+#[test]
+fn focus_review_headers() {
+    let Some(dir) = std::env::var_os("INTEGRATED_SNAPSHOT_DIR") else {
+        return;
+    };
+    for (name, dark) in [("playtron", true), ("playtron", false), ("aurora", true)] {
+        let theme = CompTheme::from_file(name, dark);
+        let mode = if dark { "dark" } else { "light" };
+        for focused in [true, false] {
+            let (mut renderer, viewport, _cache) = render(&theme, 640.0, 2.0, |header| {
+                files(header.title("Documents")).focused(focused)
+            });
+            let state = if focused { "front" } else { "behind" };
+            save(
+                &mut renderer,
+                &viewport,
+                &dir,
+                &format!("focus-{name}-{mode}-{state}.png"),
+            );
         }
     }
 }
