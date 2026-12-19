@@ -349,6 +349,20 @@ impl State {
             self.keep_input_on_lock();
         }
 
+        // Dismissing never consumes: the press still reaches its target below.
+        if dismisses_arrival_cue(&event) && self.common.shell.write().dismiss_arrival_cue() {
+            let outputs = self
+                .common
+                .shell
+                .read()
+                .outputs()
+                .cloned()
+                .collect::<Vec<_>>();
+            for output in &outputs {
+                self.backend.schedule_render(output);
+            }
+        }
+
         use smithay::backend::input::Event;
         match event {
             InputEvent::DeviceAdded { device } => {
@@ -4000,6 +4014,18 @@ pub fn update_output_image_copy_cursor_position(
             session.set_cursor_hotspot(cursor_geometry.hotspot);
             session.set_cursor_pos(Some(cursor_geometry.geometry.loc));
         }
+    }
+}
+
+/// Any key, button, finger or pen press dismisses the workspace arrival cue.
+fn dismisses_arrival_cue<B: InputBackend>(event: &InputEvent<B>) -> bool {
+    use smithay::backend::input::{ButtonState, PointerButtonEvent};
+    match event {
+        InputEvent::Keyboard { event } => event.state() == KeyState::Pressed,
+        InputEvent::PointerButton { event } => event.state() == ButtonState::Pressed,
+        InputEvent::TouchDown { .. } => true,
+        InputEvent::TabletToolTip { event } => event.tip_state() == TabletToolTipState::Down,
+        _ => false,
     }
 }
 
