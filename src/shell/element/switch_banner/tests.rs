@@ -53,6 +53,15 @@ fn reduced_motion_shows_the_name_for_900_ms_without_animating() {
 }
 
 #[test]
+fn the_cue_never_draws_over_the_lock_screen() {
+    let motion = motion();
+    assert_eq!(cue_opacity(at(100), &motion, false), Some(1.0));
+    for ms in [0, 100, 840] {
+        assert_eq!(cue_opacity(at(ms), &motion, true), None, "{ms} ms");
+    }
+}
+
+#[test]
 fn only_a_switch_into_another_workspace_is_named() {
     assert!(announces_arrival(false, Some("personal"), "driftlands"));
     assert!(

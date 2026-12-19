@@ -4820,14 +4820,21 @@ impl Shell {
 
     /// The switch's wash while it plays, with how far through it is.
     pub fn switch_wash(&self) -> Option<(&element::switch_banner::SwitchWash, f32)> {
-        let wash = self.switch_wash.as_ref()?;
+        let wash = self.switch_wash.as_ref().filter(|_| self.session_lock.is_none())?;
         Some((wash, wash.progress()?))
     }
 
     /// The arrival cue while it shows, with its strength now.
     pub fn arrival_cue(&self) -> Option<(&element::switch_banner::ArrivalCue, f32)> {
         let cue = self.arrival_cue.as_ref()?;
-        Some((cue, cue.opacity(&self.theme.motion)?))
+        let locked = self.session_lock.is_some();
+        Some((cue, cue.opacity(&self.theme.motion, locked)?))
+    }
+
+    /// Drop the cue and its wash: the lock screen covers what they named.
+    pub fn clear_switch_cues(&mut self) {
+        self.arrival_cue = None;
+        self.switch_wash = None;
     }
 
     /// A key or click dismisses the cue; the input still goes where it was meant to.

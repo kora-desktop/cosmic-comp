@@ -57,6 +57,15 @@ pub fn wash_opacity(t: f32, motion: &Motion) -> f32 {
     keyframes(t, &WASH_KEYS, |t| motion.ease_out_expo(t))
 }
 
+/// The cue's strength `elapsed` after the switch, never over the lock screen: a lid
+/// closed mid-cue stops the clock in suspend and would wake to the name over the lock.
+pub fn cue_opacity(elapsed: Duration, motion: &Motion, locked: bool) -> Option<f32> {
+    if locked {
+        return None;
+    }
+    arrival_opacity(elapsed, motion)
+}
+
 /// The arrival cue's strength `elapsed` after it appeared, or `None` once it is gone.
 ///
 /// It appears at full strength in the switch's first frame and stays still while
@@ -132,8 +141,8 @@ impl ArrivalCue {
     }
 
     /// How strongly to draw it now, or `None` once it has gone.
-    pub fn opacity(&self, motion: &Motion) -> Option<f32> {
-        arrival_opacity(self.shown.elapsed(), motion)
+    pub fn opacity(&self, motion: &Motion, locked: bool) -> Option<f32> {
+        cue_opacity(self.shown.elapsed(), motion, locked)
     }
 
     pub fn set_theme(&mut self, theme: CompTheme) {
