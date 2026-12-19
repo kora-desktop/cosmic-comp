@@ -10,7 +10,6 @@
 
 use iced_core::{Background, Border, Color};
 use icetron_p::icetron_themes::ThemeInterface;
-use icetron_p::icetron_themes::color::mix_oklch;
 use icetron_p::icetron_themes::dynamic::{DEFAULT_THEME_PAIR, DynamicTheme};
 use icetron_p::utils::color::ws_slot_for;
 use std::ops::Deref;
@@ -225,12 +224,10 @@ impl CompTheme {
         }
     }
 
+    /// The floating title chip's edge when its window is in front: the same neutral
+    /// stroke as the frame, whatever the workspace colour.
     pub(crate) fn halo_pill_border(&self) -> Color {
-        mix_oklch(
-            self.window_border_color(),
-            self.halo_accent(),
-            icetron_p::prelude::HALO_ACCENT_BORDER_WEIGHT,
-        )
+        self.focused_window_border(true)
     }
 
     pub fn on_accent_color(&self) -> Color {
@@ -371,6 +368,7 @@ pub struct WindowHintColor {
 mod focus_border_tests {
     use super::*;
     use icetron_p::icetron_themes::WindowHeaderStyle;
+    use icetron_p::icetron_themes::color::mix_oklch;
 
     fn theme(style: WindowHeaderStyle) -> CompTheme {
         let mut tokens = DEFAULT_THEME_PAIR.load(true);
@@ -430,6 +428,22 @@ mod focus_border_tests {
                     assert_eq!(theme.focused_window_border(true), front);
                     assert_eq!(theme.focused_window_border(false), behind);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_title_chip_edge_is_the_neutral_stroke_in_every_workspace_colour() {
+        for dark in [true, false] {
+            let mut theme = hued(dark);
+            let plain = theme.halo_pill_border();
+            assert_eq!(plain, theme.stroke_strong(), "dark={dark}");
+            for accent in [
+                Color::from_rgb(0.0, 0.4, 1.0),
+                Color::from_rgb(1.0, 0.3, 0.0),
+            ] {
+                theme.workspace_accent = Some(accent);
+                assert_eq!(theme.halo_pill_border(), plain, "dark={dark}");
             }
         }
     }
