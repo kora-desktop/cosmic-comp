@@ -1,12 +1,16 @@
 //! What a workspace switch shows besides its own transition: the destination's
-//! mark and name in a band at the top, and its colour rising from the edge the
-//! switch came from (the design's `WorkspaceSwitchBanner` and `WorkspaceSwitchWash`).
-//! Both ride the switch's duration, so neither can outlive it.
+//! name and mark centred on the desktop (the design's `WorkspaceSwitchBanner`),
+//! and its colour rising from the edge the switch came from (`WorkspaceSwitchWash`).
+//! The wash rides the switch; the name keeps its own clock, so it can be read
+//! when the switch is quick or reduced motion skips it.
 
 use std::time::{Duration, Instant};
 
 use calloop::LoopHandle;
-use iced_core::{Alignment, Background, Border, Color, Length, Padding};
+use iced_core::{
+    Alignment, Background, Border, Color, Length, Padding,
+    text::{Ellipsis, Wrapping},
+};
 use iced_widget::{container, row};
 use icetron_p::icetron_themes::{Icon, TextRole};
 use icetron_p::prelude::{EntityMark, EntityMarkSize, styled_text, workspace_icon};
@@ -26,18 +30,10 @@ use crate::{
     },
 };
 
-/// The band mirrors the taskbar pill off the opposite edge: the pill's height
-/// (the design's `TASKBAR_HEIGHT`; there is no token), at its margin.
-const BAND_HEIGHT: f32 = 40.0;
-
-const PILL_RADIUS: u8 = (BAND_HEIGHT / 2.0) as u8;
-
 /// How far the wash reaches from its edge: `transparent 55%`.
 pub const WASH_REACH: f32 = 0.55;
 
-/// Opacity keyframes as (time, value), each segment eased on its own.
-const BANNER_KEYS: [(f32, f32); 4] = [(0.0, 0.0), (0.25, 1.0), (0.7, 1.0), (1.0, 0.0)];
-/// Peaks at 0.14: the banner announces, the wash only colours the arrival.
+/// Peaks at 0.14: the name announces, the wash only colours the arrival.
 const WASH_KEYS: [(f32, f32); 3] = [(0.0, 0.0), (0.35, 0.14), (1.0, 0.0)];
 
 fn keyframes(t: f32, keys: &[(f32, f32)], ease: impl Fn(f32) -> f32) -> f32 {
@@ -57,45 +53,61 @@ fn keyframes(t: f32, keys: &[(f32, f32)], ease: impl Fn(f32) -> f32) -> f32 {
     keys.last().map_or(0.0, |(_, value)| *value)
 }
 
-pub fn banner_opacity(t: f32, motion: &Motion) -> f32 {
-    keyframes(t, &BANNER_KEYS, |t| motion.ease_out_expo(t))
-}
-
 pub fn wash_opacity(t: f32, motion: &Motion) -> f32 {
     keyframes(t, &WASH_KEYS, |t| motion.ease_out_expo(t))
 }
 
-/// A workspace switch's banner and wash, for as long as the switch plays.
+/// The cue's strength `elapsed` after the switch, never over the lock screen: a lid
+/// closed mid-cue stops the clock in suspend and would wake to the name over the lock.
+pub fn cue_opacity(elapsed: Duration, motion: &Motion, locked: bool) -> Option<f32> {
+    if locked {
+        return None;
+    }
+    arrival_opacity(elapsed, motion)
+}
+
+/// The arrival cue's strength `elapsed` after it appeared, or `None` once it is gone.
+///
+/// It appears at full strength in the switch's first frame and stays still while
+/// the windows settle, then fades. Reduced motion keeps it for the same time
+/// without the fade.
+pub fn arrival_opacity(elapsed: Duration, motion: &Motion) -> Option<f32> {
+    let total = motion.arrival_hold + motion.arrival_fade;
+    if elapsed >= total {
+        return None;
+    }
+    if motion.reduced || elapsed < motion.arrival_hold || motion.arrival_fade.is_zero() {
+        return Some(1.0);
+    }
+    let t = (elapsed - motion.arrival_hold).as_secs_f32() / motion.arrival_fade.as_secs_f32();
+    Some((1.0 - motion.ease_out(t.clamp(0.0, 1.0))).clamp(0.0, 1.0))
+}
+
+/// Only a switch into another workspace is named: startup and a desktop
+/// change inside the same workspace stay quiet.
+pub fn announces_arrival(initial: bool, previous: Option<&str>, next: &str) -> bool {
+    !initial && previous.is_some_and(|previous| previous != next)
+}
+
+/// A workspace switch's wash, for as long as the switch plays.
 #[derive(Debug, Clone)]
-pub struct SwitchAnnouncement {
+pub struct SwitchWash {
     started: Instant,
     duration: Duration,
     /// Into a later workspace, so the colour rises from the bottom edge.
     pub forward: bool,
     /// The colour of the workspace arrived in, which the chrome now wears.
-    pub wash: Color,
-    banner: IcedElement<SwitchBanner>,
-    size: Size<i32, Logical>,
+    pub color: Color,
 }
 
-impl SwitchAnnouncement {
+impl SwitchWash {
     /// For a switch that began at `started` and plays for `duration`.
-    pub fn new(
-        banner: IcedElement<SwitchBanner>,
-        wash: Color,
-        forward: bool,
-        started: Instant,
-        duration: Duration,
-    ) -> Self {
-        let size = banner.minimum_size();
-        banner.resize(size);
+    pub fn new(color: Color, forward: bool, started: Instant, duration: Duration) -> Self {
         Self {
             started,
             duration,
             forward,
-            wash,
-            banner,
-            size,
+            color,
         }
     }
 
@@ -104,31 +116,48 @@ impl SwitchAnnouncement {
         let elapsed = self.started.elapsed();
         (elapsed < self.duration).then(|| elapsed.as_secs_f32() / self.duration.as_secs_f32())
     }
+}
 
-    pub fn output_enter(&self, output: &Output) {
-        self.banner.output_enter(output, Rectangle::default());
+/// The destination's name and mark, centred on every output until it fades
+/// or the next key or click dismisses it.
+#[derive(Debug, Clone)]
+pub struct ArrivalCue {
+    shown: Instant,
+    banner: IcedElement<SwitchBanner>,
+    size: Size<i32, Logical>,
+    padding: Padding,
+}
+
+impl ArrivalCue {
+    pub fn new(banner: IcedElement<SwitchBanner>, shown: Instant, theme: &CompTheme) -> Self {
+        let size = banner.minimum_size();
+        banner.resize(size);
+        Self {
+            shown,
+            banner,
+            size,
+            padding: shadow_padding(theme),
+        }
+    }
+
+    /// How strongly to draw it now, or `None` once it has gone.
+    pub fn opacity(&self, motion: &Motion, locked: bool) -> Option<f32> {
+        cue_opacity(self.shown.elapsed(), motion, locked)
     }
 
     pub fn set_theme(&mut self, theme: CompTheme) {
+        self.padding = shadow_padding(&theme);
         self.banner.set_theme(theme);
         self.size = self.banner.minimum_size();
         self.banner.resize(self.size);
     }
 
-    /// The band centred across `output_size`, below its top edge by the pill's margin.
-    pub fn banner_location(
-        &self,
-        output_size: (i32, i32),
-        theme: &CompTheme,
-    ) -> Point<i32, Logical> {
-        let band = BAND_HEIGHT.round() as i32;
-        Point::from((
-            (output_size.0 - self.size.w) / 2,
-            theme.spacing_3().round() as i32 + (band - self.size.h) / 2,
-        ))
+    /// Where the element goes so its card, not its shadow, is centred on `output_size`.
+    pub fn location(&self, output_size: (i32, i32)) -> Point<i32, Logical> {
+        centred(output_size, self.size, self.padding)
     }
 
-    pub fn push_banner_elements<R>(
+    pub fn push_elements<R>(
         &self,
         renderer: &mut R,
         location: Point<i32, Physical>,
@@ -139,33 +168,71 @@ impl SwitchAnnouncement {
         R: AsGlowRenderer + ImportMem,
         R::TextureId: Send + Clone + 'static,
     {
-        self.banner.push_render_elements(
-            renderer,
-            location,
-            scale,
-            alpha,
-            [PILL_RADIUS; 4],
-            push,
-            None,
-        );
+        self.banner
+            .push_render_elements(renderer, location, scale, alpha, [0; 4], push, None);
     }
 }
 
-/// The destination's mark, at the size where its glyph can be learnt, captioned by its name.
+fn centred(output: (i32, i32), size: Size<i32, Logical>, padding: Padding) -> Point<i32, Logical> {
+    let body = (
+        size.w - (padding.left + padding.right) as i32,
+        size.h - (padding.top + padding.bottom) as i32,
+    );
+    Point::from((
+        (output.0 - body.0) / 2 - padding.left as i32,
+        (output.1 - body.1) / 2 - padding.top as i32,
+    ))
+}
+
+/// Room around the card for the popover shadow it casts.
+fn shadow_padding(theme: &CompTheme) -> Padding {
+    let mut padding = Padding::ZERO;
+    for shadow in theme
+        .shadow_popover()
+        .iter()
+        .filter(|s| !s.inset && s.color.a > 0.0)
+    {
+        // A CSS blur reaches three sigmas, 1.5x its radius, as iced draws it.
+        let reach = 1.5 * shadow.blur_radius.max(0.0) + shadow.spread_radius.max(0.0);
+        padding.top = padding.top.max((reach - shadow.offset.y).ceil().max(0.0));
+        padding.bottom = padding
+            .bottom
+            .max((reach + shadow.offset.y).ceil().max(0.0));
+        padding.left = padding.left.max((reach - shadow.offset.x).ceil().max(0.0));
+        padding.right = padding.right.max((reach + shadow.offset.x).ceil().max(0.0));
+    }
+    padding
+}
+
+/// The design's `--radius-xl`, which resolves to `--radii-3xl`.
+fn card_radius(theme: &CompTheme) -> f32 {
+    theme.radii_3xl()
+}
+
+/// The destination's 32px mark beside its name at display size, on neutral glass.
 #[derive(Debug, Clone)]
 pub struct SwitchBanner {
     name: String,
     color: Option<Color>,
     icon: Icon,
+    /// The narrowest output's width, so a long name ends in an ellipsis on every screen.
+    max_width: f32,
 }
 
 impl SwitchBanner {
     /// `color` is the workspace's own, as its mark is drawn everywhere else.
-    pub fn new(id: &str, name: String, color: Option<Color>, icon: Option<&str>) -> Self {
+    pub fn new(
+        id: &str,
+        name: String,
+        color: Option<Color>,
+        icon: Option<&str>,
+        max_width: f32,
+    ) -> Self {
         Self {
             name,
             color,
             icon: workspace_icon(id, icon).icon,
+            max_width,
         }
     }
 
@@ -192,44 +259,57 @@ impl Program for SwitchBanner {
     }
 
     fn view<'a>(&'a self, theme: &'a CompTheme) -> CompElement<'a, Self::Message> {
-        // Not in the design: a glass pill keeps the name and glyph legible over
-        // any wallpaper, light mode's dark text included.
         let glass = theme.glass_glance();
+        let edge = Border {
+            color: theme.border(),
+            width: theme.border_width_hairline(),
+            radius: card_radius(theme).into(),
+            ..Border::default()
+        };
+        let shadow = theme
+            .shadow_popover()
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        // `max-inline-size: calc(100% - var(--spacing-8))`, less the shadow's room.
+        let padding = shadow_padding(theme);
+        let max_width = (self.max_width - theme.spacing_8()).max(0.0);
         row![
             EntityMark::workspace(self.color, Some(self.icon))
                 .size(EntityMarkSize::S32)
                 .view(&**theme),
             styled_text(
                 &self.name,
-                theme.text_styles().role(TextRole::Label),
+                theme.text_styles().role(TextRole::Display),
                 theme.text_primary()
-            ),
+            )
+            .wrapping(Wrapping::None)
+            .ellipsis(Ellipsis::End),
         ]
-        .spacing(theme.spacing_2())
+        .spacing(theme.spacing_3())
         .align_y(Alignment::Center)
         .apply(container)
-        .height(Length::Fixed(BAND_HEIGHT))
-        // The mark sits concentric in the pill's rounded end.
         .padding(Padding {
-            top: 0.0,
-            right: theme.spacing_3(),
-            bottom: 0.0,
-            left: (BAND_HEIGHT - EntityMarkSize::S32.px()) / 2.0,
+            top: theme.spacing_4(),
+            bottom: theme.spacing_4(),
+            left: theme.spacing_6(),
+            right: theme.spacing_6(),
         })
-        .align_y(Alignment::Center)
+        .max_width(max_width)
         .class(Box::new(move |_: &iced_core::Theme| container::Style {
             background: Some(Background::Color(glass)),
-            border: Border {
-                radius: (BAND_HEIGHT / 2.0).into(),
-                ..Default::default()
-            },
+            border: edge,
+            shadow,
             ..Default::default()
         })
             as Box<dyn Fn(&iced_core::Theme) -> container::Style>)
+        .apply(container)
+        .width(Length::Shrink)
+        .padding(padding)
         .into()
     }
 
-    // The pill's own outline, so the glass blurs what is behind it and nothing else.
+    // The card's own outline, so the glass blurs what is behind it and nothing else.
     fn backdrop_blur(
         &self,
         theme: &CompTheme,
@@ -237,201 +317,19 @@ impl Program for SwitchBanner {
         _layers: &[iced_tiny_skia::Layer],
         _radii: [u8; 4],
     ) -> Option<(iced_core::Rectangle, [u8; 4])> {
-        theme.header_backdrop_blur().then(|| {
-            (
-                iced_core::Rectangle::with_size(iced_core::Size::new(size.w as f32, size.h as f32)),
-                [PILL_RADIUS; 4],
-            )
-        })
+        let padding = shadow_padding(theme);
+        let radius = card_radius(theme).round().clamp(0.0, 255.0) as u8;
+        Some((
+            iced_core::Rectangle {
+                x: padding.left,
+                y: padding.top,
+                width: (size.w as f32 - padding.left - padding.right).max(0.0),
+                height: (size.h as f32 - padding.top - padding.bottom).max(0.0),
+            },
+            [radius; 4],
+        ))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use icetron_p::icetron_themes::dynamic::DEFAULT_THEME_PAIR;
-
-    fn motion() -> Motion {
-        Motion::from_theme(&DEFAULT_THEME_PAIR.load(true))
-    }
-
-    #[test]
-    fn the_banner_arrives_holds_and_leaves_inside_the_switch() {
-        let motion = motion();
-        assert_eq!(banner_opacity(0.0, &motion), 0.0);
-        assert!((banner_opacity(0.25, &motion) - 1.0).abs() < 1e-4);
-        assert!((banner_opacity(0.5, &motion) - 1.0).abs() < 1e-4);
-        assert!((banner_opacity(0.7, &motion) - 1.0).abs() < 1e-4);
-        assert!(banner_opacity(1.0, &motion).abs() < 1e-4);
-        // Ease-out: most of the arrival happens early in its segment.
-        assert!(banner_opacity(0.125, &motion) > 0.75);
-        assert!(banner_opacity(f32::NAN, &motion).abs() < 1e-4);
-    }
-
-    #[test]
-    fn the_wash_blooms_to_a_seventh_and_recedes_by_the_end() {
-        let motion = motion();
-        assert_eq!(wash_opacity(0.0, &motion), 0.0);
-        assert!((wash_opacity(0.35, &motion) - 0.14).abs() < 1e-4);
-        assert!(wash_opacity(1.0, &motion).abs() < 1e-4);
-        let peak = (0..=100)
-            .map(|i| wash_opacity(i as f32 / 100.0, &motion))
-            .fold(0.0, f32::max);
-        assert!(peak <= 0.14 + 1e-4);
-    }
-
-    /// The banner drawn by tiny-skia at `scale`, BGRA, with its logical size.
-    fn raster(banner: &SwitchBanner, dark: bool, scale: f32) -> (tiny_skia::Pixmap, (f32, f32)) {
-        use iced_core::{Font, Pixels, Size, mouse, renderer::Style};
-        use iced_graphics::Viewport;
-        use iced_runtime::{UserInterface, user_interface};
-        use std::sync::Arc;
-        static FONTS: std::sync::Once = std::sync::Once::new();
-        FONTS.call_once(|| {
-            let mut fonts = iced_graphics::text::font_system().write().unwrap();
-            for data in icetron_p::icetron_themes::fonts::ALL {
-                fonts.load_font(std::borrow::Cow::Borrowed(*data));
-            }
-        });
-        let theme = CompTheme::new(Arc::new(DEFAULT_THEME_PAIR.load(dark)), dark);
-        let mut renderer = iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(16.0));
-        let size = {
-            let mut element = banner.view(&theme);
-            let tree = &mut iced_core::widget::Tree::new(element.as_widget());
-            let node = element.as_widget_mut().layout(
-                tree,
-                &renderer,
-                &iced_core::layout::Limits::new(Size::ZERO, Size::INFINITE)
-                    .width(Length::Shrink)
-                    .height(Length::Shrink),
-            );
-            node.size()
-        };
-        let mut ui = UserInterface::build(
-            banner.view(&theme),
-            size,
-            user_interface::Cache::default(),
-            &mut renderer,
-        );
-        ui.draw(
-            &mut renderer,
-            &iced_core::Theme::Dark,
-            &Style::default(),
-            mouse::Cursor::Unavailable,
-        );
-        let viewport = Viewport::with_physical_size(
-            Size::new(
-                (size.width * scale).round() as u32,
-                (size.height * scale).round() as u32,
-            ),
-            scale,
-        );
-        let mut pixels =
-            tiny_skia::Pixmap::new(viewport.physical_width(), viewport.physical_height()).unwrap();
-        let mut mask = tiny_skia::Mask::new(pixels.width(), pixels.height()).unwrap();
-        renderer.draw(
-            &mut pixels.as_mut(),
-            &mut mask,
-            &viewport,
-            &[iced_core::Rectangle::with_size(size)],
-            Color::TRANSPARENT,
-        );
-        if let Some(dir) = std::env::var_os("SWITCH_BANNER_SNAPSHOT_DIR") {
-            let mut png = pixels.clone();
-            for pixel in png.data_mut().chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-            let dir = std::path::PathBuf::from(dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let mode = if dark { "dark" } else { "light" };
-            png.save_png(dir.join(format!("banner-{mode}-{scale}x.png")))
-                .unwrap();
-        }
-        (pixels, (size.width, size.height))
-    }
-
-    #[test]
-    fn the_pill_holds_the_workspace_mark_then_its_name_in_the_chrome_text_colour() {
-        let crimson = Color::from_rgb8(0xe9, 0x7c, 0x86);
-        let banner = SwitchBanner::new("ws-a", "Driftlands".into(), Some(crimson), Some("swords"));
-        for dark in [true, false] {
-            let theme = DEFAULT_THEME_PAIR.load(dark);
-            let glass =
-                icetron_p::icetron_themes::ThemeInterface::glass_glance(&theme).into_rgba8();
-            let mode = if dark { "dark" } else { "light" };
-            for scale in [1.0, 1.5] {
-                let (pixels, (width, height)) = raster(&banner, dark, scale);
-                assert_eq!(height, BAND_HEIGHT, "the pill is the band's height");
-                assert!(width > 40.0 + 8.0, "the caption follows the mark");
-                let at = |x: f32, y: f32| {
-                    let p = pixels
-                        .pixel((x * scale) as u32, (y * scale) as u32)
-                        .unwrap()
-                        .demultiply();
-                    // BGRA, as the compositor uploads it.
-                    [p.blue(), p.green(), p.red(), p.alpha()]
-                };
-                let near = |a: [u8; 4], b: [u8; 4], by: u8| {
-                    a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= by)
-                };
-                let pill = at(width - 4.0, height / 2.0);
-                assert!(
-                    near(pill, glass, 3),
-                    "pill {pill:?} is the glass {glass:?} in {mode} mode at {scale}x"
-                );
-                assert_eq!(at(0.5, 0.5)[3], 0, "the pill's ends are round");
-                // The mark's ring leans to the workspace's colour, off the glass.
-                let ring = at(height / 2.0, (BAND_HEIGHT - 32.0) / 2.0 + 0.6);
-                let [r, g, b, _] = crimson.into_rgba8();
-                let off = |c: [u8; 4]| {
-                    u32::from(c[0].abs_diff(r))
-                        + u32::from(c[1].abs_diff(g))
-                        + u32::from(c[2].abs_diff(b))
-                };
-                assert!(
-                    off(ring) < off(pill),
-                    "ring {ring:?} in {mode} mode at {scale}x"
-                );
-                // The name is written on the glass after the mark and the gap.
-                let inked = (0..(height * scale) as u32).any(|y| {
-                    ((48.0 * scale) as u32..((width - 12.0) * scale) as u32).any(|x| {
-                        let p = pixels.pixel(x, y).unwrap().demultiply();
-                        !near([p.blue(), p.green(), p.red(), p.alpha()], pill, 60)
-                    })
-                });
-                assert!(inked, "the name is drawn in {mode} mode at {scale}x");
-            }
-        }
-    }
-
-    /// The pill exists so the name reads over any wallpaper: check it on black and on white.
-    #[test]
-    fn the_name_reads_on_the_pill_over_a_black_or_a_white_wallpaper() {
-        use icetron_p::icetron_themes::ThemeInterface;
-        let luminance = |c: Color| {
-            let lin = |v: f32| {
-                if v <= 0.04045 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
-        };
-        let over = |top: Color, under: f32| Color {
-            r: top.r * top.a + under * (1.0 - top.a),
-            g: top.g * top.a + under * (1.0 - top.a),
-            b: top.b * top.a + under * (1.0 - top.a),
-            a: 1.0,
-        };
-        for dark in [true, false] {
-            let theme = DEFAULT_THEME_PAIR.load(dark);
-            let text = luminance(theme.text_primary());
-            for wallpaper in [0.0, 1.0] {
-                let ground = luminance(over(theme.glass_glance(), wallpaper));
-                let ratio = (text.max(ground) + 0.05) / (text.min(ground) + 0.05);
-                assert!(ratio >= 3.0, "{ratio:.2}:1 in dark={dark} over {wallpaper}");
-            }
-        }
-    }
-}
+mod tests;

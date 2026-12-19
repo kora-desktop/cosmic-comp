@@ -1491,33 +1491,32 @@ where
 
         // Under the shatter, which breaks the screen being left; over everything
         // arriving. Live output only: a preview is a desktop at rest.
-        if element_filter != ElementFilter::ExcludeTransientShell
-            && let Some((announcement, progress)) = shell_guard.switch_announcement()
-        {
-            let motion = theme.motion;
-            let wash = crate::shell::element::switch_banner::wash_opacity(progress, &motion);
-            if wash > 0.0 {
-                let color = announcement.wash;
-                elements.push(CosmicElement::from(SwitchWashShader::element(
-                    renderer,
-                    output_geo.as_local(),
-                    wash,
-                    Color32F::new(color.r, color.g, color.b, 1.0),
-                    announcement.forward,
-                )));
-            }
-            let alpha = crate::shell::element::switch_banner::banner_opacity(progress, &motion);
-            if alpha > 0.0 {
-                let location = announcement
-                    .banner_location((output_geo.size.w, output_geo.size.h), &theme)
+        if element_filter != ElementFilter::ExcludeTransientShell {
+            // Front to back: the name over its wash. The overview names the workspace itself.
+            if let Some((cue, alpha)) = shell_guard.arrival_cue()
+                && alpha > 0.0
+                && !crate::shell::overview::is_shown(output)
+            {
+                let location = cue
+                    .location((output_geo.size.w, output_geo.size.h))
                     .to_physical_precise_round(scale);
-                announcement.push_banner_elements(
-                    renderer,
-                    location,
-                    Scale::from(scale),
-                    alpha,
-                    &mut |elem| elements.push(CosmicElement::from(elem)),
-                );
+                cue.push_elements(renderer, location, Scale::from(scale), alpha, &mut |elem| {
+                    elements.push(CosmicElement::from(elem))
+                });
+            }
+            if let Some((wash, progress)) = shell_guard.switch_wash() {
+                let opacity =
+                    crate::shell::element::switch_banner::wash_opacity(progress, &theme.motion);
+                if opacity > 0.0 {
+                    let color = wash.color;
+                    elements.push(CosmicElement::from(SwitchWashShader::element(
+                        renderer,
+                        output_geo.as_local(),
+                        opacity,
+                        Color32F::new(color.r, color.g, color.b, 1.0),
+                        wash.forward,
+                    )));
+                }
             }
         }
     }

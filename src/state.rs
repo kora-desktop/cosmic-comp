@@ -1271,11 +1271,15 @@ impl State {
                     // `switch_realm` returns early for the realm already shown,
                     // and a client told of a transition that never runs would
                     // fade out and never come back.
+                    // A recolour mid-switch keeps its name; reduced motion still names it.
+                    if crate::shell::element::switch_banner::announces_arrival(
+                        initial,
+                        previous.as_deref(),
+                        &active.id,
+                    ) {
+                        shell.announce_realm_switch(&self.common.event_loop_handle);
+                    }
                     if shell.realm_transition_active() {
-                        // Only a switch that just began: a recolour mid-switch keeps its banner.
-                        if previous.as_deref() != Some(active.id.as_str()) {
-                            shell.announce_realm_switch(&self.common.event_loop_handle);
-                        }
                         let duration = crate::shell::realm_transition_duration(
                             animation,
                             shell.theme().motion,
