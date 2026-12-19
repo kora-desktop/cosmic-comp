@@ -307,12 +307,14 @@ fn review_frames() {
             CompTheme::new(std::sync::Arc::new(DEFAULT_THEME_PAIR.load(false)), false),
         ),
     ];
-    for name in std::env::var("SWITCH_BANNER_THEMES")
+    // `name:dark` or `name:light`, comma separated.
+    for entry in std::env::var("SWITCH_BANNER_THEMES")
         .unwrap_or_default()
         .split(',')
     {
-        if !name.is_empty() {
-            themes.push((name.to_owned(), CompTheme::from_file(name, true)));
+        if let Some((name, mode)) = entry.split_once(':') {
+            let theme = CompTheme::from_file(name, mode == "dark");
+            themes.push((format!("{name}-{mode}"), theme));
         }
     }
     let marks = [
