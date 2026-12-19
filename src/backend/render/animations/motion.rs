@@ -104,6 +104,12 @@ pub struct Motion {
     pub summon_spring: SpringParams,
     /// A floating window the user closes fading out where it was.
     pub close_spring: SpringParams,
+    /// How long a workspace arrival cue holds at full strength (`--duration-slower`).
+    pub arrival_hold: Duration,
+    /// The arrival cue's fade once its hold ends (`--duration-fast`).
+    pub arrival_fade: Duration,
+    /// `--ease-out` control points.
+    pub ease_out_cp: [f32; 4],
     pub surfaces: SurfaceMotions,
     /// The person asked for less motion: set with the theme's `reduced_motion`.
     pub reduced: bool,
@@ -162,6 +168,9 @@ impl Motion {
             ease_in_out_cp: theme.ease_in_out(),
             screenshot_flash: ms(theme.durations().slow),
             ease_standard_cp: theme.ease_default(),
+            arrival_hold: ms(theme.durations().slower),
+            arrival_fade: ms(theme.duration_fast()),
+            ease_out_cp: theme.ease_out(),
             window_spring: spring_params(theme.spring_window()),
             summon_spring: spring_params(theme.spring_summon()),
             close_spring: spring_params(theme.spring_window_close()),
@@ -206,6 +215,11 @@ impl Motion {
     /// Eased overview factor at progress `t`.
     pub fn overview_ease(&self, t: f32) -> f32 {
         cubic_bezier_cp(t, self.overview_ease_cp)
+    }
+
+    /// Eased `--ease-out` factor at progress `t`.
+    pub fn ease_out(&self, t: f32) -> f32 {
+        cubic_bezier_cp(t, self.ease_out_cp)
     }
 
     /// Eased `--ease-standard` factor at progress `t`.

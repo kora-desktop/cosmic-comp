@@ -1164,7 +1164,7 @@ dependencies = [
 [[package]]
 name = "cosmic-text"
 version = "0.18.0"
-source = "git+https://github.com/playtron-os/cosmic-text.git?rev=24765cbb3ba99dc001d82ee96cf773bd71bb7a22#24765cbb3ba99dc001d82ee96cf773bd71bb7a22"
+source = "git+https://github.com/playtron-os/cosmic-text.git?rev=de9c0110b04a4ddf605c8d6185797f849469d393#de9c0110b04a4ddf605c8d6185797f849469d393"
 dependencies = [
  "bitflags 2.13.2",
  "font-types 0.11.3",
@@ -1288,7 +1288,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "cryoglyph"
 version = "0.1.0"
-source = "git+https://github.com/playtron-os/cryoglyph.git?rev=957693a79a7cd7282b63573b2f38dc373a75e24f#957693a79a7cd7282b63573b2f38dc373a75e24f"
+source = "git+https://github.com/playtron-os/cryoglyph.git?rev=b906c9aa8b6b85c167ed8229eb4169d29de0c453#b906c9aa8b6b85c167ed8229eb4169d29de0c453"
 dependencies = [
  "bincode",
  "cosmic-text 0.18.0",
@@ -1555,7 +1555,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 [[package]]
 name = "dpi"
 version = "0.1.1"
-source = "git+https://github.com/playtron-os/winit.git?rev=cad21ecc8eb13c812186ca5cb8cbbb678c213f2c#cad21ecc8eb13c812186ca5cb8cbbb678c213f2c"
+source = "git+https://github.com/playtron-os/winit.git?rev=2aaa6a1323754d0a70fd77f76e7f21e589ed4706#2aaa6a1323754d0a70fd77f76e7f21e589ed4706"
 
 [[package]]
 name = "dpi"
@@ -2837,7 +2837,7 @@ dependencies = [
 [[package]]
 name = "iced"
 version = "0.15.0-dev"
-source = "git+https://github.com/playtron-os/iced.git#a109293ba2015d0c7a879a774041ff47be56f3f8"
+source = "git+https://github.com/playtron-os/iced.git#b8476fcfb8f0eb2f2a2a34c4b1356628c37a76ed"
 dependencies = [
  "iced_core 0.15.0-dev",
  "iced_debug",
@@ -2876,7 +2876,7 @@ dependencies = [
 [[package]]
 name = "iced_core"
 version = "0.15.0-dev"
-source = "git+https://github.com/playtron-os/iced.git#a109293ba2015d0c7a879a774041ff47be56f3f8"
+source = "git+https://github.com/playtron-os/iced.git#b8476fcfb8f0eb2f2a2a34c4b1356628c37a76ed"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -2894,7 +2894,7 @@ dependencies = [
 [[package]]
 name = "iced_debug"
 version = "0.15.0-dev"
-source = "git+https://github.com/playtron-os/iced.git#a109293ba2015d0c7a879a774041ff47be56f3f8"
+source = "git+https://github.com/playtron-os/iced.git#b8476fcfb8f0eb2f2a2a34c4b1356628c37a76ed"
 dependencies = [
  "cc",
  "iced_core 0.15.0-dev",
@@ -2918,7 +2918,7 @@ dependencies = [
 [[package]]
 name = "iced_futures"
 version = "0.15.0-dev"
-source = "git+https://github.com/playtron-os/iced.git#a109293ba2015d0c7a879a774041ff47be56f3f8"
+source = "git+https://github.com/playtron-os/iced.git#b8476fcfb8f0eb2f2a2a34c4b1356628c37a76ed"
 dependencies = [
  "futures",
  "iced_core 0.15.0-dev",
@@ -2932,7 +2932,7 @@ dependencies = [
 [[package]]
 name = "iced_graphics"
 version = "0.15.0-dev"
-source = "git+https://github.com/playtron-os/iced.git#a109293ba2015d0c7a879a774041ff47be56f3f8"
+source = "git+https://github.com/playtron-os/iced.git#b8476fcfb8f0eb2f2a2a34c4b1356628c37a76ed"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -2956,7 +2956,7 @@ dependencies = [
 [[package]]
 name = "iced_program"
 version = "0.15.0-dev"
-source = "git+https://github.com/playtron-os/iced.git#a109293ba2015d0c7a879a774041ff47be56f3f8"
+source = "git+https://github.com/playtron-os/iced.git#b8476fcfb8f0eb2f2a2a34c4b1356628c37a76ed"
 dependencies = [
  "iced_graphics",
  "iced_runtime",
@@ -2965,7 +2965,7 @@ dependencies = [
 [[package]]
 name = "iced_renderer"
 version = "0.15.0-dev"
-source = "git+https://github.com/playtron-os/iced.git#a109293ba2015d0c7a879a774041ff47be56f3f8"
+source = "git+https://github.com/playtron-os/iced.git#b8476fcfb8f0eb2f2a2a34c4b1356628c37a76ed"
 dependencies = [
  "iced_graphics",
  "iced_tiny_skia",
@@ -2977,7 +2977,7 @@ dependencies = [
 [[package]]
 name = "iced_runtime"
 version = "0.15.0-dev"
-source = "git+https://github.com/playtron-os/iced.git#a109293ba2015d0c7a879a774041ff47be56f3f8"
+source = "git+https://github.com/playtron-os/iced.git#b8476fcfb8f0eb2f2a2a34c4b1356628c37a76ed"
 dependencies = [
  "bytes",
  "iced_core 0.15.0-dev",
@@ -2990,7 +2990,7 @@ dependencies = [
 [[package]]
 name = "iced_tiny_skia"
 version = "0.15.0-dev"
-source = "git+https://github.com/playtron-os/iced.git#a109293ba2015d0c7a879a774041ff47be56f3f8"
+source = "git+https://github.com/playtron-os/iced.git#b8476fcfb8f0eb2f2a2a34c4b1356628c37a76ed"
 dependencies = [
  "bytemuck",
  "cosmic-text 0.18.0",
@@ -3007,7 +3007,7 @@ dependencies = [
 [[package]]
 name = "iced_wgpu"
 version = "0.15.0-dev"
-source = "git+https://github.com/playtron-os/iced.git#a109293ba2015d0c7a879a774041ff47be56f3f8"
+source = "git+https://github.com/playtron-os/iced.git#b8476fcfb8f0eb2f2a2a34c4b1356628c37a76ed"
 dependencies = [
  "as-raw-xcb-connection",
  "bincode",
@@ -3041,7 +3041,7 @@ dependencies = [
 [[package]]
 name = "iced_widget"
 version = "0.15.0-dev"
-source = "git+https://github.com/playtron-os/iced.git#a109293ba2015d0c7a879a774041ff47be56f3f8"
+source = "git+https://github.com/playtron-os/iced.git#b8476fcfb8f0eb2f2a2a34c4b1356628c37a76ed"
 dependencies = [
  "iced_renderer",
  "log",
@@ -3055,7 +3055,7 @@ dependencies = [
 [[package]]
 name = "iced_winit"
 version = "0.15.0-dev"
-source = "git+https://github.com/playtron-os/iced.git#a109293ba2015d0c7a879a774041ff47be56f3f8"
+source = "git+https://github.com/playtron-os/iced.git#b8476fcfb8f0eb2f2a2a34c4b1356628c37a76ed"
 dependencies = [
  "arboard",
  "iced_debug",
@@ -3080,7 +3080,7 @@ dependencies = [
 [[package]]
 name = "icetron-p"
 version = "0.1.0"
-source = "git+ssh://git@github.com/playtron-os/icetron-p.git#176a25e023c8ed7baa3aa1e3ae409059b2d66976"
+source = "git+ssh://git@github.com/playtron-os/icetron-p.git#b45ff7480568f56bae0fb959d29b0ef3de9d4d4b"
 dependencies = [
  "bytemuck",
  "bytes",
@@ -3108,7 +3108,7 @@ dependencies = [
 [[package]]
 name = "icetron-paths"
 version = "0.1.0"
-source = "git+https://github.com/playtron-os/icetron-paths.git#a6786ad81e88d31eda66c96f4fb0709d3e3cb4e0"
+source = "git+https://github.com/playtron-os/icetron-paths.git#6ce07154f0f853788a06a0ca2a967d2e43564a20"
 
 [[package]]
 name = "icetron-themes"
@@ -5179,7 +5179,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.45.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7047,7 +7047,7 @@ version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6f621388fa1ef631c2d6e6349da3c850ef3a06df6b8c883b4ae7073046cde8e"
 dependencies = [
- "skrifa 0.40.0",
+ "skrifa 0.50.0",
  "yazi",
  "zeno",
 ]
@@ -7150,7 +7150,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
@@ -8798,7 +8798,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/playtron-os/winit.git?rev=cad21ecc8eb13c812186ca5cb8cbbb678c213f2c#cad21ecc8eb13c812186ca5cb8cbbb678c213f2c"
+source = "git+https://github.com/playtron-os/winit.git?rev=2aaa6a1323754d0a70fd77f76e7f21e589ed4706#2aaa6a1323754d0a70fd77f76e7f21e589ed4706"
 dependencies = [
  "ahash",
  "android-activity",

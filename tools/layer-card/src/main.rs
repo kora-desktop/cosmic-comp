@@ -1,5 +1,9 @@
 //! `layer-card ROLE [WIDTHxHEIGHT]`: a layer surface that names a role and shows itself after
 //! 800ms, so a harness can film the compositor's motion for that role.
+//!
+//! `LAYER_CARD_GLASS=1` makes it translucent glass over the compositor's blur, so the backdrop
+//! is filmed with the card. `LAYER_CARD_CYCLE=1` then hides it at 4s, shows it at 7s and
+//! hides it again a second into that opening, to film a close and a reversal too.
 
 use std::time::Duration;
 
@@ -14,6 +18,7 @@ use iced_layershell::to_layer_message;
 #[derive(Debug, Clone)]
 enum Message {
     Show,
+    Hide,
 }
 
 fn role(name: &str) -> LayerTransition {
@@ -39,20 +44,30 @@ fn main() -> Result<(), iced_layershell::Error> {
         .and_then(|(w, h)| Some((w.ok()?, h.ok()?)))
         .unwrap_or((420, 240));
     let notification = name == "notification";
+    let glass = std::env::var_os("LAYER_CARD_GLASS").is_some();
+    let cycle = std::env::var_os("LAYER_CARD_CYCLE").is_some();
     let title = name.clone();
     application(
         move || {
-            let show = Task::perform(tokio::time::sleep(Duration::from_millis(800)), |()| {
-                Message::Show
-            });
-            (
-                title.clone(),
-                Task::batch([Task::done(Message::HideWindow), show]),
-            )
+            let at = |ms: u64, message: Message| {
+                Task::perform(tokio::time::sleep(Duration::from_millis(ms)), move |()| {
+                    message.clone()
+                })
+            };
+            let mut steps = vec![Task::done(Message::HideWindow), at(800, Message::Show)];
+            if cycle {
+                steps.extend([
+                    at(4000, Message::Hide),
+                    at(7000, Message::Show),
+                    at(8000, Message::Hide),
+                ]);
+            }
+            ((title.clone(), glass), Task::batch(steps))
         },
         || "layer-card".to_string(),
-        |_: &mut String, message| match message {
+        |_: &mut (String, bool), message| match message {
             Message::Show => Task::done(Message::ShowWindow),
+            Message::Hide => Task::done(Message::HideWindow),
             _ => Task::none(),
         },
         view,
@@ -77,6 +92,9 @@ fn main() -> Result<(), iced_layershell::Error> {
             },
             exclusive_zone: 0,
             transition: Some(role(&name)),
+            blur: glass,
+            shadow: glass,
+            corner_radius: glass.then_some([16; 4]),
             ..Default::default()
         },
         ..Default::default()
@@ -84,7 +102,8 @@ fn main() -> Result<(), iced_layershell::Error> {
     .run()
 }
 
-fn view(title: &String) -> Element<'_, Message> {
+fn view((title, glass): &(String, bool)) -> Element<'_, Message> {
+    let glass = *glass;
     let line = |width: f32| {
         container(text("")).width(width).height(10).style(|_| {
             container::background(Color::from_rgb8(0xb8, 0xbf, 0xcc))
@@ -105,8 +124,13 @@ fn view(title: &String) -> Element<'_, Message> {
     .padding(24)
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(|_| {
-        container::background(Color::from_rgb8(0xe8, 0xeb, 0xf2)).border(
+    .style(move |_| {
+        let fill = if glass {
+            Color::from_rgba8(0xe8, 0xeb, 0xf2, 0.35)
+        } else {
+            Color::from_rgb8(0xe8, 0xeb, 0xf2)
+        };
+        container::background(fill).border(
             Border::default()
                 .rounded(16)
                 .width(1)

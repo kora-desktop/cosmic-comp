@@ -708,8 +708,10 @@ pub struct Shell {
     active_workspace_icon: Option<String>,
     /// Every workspace's colour as the registry keeps it, one value for both modes.
     workspace_accents: HashMap<String, iced_core::Color>,
-    /// The banner and colour wash of the realm switch playing, if any.
-    switch_announcement: Option<element::switch_banner::SwitchAnnouncement>,
+    /// The colour wash of the realm switch playing, if any.
+    switch_wash: Option<element::switch_banner::SwitchWash>,
+    /// The destination workspace's name, until it fades or input dismisses it.
+    arrival_cue: Option<element::switch_banner::ArrivalCue>,
 
     /// Whether a workspace registry is answering right now.
     ///
@@ -4776,28 +4778,39 @@ impl Shell {
         })
     }
 
-    /// Start the banner and wash for the realm switch that just began, once the
-    /// registry has said where it leads. Reduced motion shows neither.
+    /// Name the workspace just arrived in, replacing any earlier name at once,
+    /// and wash its colour in while the switch plays. Reduced motion skips the wash.
     pub fn announce_realm_switch(&mut self, evlh: &LoopHandle<'static, State>) {
-        self.switch_announcement = None;
-        let Some(transition) = self.realm_transition.as_ref() else {
-            return;
-        };
-        if self.theme.reduced_motion {
-            return;
-        }
+        self.switch_wash = None;
+        self.arrival_cue = None;
         let Some(id) = self.active_workspace.clone() else {
             return;
         };
+        let max_width = self
+            .outputs()
+            .map(|output| output.geometry().size.w)
+            .min()
+            .unwrap_or(0) as f32;
         let banner = element::switch_banner::SwitchBanner::new(
             &id,
             self.active_workspace_name.clone().unwrap_or_default(),
             self.desktop_wash(&id),
             self.active_workspace_icon.as_deref(),
+            max_width,
         );
         let banner = banner.into_element(self.outputs().cloned(), evlh.clone(), self.theme.clone());
-        self.switch_announcement = Some(element::switch_banner::SwitchAnnouncement::new(
+        self.arrival_cue = Some(element::switch_banner::ArrivalCue::new(
             banner,
+            Instant::now(),
+            &self.theme,
+        ));
+        if self.theme.reduced_motion {
+            return;
+        }
+        let Some(transition) = self.realm_transition.as_ref() else {
+            return;
+        };
+        self.switch_wash = Some(element::switch_banner::SwitchWash::new(
             self.theme.halo_accent(),
             transition.forward,
             transition.started,
@@ -4805,12 +4818,31 @@ impl Shell {
         ));
     }
 
-    /// The switch's banner and wash, while it plays, with how far through it is.
-    pub fn switch_announcement(
-        &self,
-    ) -> Option<(&element::switch_banner::SwitchAnnouncement, f32)> {
-        let announcement = self.switch_announcement.as_ref()?;
-        Some((announcement, announcement.progress()?))
+    /// The switch's wash while it plays, with how far through it is.
+    pub fn switch_wash(&self) -> Option<(&element::switch_banner::SwitchWash, f32)> {
+        let wash = self
+            .switch_wash
+            .as_ref()
+            .filter(|_| self.session_lock.is_none())?;
+        Some((wash, wash.progress()?))
+    }
+
+    /// The arrival cue while it shows, with its strength now.
+    pub fn arrival_cue(&self) -> Option<(&element::switch_banner::ArrivalCue, f32)> {
+        let cue = self.arrival_cue.as_ref()?;
+        let locked = self.session_lock.is_some();
+        Some((cue, cue.opacity(&self.theme.motion, locked)?))
+    }
+
+    /// Drop the cue and its wash: the lock screen covers what they named.
+    pub fn clear_switch_cues(&mut self) {
+        self.arrival_cue = None;
+        self.switch_wash = None;
+    }
+
+    /// A key or click dismisses the cue; the input still goes where it was meant to.
+    pub fn dismiss_arrival_cue(&mut self) -> bool {
+        self.arrival_cue.take().is_some()
     }
 
     pub fn set_workspace_accent(&mut self, accent: Option<iced_core::Color>, realm_changed: bool) {
@@ -5084,7 +5116,8 @@ impl Shell {
             active_workspace_name: None,
             active_workspace_icon: None,
             workspace_accents: HashMap::new(),
-            switch_announcement: None,
+            switch_wash: None,
+            arrival_cue: None,
             workspace_registry: false,
             seats: Seats::new(),
 
@@ -7002,7 +7035,7 @@ impl Shell {
         // A realm switch animates across two realms, so it is not visible in
         // any one set's `previously_active` — without this the slide would draw
         // a frame or two and then freeze, because nothing asks for the next one.
-        if self.realm_transition_active() {
+        if self.realm_transition_active() || self.arrival_cue().is_some() {
             return true;
         }
         let workspace_sets = self.workspaces().sets.values().any(|set| {
@@ -14451,8 +14484,8 @@ impl Shell {
         self.workspaces_mut().set_theme(theme.clone());
 
         // Update transient shell UI elements
-        if let Some(announcement) = &mut self.switch_announcement {
-            announcement.set_theme(theme.clone());
+        if let Some(cue) = &mut self.arrival_cue {
+            cue.set_theme(theme.clone());
         }
         if let Some(ref indicator) = self.swap_indicator {
             indicator.set_theme(theme.clone());

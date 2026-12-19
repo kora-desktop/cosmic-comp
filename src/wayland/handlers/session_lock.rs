@@ -110,6 +110,7 @@ impl SessionLockHandler for State {
         });
         shell.clear_unlock_fade();
         shell.clear_lock_fade_in();
+        shell.clear_switch_cues();
 
         for output in shell.outputs() {
             self.backend.schedule_render(output);
