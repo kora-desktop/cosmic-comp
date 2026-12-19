@@ -919,7 +919,7 @@ impl CosmicStack {
                         alpha,
                         scale.x,
                         c,
-                        theme.focused_window_ring(focused),
+                        None,
                     )
                 } else {
                     IndicatorShader::focus_element(

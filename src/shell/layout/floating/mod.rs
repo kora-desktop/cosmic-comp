@@ -4077,9 +4077,10 @@ impl FloatingLayout {
                     );
                 }
 
-                // A Halo window's own frame draws its focus.
+                // A Halo or Integrated window's own frame draws its focus, in the
+                // neutral stroke: no accent ring around it.
                 if indicator_thickness > 0
-                    && elem.halo_clearance() == 0
+                    && !elem.frame_draws_focus(theme)
                     && !elem.left_out_of_capture()
                 {
                     let element = IndicatorShader::focus_element(

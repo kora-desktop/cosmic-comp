@@ -205,6 +205,16 @@ pub fn uses_integrated_header(theme: &CompTheme) -> bool {
     theme.window_header_style() == WindowHeaderStyle::Integrated
 }
 
+/// Whether a window's own frame draws its focus (the neutral stroke), so no accent ring
+/// goes around it. Halo does with a header to frame; Integrated always; Bar keeps the ring.
+pub fn frame_draws_focus(style: WindowHeaderStyle, halo_clearance: i32) -> bool {
+    match style {
+        WindowHeaderStyle::Halo => halo_clearance > 0,
+        WindowHeaderStyle::Integrated => true,
+        _ => false,
+    }
+}
+
 /// Whether the top edge can reveal this header over a fullscreen window.
 pub fn reveals_over_fullscreen(theme: &CompTheme) -> bool {
     uses_halo_header(theme) || uses_integrated_header(theme)
@@ -348,6 +358,9 @@ struct Capture<Message> {
 pub(crate) fn capture_button_id() -> iced_core::widget::Id {
     iced_core::widget::Id::new("header-capture")
 }
+
+/// `--font-weight-medium`: a background window's title.
+const BACKGROUND_TITLE_WEIGHT: u16 = 500;
 
 /// A control the keyboard can stand on in a Halo, in the order Tab walks them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -832,6 +845,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             menu_open: self.menu_open,
             fullscreen: self.fullscreen,
             filled: self.maximized || self.fullscreen,
+            rest: theme.header_rest_opacity(self.focused || self.menu_open),
         };
         let (name, selection) = self.identity();
         let name = name.to_owned();
@@ -850,6 +864,10 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                 Some(theme.icon_stroke()),
             ),
         };
+        // A background window softens its passive mark; a live run's glyph stays whole.
+        let live_glyph = self.run.is_some() && tier == 4;
+        let mark: Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> =
+            animated_opacity(mark, &**theme, if live_glyph { 1.0 } else { controls.rest }).into();
         // At the narrowest tier a live run takes the glyph as its status action.
         let glyph = match self.run.as_ref().filter(|_| tier == 4) {
             Some((run, message)) => ringed(
@@ -876,8 +894,15 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                 theme,
             ),
         };
+        // Semibold primary in front, medium tertiary behind.
         let mut name_style = theme.text_styles().role(TextRole::Body);
-        name_style.font_weight = metrics.title_font_weight;
+        let (name_ink, sub_ink) = if self.focused {
+            name_style.font_weight = metrics.title_font_weight;
+            (theme.text_primary(), theme.text_secondary())
+        } else {
+            name_style.font_weight = BACKGROUND_TITLE_WEIGHT;
+            (theme.text_tertiary(), theme.text_tertiary())
+        };
         // The name keeps its width. The window title is cut first, then the
         // run's words; the words leave before the title, and the run keeps its dot.
         let mut identity = crate::utils::iced::ElasticRow::new()
@@ -885,7 +910,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             .floor(name_style.font_size * 6.0)
             .push_rigid(glyph)
             .push_rigid(
-                styled_text(name.clone(), name_style, theme.text_primary())
+                styled_text(name.clone(), name_style, name_ink)
                     .wrapping(iced_widget::text::Wrapping::None)
                     .ellipsis(iced_widget::text::Ellipsis::End),
             );
@@ -895,7 +920,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                 styled_text(
                     selection.to_owned(),
                     theme.text_styles().role(TextRole::Caption),
-                    theme.text_secondary(),
+                    sub_ink,
                 )
                 .wrapping(iced_widget::text::Wrapping::None)
                 .ellipsis(iced_widget::text::Ellipsis::End),
@@ -937,6 +962,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                     entry.label.clone(),
                     HaloButtonRole::Tray { on: entry.on },
                     self.menu_open,
+                    controls.rest_for(HaloControl::Tray(idx)),
                     theme,
                 );
                 optional = optional.push(ringed(focus, HaloControl::Tray(idx), button, theme));
@@ -956,6 +982,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                     state,
                     HaloButtonRole::Toggle { on: entry.on },
                     self.menu_open,
+                    controls.rest_for(HaloControl::QuickSetting(idx)),
                     theme,
                 );
                 optional =
@@ -1100,6 +1127,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             menu_open: self.menu_open,
             fullscreen: self.fullscreen,
             filled: self.maximized || self.fullscreen,
+            rest: theme.header_rest_opacity(self.focused || self.menu_open),
         };
         let mark = match self.app_identity.filter(|_| kora::draws(theme)) {
             Some(identity) => kora::app_mark(identity, metrics.glyph_icon_size, theme),
@@ -1207,6 +1235,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                     entry.label.clone(),
                     HaloButtonRole::Tray { on: entry.on },
                     self.menu_open,
+                    controls.rest_for(HaloControl::Tray(idx)),
                     theme,
                 );
                 ringed(focus, HaloControl::Tray(idx), button, theme)
@@ -1230,6 +1259,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                     state,
                     HaloButtonRole::Toggle { on: entry.on },
                     self.menu_open,
+                    controls.rest_for(HaloControl::QuickSetting(idx)),
                     theme,
                 );
                 trailing =
@@ -1658,6 +1688,19 @@ struct Controls {
     fullscreen: bool,
     /// Filled or fullscreen, so Fill's click restores the window.
     filled: bool,
+    /// Idle controls' strength: softened behind, full in front.
+    rest: f32,
+}
+
+impl Controls {
+    /// Keyboard focus restores a control's full contrast.
+    fn rest_for(&self, control: HaloControl) -> f32 {
+        if self.focus == Some((control, true)) {
+            1.0
+        } else {
+            self.rest
+        }
+    }
 }
 
 /// Kora's header names the half of Fill a click does; other themes keep the toggle's one name.
@@ -1685,7 +1728,15 @@ fn window_control<'a, Message: Clone + 'static>(
         } else {
             HaloButtonRole::Window
         };
-        let button = halo_button(icon, Some(message), label, role, controls.menu_open, theme);
+        let button = halo_button(
+            icon,
+            Some(message),
+            label,
+            role,
+            controls.menu_open,
+            controls.rest_for(control),
+            theme,
+        );
         return ringed(controls.focus, control, button, theme);
     }
     let glyph = kora::control_art(control, controls.fullscreen, controls.filled)
@@ -1693,7 +1744,14 @@ fn window_control<'a, Message: Clone + 'static>(
     let focused = controls
         .focus
         .is_some_and(|(focused, shown)| shown && focused == control);
-    let button = kora::control_button(glyph, Some(message), close, focused, theme);
+    let button = kora::control_button(
+        glyph,
+        Some(message),
+        close,
+        focused,
+        controls.rest_for(control),
+        theme,
+    );
     control_tooltip(button, label, controls.menu_open, theme)
 }
 
@@ -1713,7 +1771,8 @@ fn capture_button<'a, Message: Clone + 'static>(
     if kora::draws(theme) && recording {
         let focused = controls.focus == Some((HaloControl::Capture, true));
         let glyph = kora::ControlGlyph::Pulsing(WindowControl::RecordingActive);
-        let button = kora::control_button(glyph, Some(message), false, focused, theme);
+        // Recording is live work: it stays at full strength behind.
+        let button = kora::control_button(glyph, Some(message), false, focused, 1.0, theme);
         return control_tooltip(button, label, controls.menu_open, theme);
     }
     if recording {
@@ -1724,6 +1783,7 @@ fn capture_button<'a, Message: Clone + 'static>(
             label,
             role,
             controls.menu_open,
+            1.0,
             theme,
         );
         return ringed(controls.focus, HaloControl::Capture, button, theme);
@@ -1744,6 +1804,7 @@ fn halo_button<'a, Message: Clone + 'static>(
     label: impl ToString,
     role: HaloButtonRole,
     menu_open: bool,
+    rest: f32,
     theme: &'a CompTheme,
 ) -> Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> {
     let metrics = header_control_metrics(&**theme);
@@ -1804,7 +1865,10 @@ fn halo_button<'a, Message: Clone + 'static>(
                 } else if hovered || active {
                     theme.text_primary()
                 } else {
-                    text_color
+                    iced_core::Color {
+                        a: text_color.a * rest,
+                        ..text_color
+                    }
                 },
                 background: (hovered || active).then_some(iced_core::Background::Color(
                     if destructive && hovered {
@@ -1956,6 +2020,16 @@ mod tests {
         assert!(uses_shell_palette(&with(WindowHeaderStyle::Halo)));
         assert!(uses_shell_palette(&with(WindowHeaderStyle::Integrated)));
         assert!(!uses_shell_palette(&with(WindowHeaderStyle::Bar)));
+    }
+
+    #[test]
+    fn only_halo_with_a_header_and_integrated_frames_draw_the_focus() {
+        assert!(frame_draws_focus(WindowHeaderStyle::Halo, 12));
+        assert!(!frame_draws_focus(WindowHeaderStyle::Halo, 0));
+        assert!(frame_draws_focus(WindowHeaderStyle::Integrated, 0));
+        assert!(frame_draws_focus(WindowHeaderStyle::Integrated, 12));
+        assert!(!frame_draws_focus(WindowHeaderStyle::Bar, 0));
+        assert!(!frame_draws_focus(WindowHeaderStyle::Bar, 12));
     }
 
     fn halo_theme() -> CompTheme {

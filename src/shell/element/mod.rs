@@ -1156,6 +1156,11 @@ impl CosmicMapped {
     // MERGE: dropped `blur_corner_radius`, `has_blur` and the `HasBlur` impl — our
     // KDE-blur pipeline is replaced by upstream's frosted-glass (blur_effect) work.
 
+    /// Whether this window's frame draws its focus, so it takes no accent ring.
+    pub fn frame_draws_focus(&self, theme: &crate::comp_theme::CompTheme) -> bool {
+        header_bar::frame_draws_focus(theme.window_header_style(), self.halo_clearance())
+    }
+
     pub fn halo_clearance(&self) -> i32 {
         match &self.element {
             CosmicMappedInternal::Window(w) => w.halo_clearance(),
