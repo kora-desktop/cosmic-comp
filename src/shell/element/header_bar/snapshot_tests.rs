@@ -3190,3 +3190,28 @@ fn a_background_window_softens_its_name_and_title_and_the_front_one_restores_the
         assert_eq!(find("Documents"), selection, "focused: {focused}");
     }
 }
+
+/// With `INTEGRATED_SNAPSHOT_DIR` set, writes a front and a background header in each
+/// installed Kora theme, for side-by-side review against the design.
+#[test]
+fn focus_review_headers() {
+    let Some(dir) = std::env::var_os("INTEGRATED_SNAPSHOT_DIR") else {
+        return;
+    };
+    for (name, dark) in [("playtron", true), ("playtron", false), ("aurora", true)] {
+        let theme = CompTheme::from_file(name, dark);
+        let mode = if dark { "dark" } else { "light" };
+        for focused in [true, false] {
+            let (mut renderer, viewport, _cache) = render(&theme, 640.0, 2.0, |header| {
+                files(header.title("Documents")).focused(focused)
+            });
+            let state = if focused { "front" } else { "behind" };
+            save(
+                &mut renderer,
+                &viewport,
+                &dir,
+                &format!("focus-{name}-{mode}-{state}.png"),
+            );
+        }
+    }
+}
