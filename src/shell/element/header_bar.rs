@@ -205,6 +205,16 @@ pub fn uses_integrated_header(theme: &CompTheme) -> bool {
     theme.window_header_style() == WindowHeaderStyle::Integrated
 }
 
+/// Whether a window's own frame draws its focus (the neutral stroke), so no accent ring
+/// goes around it. Halo does with a header to frame; Integrated always; Bar keeps the ring.
+pub fn frame_draws_focus(style: WindowHeaderStyle, halo_clearance: i32) -> bool {
+    match style {
+        WindowHeaderStyle::Halo => halo_clearance > 0,
+        WindowHeaderStyle::Integrated => true,
+        _ => false,
+    }
+}
+
 /// Whether the top edge can reveal this header over a fullscreen window.
 pub fn reveals_over_fullscreen(theme: &CompTheme) -> bool {
     uses_halo_header(theme) || uses_integrated_header(theme)
@@ -2010,6 +2020,16 @@ mod tests {
         assert!(uses_shell_palette(&with(WindowHeaderStyle::Halo)));
         assert!(uses_shell_palette(&with(WindowHeaderStyle::Integrated)));
         assert!(!uses_shell_palette(&with(WindowHeaderStyle::Bar)));
+    }
+
+    #[test]
+    fn only_halo_with_a_header_and_integrated_frames_draw_the_focus() {
+        assert!(frame_draws_focus(WindowHeaderStyle::Halo, 12));
+        assert!(!frame_draws_focus(WindowHeaderStyle::Halo, 0));
+        assert!(frame_draws_focus(WindowHeaderStyle::Integrated, 0));
+        assert!(frame_draws_focus(WindowHeaderStyle::Integrated, 12));
+        assert!(!frame_draws_focus(WindowHeaderStyle::Bar, 0));
+        assert!(!frame_draws_focus(WindowHeaderStyle::Bar, 12));
     }
 
     fn halo_theme() -> CompTheme {
