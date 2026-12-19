@@ -3846,7 +3846,8 @@ impl Common {
                     shell.listed_in_active_realm(window)
                 });
         }
-        self.toplevel_info_state.refresh(&self.workspace_state);
+        // Sent by `refresh_live` in the same loop pass, within the frame limit.
+        self.toplevel_info_state.request_refresh();
         self.refresh_idle_inhibit();
         if let Some(mut a11y_keyboard_monitor) = self.dbus_state.a11y_keyboard_monitor() {
             a11y_keyboard_monitor.refresh();
@@ -4997,6 +4998,55 @@ impl Shell {
                     })
                 })
         })
+    }
+
+    /// Whether `window` is on a desktop on screen, and whether a fullscreen window is
+    /// drawn over it there.
+    pub fn toplevel_visibility(
+        &self,
+        window: &CosmicSurface,
+    ) -> crate::wayland::protocols::toplevel_visibility::Visibility {
+        use crate::wayland::protocols::toplevel_visibility::Visibility;
+        let minimized = window.is_minimized();
+        let hidden = Visibility {
+            minimized,
+            ..Visibility::default()
+        };
+        let Some(surface) = window.wl_surface() else {
+            return hidden;
+        };
+        if !self.listed_in_active_realm(window) {
+            return hidden;
+        }
+        if self.dragging(&surface) {
+            return Visibility {
+                active_workspace: true,
+                ..hidden
+            };
+        }
+        let workspaces = self.workspaces();
+        let desktop = match workspaces.space_holding(&surface) {
+            Some(space) => workspaces.output_showing(&space.handle).map(|_| space),
+            // A sticky window shows on whichever desktop its output shows.
+            None => workspaces
+                .iter()
+                .find(|(_, set)| {
+                    set.sticky_layer
+                        .mapped()
+                        .any(|m| m.has_surface(&surface, WindowSurfaceType::ALL))
+                })
+                .and_then(|(output, _)| workspaces.active(output))
+                .map(|(_, space)| space),
+        };
+        let fullscreen_over = desktop.is_some_and(|space| {
+            self.seats.last_active_checked().is_some_and(|seat| {
+                space.fullscreen_on_top(seat)
+                    && space
+                        .get_fullscreen(seat)
+                        .is_some_and(|fullscreen| &fullscreen.surface != window)
+            })
+        });
+        placed_visibility(minimized, desktop.is_some(), fullscreen_over)
     }
 
     // These four take the seats, which Shell owns. Reaching them through
@@ -14965,6 +15015,23 @@ mod transition_tests;
 
 #[cfg(test)]
 mod fullscreen_desktop_tests;
+
+/// A listed window's visibility from its place: whether its desktop is on screen, and
+/// whether a fullscreen window is drawn over it there.
+fn placed_visibility(
+    minimized: bool,
+    desktop_shown: bool,
+    fullscreen_over: bool,
+) -> crate::wayland::protocols::toplevel_visibility::Visibility {
+    crate::wayland::protocols::toplevel_visibility::Visibility {
+        active_workspace: desktop_shown,
+        minimized,
+        covered: desktop_shown && fullscreen_over,
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests;
 
 #[cfg(test)]
 mod activation_token_tests {

@@ -1,6 +1,13 @@
 use super::*;
+use crate::wayland::protocols::toplevel_visibility::{
+    Visibility, VisibilityHandler, VisibilityState, delegate_toplevel_visibility,
+    kora_toplevel_visibility_manager_v1, kora_toplevel_visibility_v1,
+};
 use crate::wayland::protocols::workspace::{Request, delegate_workspace};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Clone, Default)]
 struct TestWindow(Arc<UserDataMap>);
@@ -40,7 +47,9 @@ impl Window for TestWindow {
         false
     }
     fn is_resizing(&self) -> bool {
-        false
+        self.0
+            .get::<Resizing>()
+            .is_some_and(|resizing| resizing.0.load(Ordering::Relaxed))
     }
     fn global_geometry(&self) -> Option<Rectangle<i32, Global>> {
         self.0
@@ -63,14 +72,49 @@ fn put(window: &TestWindow, x: i32, y: i32) {
         Some(Rectangle::new((x, y).into(), (300, 200).into()));
 }
 
+/// Whether a test window is in a resize grab.
+#[derive(Default)]
+struct Resizing(AtomicBool);
+
+/// What the shell says about a test window's visibility.
+#[derive(Default)]
+struct Seen(Mutex<Visibility>);
+
+fn see(window: &TestWindow, visibility: Visibility) {
+    window.0.insert_if_missing_threadsafe(Seen::default);
+    *window.0.get::<Seen>().unwrap().0.lock().unwrap() = visibility;
+}
+
 struct Model {
     info: ToplevelInfoState<Self, TestWindow>,
     workspaces: WorkspaceState<Self>,
+    visibility: VisibilityState,
+}
+
+impl Model {
+    fn new(dh: &DisplayHandle) -> Self {
+        Model {
+            info: ToplevelInfoState::new(dh, |_| true),
+            workspaces: WorkspaceState::new(dh, |_| true),
+            visibility: VisibilityState::new::<Self, _>(dh, |_| true),
+        }
+    }
+}
+
+impl VisibilityHandler for Model {
+    fn visibility_state(&mut self) -> &mut VisibilityState {
+        &mut self.visibility
+    }
+    fn toplevel_visibility(&self, toplevel: &ExtForeignToplevelHandleV1) -> Option<Visibility> {
+        let window = window_from_ext_handle(self, toplevel)?;
+        Some(*window.0.get::<Seen>()?.0.lock().unwrap())
+    }
 }
 
 smithay::delegate_dispatch2!(Model);
 delegate_toplevel_info!(Model, TestWindow);
 delegate_workspace!(Model);
+delegate_toplevel_visibility!(Model);
 
 impl ForeignToplevelListHandler for Model {
     fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
@@ -104,10 +148,7 @@ impl WorkspaceHandler for Model {
 fn hide_show_and_parking_keep_identity_but_actual_unmap_does_not() {
     let display = smithay::reexports::wayland_server::Display::<Model>::new().unwrap();
     let dh = display.handle();
-    let mut model = Model {
-        info: ToplevelInfoState::new(&dh, |_| true),
-        workspaces: WorkspaceState::new(&dh, |_| true),
-    };
+    let mut model = Model::new(&dh);
     let window = TestWindow::default();
     model.info.new_toplevel(&window, &model.workspaces);
     let original = foreign_toplevel_identifier(&window).unwrap();
@@ -150,10 +191,7 @@ fn a_window_shown_again_keeps_its_output_and_workspace() {
     use smithay::output::{Output, PhysicalProperties, Subpixel};
     let display = smithay::reexports::wayland_server::Display::<Model>::new().unwrap();
     let dh = display.handle();
-    let mut model = Model {
-        info: ToplevelInfoState::new(&dh, |_| true),
-        workspaces: WorkspaceState::new(&dh, |_| true),
-    };
+    let mut model = Model::new(&dh);
     let output = Output::new(
         "eDP-test".into(),
         PhysicalProperties {
@@ -254,117 +292,343 @@ impl Wire {
     }
 }
 
-#[test]
-fn a_window_moved_by_a_scale_change_is_committed_with_done() {
-    use smithay::{
-        output::{Mode, PhysicalProperties, Scale, Subpixel},
-        reexports::{
-            wayland_protocols::ext::foreign_toplevel_list::v1::server::{
-                ext_foreign_toplevel_handle_v1, ext_foreign_toplevel_list_v1,
-            },
-            wayland_server::Display,
-        },
-    };
-    let mut display = Display::<Model>::new().unwrap();
-    let mut dh = display.handle();
-    let mut model = Model {
-        info: ToplevelInfoState::new(&dh, |_| true),
-        workspaces: WorkspaceState::new(&dh, |_| true),
-    };
-    let output = Output::new(
-        "eDP-test".into(),
-        PhysicalProperties {
-            size: (300, 200).into(),
-            subpixel: Subpixel::Unknown,
-            make: "test".into(),
-            model: "test".into(),
-            serial_number: String::new(),
-        },
-    );
-    let _global = output.create_global::<Model>(&dh);
-    let mode = Mode {
-        size: (1600, 1000).into(),
-        refresh: 60_000,
-    };
-    output.change_current_state(
-        Some(mode),
-        None,
-        Some(Scale::Fractional(1.0)),
-        Some((0, 0).into()),
-    );
-    let (server, socket) = std::os::unix::net::UnixStream::pair().unwrap();
-    socket
-        .set_read_timeout(Some(std::time::Duration::from_millis(100)))
-        .unwrap();
-    dh.insert_client(server, std::sync::Arc::new(Peer::default()))
-        .unwrap();
-    let mut wire = Wire(socket);
-    let mut roundtrip = |model: &mut Model, wire: &mut Wire| {
-        display.dispatch_clients(model).unwrap();
-        display.flush_clients().unwrap();
-        wire.events()
-    };
+/// A display with one 1600x1000 output, a wire client bound to wl_output (3), the
+/// foreign toplevel list (4), cosmic toplevel info (5) and toplevel visibility (6), and
+/// one window at (650, 126) whose cosmic handle is object 7.
+struct Rig {
+    display: smithay::reexports::wayland_server::Display<Model>,
+    model: Model,
+    wire: Wire,
+    output: Output,
+    window: TestWindow,
+    foreign: u32,
+}
 
-    // Bind wl_output (3), the foreign toplevel list (4) and cosmic toplevel info (5).
-    wire.send(1, GET_REGISTRY, &word(2));
-    let globals = roundtrip(&mut model, &mut wire);
-    for (id, interface, version) in [
-        (3, "wl_output", 4),
-        (4, "ext_foreign_toplevel_list_v1", 1),
-        (5, "zcosmic_toplevel_info_v1", 3),
-    ] {
-        let name = globals
-            .iter()
-            .find(|(object, opcode, args)| {
-                *object == 2 && *opcode == GLOBAL && args[4..].starts_with(&string(interface))
+impl Rig {
+    fn new() -> Self {
+        use smithay::{
+            output::{Mode, PhysicalProperties, Scale, Subpixel},
+            reexports::{
+                wayland_protocols::ext::foreign_toplevel_list::v1::server::ext_foreign_toplevel_list_v1,
+                wayland_server::Display,
+            },
+        };
+        let display = Display::<Model>::new().unwrap();
+        let mut dh = display.handle();
+        let model = Model::new(&dh);
+        let output = Output::new(
+            "eDP-test".into(),
+            PhysicalProperties {
+                size: (300, 200).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: String::new(),
+            },
+        );
+        let _global = output.create_global::<Model>(&dh);
+        let mode = Mode {
+            size: (1600, 1000).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            None,
+            Some(Scale::Fractional(1.0)),
+            Some((0, 0).into()),
+        );
+        let (server, socket) = std::os::unix::net::UnixStream::pair().unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        dh.insert_client(server, std::sync::Arc::new(Peer::default()))
+            .unwrap();
+        let mut rig = Rig {
+            display,
+            model,
+            wire: Wire(socket),
+            output,
+            window: TestWindow::default(),
+            foreign: 0,
+        };
+
+        rig.wire.send(1, GET_REGISTRY, &word(2));
+        let globals = rig.roundtrip();
+        for (id, interface, version) in [
+            (3, "wl_output", 4),
+            (4, "ext_foreign_toplevel_list_v1", 1),
+            (5, "zcosmic_toplevel_info_v1", 3),
+            (6, "kora_toplevel_visibility_manager_v1", 1),
+        ] {
+            let name = globals
+                .iter()
+                .find(|(object, opcode, args)| {
+                    *object == 2 && *opcode == GLOBAL && args[4..].starts_with(&string(interface))
+                })
+                .map(|(_, _, args)| u32::from_ne_bytes(args[..4].try_into().unwrap()))
+                .unwrap();
+            let mut args = word(name);
+            args.extend(string(interface));
+            args.extend(word(version));
+            args.extend(word(id));
+            rig.wire.send(2, BIND, &args);
+        }
+        rig.roundtrip();
+
+        put(&rig.window, 650, 126);
+        rig.model
+            .info
+            .new_toplevel(&rig.window, &rig.model.workspaces);
+        toplevel_enter_output(&rig.window, &rig.output);
+        rig.foreign = rig
+            .roundtrip()
+            .into_iter()
+            .find(|(object, opcode, _)| {
+                *object == 4 && *opcode == ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE
             })
             .map(|(_, _, args)| u32::from_ne_bytes(args[..4].try_into().unwrap()))
             .unwrap();
-        let mut args = word(name);
-        args.extend(string(interface));
-        args.extend(word(version));
-        args.extend(word(id));
-        wire.send(2, BIND, &args);
+        let mut args = word(7);
+        args.extend(word(rig.foreign));
+        rig.wire.send(
+            5,
+            zcosmic_toplevel_info_v1::REQ_GET_COSMIC_TOPLEVEL_OPCODE,
+            &args,
+        );
+        rig.roundtrip();
+        rig.model.info.refresh(&rig.model.workspaces);
+        rig.roundtrip();
+        rig
     }
-    roundtrip(&mut model, &mut wire);
 
-    let window = TestWindow::default();
-    put(&window, 650, 126);
-    model.info.new_toplevel(&window, &model.workspaces);
-    toplevel_enter_output(&window, &output);
-    let foreign = roundtrip(&mut model, &mut wire)
-        .into_iter()
-        .find(|(object, opcode, _)| {
-            *object == 4 && *opcode == ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE
-        })
-        .map(|(_, _, args)| u32::from_ne_bytes(args[..4].try_into().unwrap()))
-        .unwrap();
-    let mut args = word(6);
-    args.extend(word(foreign));
-    wire.send(
-        5,
-        zcosmic_toplevel_info_v1::REQ_GET_COSMIC_TOPLEVEL_OPCODE,
-        &args,
-    );
-    roundtrip(&mut model, &mut wire);
-    model.info.refresh(&model.workspaces);
-    roundtrip(&mut model, &mut wire);
+    fn roundtrip(&mut self) -> Vec<(u32, u16, Vec<u8>)> {
+        self.display.dispatch_clients(&mut self.model).unwrap();
+        self.display.flush_clients().unwrap();
+        self.wire.events()
+    }
+
+    /// The places sent to the cosmic handle, as (x, y, width, height).
+    fn places(&mut self) -> Vec<[i32; 4]> {
+        self.roundtrip()
+            .into_iter()
+            .filter(|(object, opcode, _)| {
+                *object == 7 && *opcode == zcosmic_toplevel_handle_v1::EVT_GEOMETRY_OPCODE
+            })
+            .map(|(_, _, args)| {
+                std::array::from_fn(|i| {
+                    i32::from_ne_bytes(args[4 + 4 * i..8 + 4 * i].try_into().unwrap())
+                })
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_window_moved_by_a_scale_change_is_committed_with_done() {
+    use smithay::{
+        output::Scale,
+        reexports::wayland_protocols::ext::foreign_toplevel_list::v1::server::ext_foreign_toplevel_handle_v1,
+    };
+    let mut rig = Rig::new();
 
     // The scale goes to 150%, and the shell moves the window to keep its place on screen.
-    output.change_current_state(None, None, Some(Scale::Fractional(1.5)), None);
-    put(&window, 384, 47);
-    model.info.refresh(&model.workspaces);
-    let events = roundtrip(&mut model, &mut wire);
+    rig.output
+        .change_current_state(None, None, Some(Scale::Fractional(1.5)), None);
+    put(&rig.window, 384, 47);
+    rig.model.info.refresh(&rig.model.workspaces);
+    let events = rig.roundtrip();
     let geometry = events
         .iter()
         .position(|(object, opcode, _)| {
-            *object == 6 && *opcode == zcosmic_toplevel_handle_v1::EVT_GEOMETRY_OPCODE
+            *object == 7 && *opcode == zcosmic_toplevel_handle_v1::EVT_GEOMETRY_OPCODE
         })
         .expect("the new place is sent");
     assert!(
         events[geometry..].iter().any(|(object, opcode, _)| {
-            *object == foreign && *opcode == ext_foreign_toplevel_handle_v1::EVT_DONE_OPCODE
+            *object == rig.foreign && *opcode == ext_foreign_toplevel_handle_v1::EVT_DONE_OPCODE
         }),
         "a done follows it, or clients keep the old place"
     );
+}
+
+/// The layout places a dragged window only on the drop, so an outline drawn around it
+/// jumped there after the drag instead of following it.
+#[test]
+fn a_dragged_window_is_followed_frame_by_frame() {
+    use std::time::{Duration, Instant};
+    let mut rig = Rig::new();
+    let frame = Duration::from_millis(16);
+    let start = Instant::now();
+    let workspaces = &rig.model.workspaces;
+
+    toplevel_moved(
+        &rig.window,
+        Some(Rectangle::new((700, 150).into(), (300, 200).into())),
+    );
+    let due = rig.model.info.refresh_live(workspaces, start, frame, false);
+    assert_eq!(due, None);
+    assert_eq!(
+        rig.places(),
+        vec![[700, 150, 300, 200]],
+        "sent during the drag"
+    );
+
+    // A second motion within the same frame waits for the next one.
+    toplevel_moved(
+        &rig.window,
+        Some(Rectangle::new((720, 160).into(), (300, 200).into())),
+    );
+    let due = rig.model.info.refresh_live(
+        &rig.model.workspaces,
+        start + Duration::from_millis(4),
+        frame,
+        false,
+    );
+    assert_eq!(due, Some(start + frame));
+    assert_eq!(rig.places(), Vec::<[i32; 4]>::new());
+    rig.model
+        .info
+        .refresh_live(&rig.model.workspaces, start + frame, frame, false);
+    assert_eq!(rig.places(), vec![[720, 160, 300, 200]]);
+
+    // The drop hands the place back to the layout.
+    toplevel_moved(&rig.window, None);
+    put(&rig.window, 730, 170);
+    rig.model
+        .info
+        .refresh_live(&rig.model.workspaces, start + frame * 2, frame, false);
+    assert_eq!(rig.places(), vec![[730, 170, 300, 200]]);
+}
+
+/// Following ran the whole refresh at frame rate while nothing moved, under a game too.
+#[test]
+fn a_still_window_waits_for_a_requested_refresh() {
+    use std::time::{Duration, Instant};
+    let mut rig = Rig::new();
+    let frame = Duration::from_millis(16);
+    let start = Instant::now();
+    put(&rig.window, 700, 150);
+    let due = rig
+        .model
+        .info
+        .refresh_live(&rig.model.workspaces, start, frame, false);
+    assert_eq!(due, None);
+    assert_eq!(rig.places(), Vec::<[i32; 4]>::new(), "nothing live");
+
+    rig.model.info.request_refresh();
+    rig.model
+        .info
+        .refresh_live(&rig.model.workspaces, start + frame, frame, false);
+    assert_eq!(rig.places(), vec![[700, 150, 300, 200]]);
+
+    put(&rig.window, 710, 150);
+    rig.model
+        .info
+        .refresh_live(&rig.model.workspaces, start + frame * 2, frame, true);
+    assert_eq!(
+        rig.places(),
+        vec![[710, 150, 300, 200]],
+        "an animation runs"
+    );
+}
+
+/// The throttled refresh sent a place 2 ms after a followed one.
+#[test]
+fn a_requested_refresh_keeps_to_the_frame_limit() {
+    use std::time::{Duration, Instant};
+    let mut rig = Rig::new();
+    let frame = Duration::from_millis(16);
+    let start = Instant::now();
+    toplevel_moved(
+        &rig.window,
+        Some(Rectangle::new((700, 150).into(), (300, 200).into())),
+    );
+    rig.model
+        .info
+        .refresh_live(&rig.model.workspaces, start, frame, false);
+    assert_eq!(rig.places(), vec![[700, 150, 300, 200]]);
+
+    toplevel_moved(&rig.window, None);
+    put(&rig.window, 730, 170);
+    rig.model.info.request_refresh();
+    let due = rig.model.info.refresh_live(
+        &rig.model.workspaces,
+        start + Duration::from_millis(2),
+        frame,
+        false,
+    );
+    assert_eq!(due, Some(start + frame));
+    assert_eq!(rig.places(), Vec::<[i32; 4]>::new());
+    rig.model
+        .info
+        .refresh_live(&rig.model.workspaces, start + frame, frame, false);
+    assert_eq!(rig.places(), vec![[730, 170, 300, 200]]);
+    let due = rig
+        .model
+        .info
+        .refresh_live(&rig.model.workspaces, start + frame * 2, frame, false);
+    assert_eq!(due, None, "settled");
+}
+
+/// Places were held back while a window was in a resize grab.
+#[test]
+fn a_window_being_resized_is_followed() {
+    let mut rig = Rig::new();
+    rig.window.0.insert_if_missing_threadsafe(Resizing::default);
+    rig.window
+        .0
+        .get::<Resizing>()
+        .unwrap()
+        .0
+        .store(true, Ordering::Relaxed);
+    *rig.window.0.get::<Place>().unwrap().0.lock().unwrap() =
+        Some(Rectangle::new((650, 126).into(), (340, 230).into()));
+    rig.model.info.refresh(&rig.model.workspaces);
+    assert_eq!(rig.places(), vec![[650, 126, 340, 230]]);
+}
+
+/// The guide's outline stayed on a button of a window a fullscreen one had covered.
+#[test]
+fn a_fullscreen_cover_flips_visible() {
+    let mut rig = Rig::new();
+    let shown = Visibility {
+        active_workspace: true,
+        ..Visibility::default()
+    };
+    see(&rig.window, shown);
+    let mut args = word(8);
+    args.extend(word(rig.foreign));
+    rig.wire.send(
+        6,
+        kora_toplevel_visibility_manager_v1::REQ_GET_VISIBILITY_OPCODE,
+        &args,
+    );
+    let states = |rig: &mut Rig| -> Vec<u32> {
+        VisibilityState::refresh(&mut rig.model);
+        rig.roundtrip()
+            .into_iter()
+            .filter(|(object, opcode, _)| {
+                *object == 8 && *opcode == kora_toplevel_visibility_v1::EVT_STATE_OPCODE
+            })
+            .map(|(_, _, args)| u32::from_ne_bytes(args[..4].try_into().unwrap()))
+            .collect()
+    };
+    let flags = kora_toplevel_visibility_v1::State::bits;
+    let active = flags(&kora_toplevel_visibility_v1::State::ActiveWorkspace);
+    let covered = flags(&kora_toplevel_visibility_v1::State::Covered);
+    let visible = flags(&kora_toplevel_visibility_v1::State::Visible);
+    assert_eq!(states(&mut rig), vec![active | visible]);
+
+    see(
+        &rig.window,
+        Visibility {
+            covered: true,
+            ..shown
+        },
+    );
+    assert_eq!(states(&mut rig), vec![active | covered]);
+    assert_eq!(states(&mut rig), Vec::<u32>::new(), "sent once per change");
+
+    see(&rig.window, shown);
+    assert_eq!(states(&mut rig), vec![active | visible]);
 }

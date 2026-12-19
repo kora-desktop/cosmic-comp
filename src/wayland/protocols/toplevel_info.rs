@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{collections::HashSet, sync::Mutex};
+use std::{
+    collections::HashSet,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use smithay::{
     output::Output,
@@ -60,6 +64,11 @@ pub struct ToplevelInfoState<D, W: Window> {
     instances: Vec<ZcosmicToplevelInfoV1>,
     dirty: bool,
     last_dirty: bool,
+    last_live: Option<Instant>,
+    // A refresh was asked for and not sent yet.
+    pending: bool,
+    // Something was followed on the last run, so one more run sends where it settled.
+    settling: bool,
     pub(in crate::wayland) foreign_toplevel_list: ForeignToplevelListState,
     global: GlobalId,
     _dispatch_data: std::marker::PhantomData<D>,
@@ -82,6 +91,8 @@ pub(super) struct ToplevelStateInner {
     instances: Vec<(Weak<ZcosmicToplevelInfoV1>, ZcosmicToplevelHandleV1)>,
     outputs: Vec<Output>,
     workspaces: Vec<WorkspaceHandle>,
+    /// Where a move grab draws the window; the layout places it only on the drop.
+    moved: Option<Rectangle<i32, Global>>,
     pub(super) rectangles: Vec<(Weak<WlSurface>, Rectangle<i32, Logical>)>,
 }
 pub(super) type ToplevelState = Mutex<ToplevelStateInner>;
@@ -297,7 +308,10 @@ pub fn mapped_toplevel_identifier(toplevel: &impl Window) -> Option<String> {
 
 pub fn toplevel_enter_output(toplevel: &impl Window, output: &Output) {
     if let Some(state) = toplevel.user_data().get::<ToplevelState>() {
-        state.lock().unwrap().outputs.push(output.clone());
+        let mut state = state.lock().unwrap();
+        if !state.outputs.contains(output) {
+            state.outputs.push(output.clone());
+        }
     }
 }
 
@@ -305,6 +319,20 @@ pub fn toplevel_leave_output(toplevel: &impl Window, output: &Output) {
     if let Some(state) = toplevel.user_data().get::<ToplevelState>() {
         state.lock().unwrap().outputs.retain(|o| o != output);
     }
+}
+
+/// Report where a move grab draws `toplevel`, or `None` once it is dropped.
+pub fn toplevel_moved(toplevel: &impl Window, geometry: Option<Rectangle<i32, Global>>) {
+    if let Some(state) = toplevel.user_data().get::<ToplevelState>() {
+        state.lock().unwrap().moved = geometry;
+    }
+}
+
+fn shown_geometry(
+    window: &impl Window,
+    state: &ToplevelStateInner,
+) -> Option<Rectangle<i32, Global>> {
+    state.moved.or_else(|| window.global_geometry())
 }
 
 pub fn toplevel_enter_workspace(toplevel: &impl Window, workspace: &WorkspaceHandle) {
@@ -350,6 +378,9 @@ where
             instances: Vec::new(),
             dirty: false,
             last_dirty: false,
+            last_live: None,
+            pending: false,
+            settling: false,
             foreign_toplevel_list,
             global,
             _dispatch_data: std::marker::PhantomData,
@@ -569,6 +600,71 @@ where
         self.last_dirty = dirty;
     }
 
+    /// Ask for a [`Self::refresh`]; [`Self::refresh_live`] sends it within a frame.
+    pub fn request_refresh(&mut self) {
+        self.pending = true;
+    }
+
+    /// Run [`Self::refresh`] at most once per `frame`, and only when one was asked
+    /// for or a window is moved, resized or `animating`, so a window the pointer
+    /// moves is followed frame by frame. Returns when to call again for a run held
+    /// back.
+    pub fn refresh_live(
+        &mut self,
+        workspace_state: &WorkspaceState<D>,
+        now: Instant,
+        frame: Duration,
+        animating: bool,
+    ) -> Option<Instant> {
+        let live = animating || self.following();
+        if !live && !self.pending && !self.settling {
+            return None;
+        }
+        if let Some(due) = self.last_live.map(|last| last + frame)
+            && now < due
+        {
+            let waiting = self.pending || !live || self.geometry_waiting();
+            return waiting.then_some(due);
+        }
+        self.last_live = Some(now);
+        self.pending = false;
+        self.settling = live;
+        self.refresh(workspace_state);
+        None
+    }
+
+    /// When [`Self::refresh_live`] last sent.
+    pub fn live_ran_at(&self) -> Option<Instant> {
+        self.last_live
+    }
+
+    fn following(&self) -> bool {
+        self.toplevels.iter().any(|window| {
+            window.is_resizing()
+                || window
+                    .user_data()
+                    .get::<ToplevelState>()
+                    .is_some_and(|state| state.lock().unwrap().moved.is_some())
+        })
+    }
+
+    fn geometry_waiting(&self) -> bool {
+        self.toplevels.iter().any(|window| {
+            let state = window
+                .user_data()
+                .get::<ToplevelState>()
+                .unwrap()
+                .lock()
+                .unwrap();
+            let shown = shown_geometry(window, &state);
+            state.instances.iter().any(|(_, handle)| {
+                handle
+                    .data::<ToplevelHandleState<W>>()
+                    .is_some_and(|sent| sent.lock().unwrap().geometry != shown)
+            })
+        })
+    }
+
     pub fn global_id(&self) -> GlobalId {
         self.global.clone()
     }
@@ -666,17 +762,12 @@ where
         None
     };
 
-    let geometry_changed = if !window.is_resizing() {
-        let geometry = window.global_geometry();
-        if handle_state.geometry != geometry {
-            handle_state.geometry = geometry;
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    // Sent during a resize too: an outline drawn around the window has to follow it.
+    let geometry = shown_geometry(window, &state);
+    let geometry_changed = handle_state.geometry != geometry;
+    if geometry_changed {
+        handle_state.geometry = geometry;
+    }
 
     let outputs_changed = state.outputs != handle_state.outputs
         || handle_state.wl_outputs.iter().any(|o| !o.is_alive());
