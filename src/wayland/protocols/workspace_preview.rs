@@ -155,7 +155,7 @@ fn edit_placement(surface: &WlSurface, id: &ObjectId, f: impl FnOnce(&mut Placem
 /// `x, y, width, height, radius` quintuples, as `set_above` sends them.
 pub fn parse_above(bytes: &[u8]) -> Option<Vec<RoundedRect>> {
     const ONE: usize = 5 * 4;
-    if bytes.len() % ONE != 0 {
+    if !bytes.len().is_multiple_of(ONE) {
         return None;
     }
     let ints: Vec<i32> = bytes

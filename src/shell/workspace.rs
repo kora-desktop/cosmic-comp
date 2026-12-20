@@ -2948,7 +2948,7 @@ impl Workspace {
                 floating_alpha,
                 theme,
                 scanout_node,
-                &mut |elem| push(elem.into()),
+                &mut |elem| push(elem),
             );
 
             let alpha = match &overview.0 {

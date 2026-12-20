@@ -1556,7 +1556,7 @@ fn own_desktop_moves_alone(
 ) -> Option<(WorkspaceHandle, WorkspaceHandle)> {
     [(a, b), (b, a)]
         .into_iter()
-        .find(|(moving, stays)| own(*moving) && !own(*stays) && empty(*stays))
+        .find(|(moving, stays)| own(moving) && !own(stays) && empty(stays))
         .map(|(moving, stays)| (*moving, *stays))
 }
 
@@ -2089,10 +2089,10 @@ impl WorkspaceSet {
 
         // Animate if workspaces overview isn't open; reduced motion cuts a slide.
         let layer_map = layer_map_for_output(&self.output);
-        let animate = !layer_map
+        let animate = !(layer_map
             .layers()
             .any(|l| l.namespace() == WORKSPACE_OVERVIEW_NAMESPACE)
-            && !(self.theme.reduced_motion && workspace_delta.slides());
+            || (self.theme.reduced_motion && workspace_delta.slides()));
 
         if self.active != idx {
             let old_active = self.active;
