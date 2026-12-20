@@ -1211,6 +1211,13 @@ pub enum ElementFilter {
     LayerShellOnly,
 }
 
+impl ElementFilter {
+    /// A frame of the screen itself, rather than a capture or a desktop's preview.
+    pub fn draws_the_screen(self) -> bool {
+        matches!(self, ElementFilter::All | ElementFilter::LayerShellOnly)
+    }
+}
+
 pub fn output_elements<R>(
     _gpu: Option<&DrmNode>,
     renderer: &mut R,
@@ -1627,7 +1634,9 @@ where
     // `hidden_surfaces`. Applied to the popup's content and shadow below so they
     // fade out together instead of the surface vanishing instantly.
     let popup_fade_alphas = shell.layer_fade_out_alphas();
-    shell.tick_layer_opens(Instant::now());
+    if element_filter.draws_the_screen() {
+        shell.tick_layer_opens(output, Instant::now());
+    }
     // Opening counterpart of the above. Collected but never read after the
     // element-collection rework, so layer popups appeared fully formed instead
     // of fading in.
@@ -1839,6 +1848,10 @@ where
                 // All of (translate, scale, alpha) come from one eased factor.
                 let is_opening = shell.is_layer_opening(&surface_id);
                 let is_closing = shell.is_layer_closing(&surface_id);
+                let entering = is_opening || shell.is_layer_fade_in_pending(&surface_id);
+                with_states(layer.wl_surface(), |states| {
+                    wayland::blur_effect::mark_layer_opening(states, entering)
+                });
                 let (anim_x, anim_y, anim_scale) = if is_opening {
                     let (x, y) = shell.get_layer_open_offset(&surface_id);
                     (x, y, shell.get_layer_open_scale(&surface_id))
@@ -3569,5 +3582,19 @@ mod postprocess_placement_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod element_filter_tests {
+    use super::ElementFilter;
+
+    /// A capture or a preview drawing the screen moved a layer surface's open on unseen.
+    #[test]
+    fn only_frames_of_the_screen_move_opens() {
+        assert!(ElementFilter::All.draws_the_screen());
+        assert!(ElementFilter::LayerShellOnly.draws_the_screen());
+        assert!(!ElementFilter::ExcludeTransientShell.draws_the_screen());
+        assert!(!ElementFilter::ExcludeWorkspaceOverview.draws_the_screen());
     }
 }

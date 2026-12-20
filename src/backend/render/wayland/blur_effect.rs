@@ -149,11 +149,35 @@ fn first_seen_for(
     }
 }
 
-/// Whether a new rect comes in with its surface rather than fading on its own. A surface still
-/// fading in brings the rect in at its alpha: a rect of its own fade would trail the surface,
-/// and restart whenever the surface grew a new one mid-open.
-fn arrives_with_surface(surface_is_new: bool, surface_alpha: f32) -> bool {
-    surface_is_new || surface_alpha < 1.
+/// Set on a layer surface while the compositor plays its open.
+#[derive(Debug, Default)]
+struct LayerOpening(std::sync::atomic::AtomicBool);
+
+/// Records whether the compositor is opening this layer surface, for the blur drawn under it.
+pub fn mark_layer_opening(states: &SurfaceData, opening: bool) {
+    use std::sync::atomic::Ordering;
+    if opening {
+        states
+            .data_map
+            .insert_if_missing_threadsafe(LayerOpening::default);
+    }
+    if let Some(mark) = states.data_map.get::<LayerOpening>() {
+        mark.0.store(opening, Ordering::Relaxed);
+    }
+}
+
+fn layer_opening(states: &SurfaceData) -> bool {
+    states
+        .data_map
+        .get::<LayerOpening>()
+        .is_some_and(|mark| mark.0.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether a new rect comes in with its surface rather than fading on its own. A layer surface
+/// the compositor is opening brings the rect in at its alpha: a rect of its own fade would trail
+/// it, and restart whenever it grew a new one mid-open.
+fn arrives_with_surface(surface_is_new: bool, layer_opening: bool) -> bool {
+    surface_is_new || layer_opening
 }
 
 /// How opaque a rect that first appeared `since` ago should be drawn.
@@ -868,7 +892,7 @@ impl BlurElement {
             let (first_seen, needs_redraws) = first_seen_for(
                 &previously_seen,
                 local,
-                arrives_with_surface(surface_is_new, alpha),
+                arrives_with_surface(surface_is_new, layer_opening(states)),
                 now,
             );
             if needs_redraws && opacity.is_none() {
@@ -1743,25 +1767,24 @@ mod tests {
         let now = Instant::now();
         let first = [(header, now - BLUR_FADE_IN)];
 
+        let (first_seen, needs_redraws) =
+            first_seen_for(&first, grown, arrives_with_surface(false, true), now);
         for surface_alpha in [0., 0.4, 0.99] {
-            let (first_seen, needs_redraws) = first_seen_for(
-                &first,
-                grown,
-                arrives_with_surface(false, surface_alpha),
-                now,
-            );
-            let strength = rect_strength(None, first_seen);
-            assert_eq!(
-                strength, 1.,
-                "at alpha {surface_alpha} the card's alpha governs"
-            );
-            assert_eq!(surface_alpha * strength, surface_alpha);
-            assert!(!needs_redraws);
+            let rect_alpha = surface_alpha * rect_strength(None, first_seen);
+            assert_eq!(rect_alpha, surface_alpha, "the card's alpha governs");
         }
-        assert!(
-            !arrives_with_surface(false, 1.),
-            "a settled surface still fades a new rect"
-        );
+        assert!(!needs_redraws);
+    }
+
+    /// A translucent or cross-fading window is not opening: its new rect still fades in.
+    #[test]
+    fn a_rect_added_to_a_surface_not_opening_still_fades() {
+        let card = Rectangle::<f64, Logical>::new((0., 60.).into(), (300., 200.).into());
+        let now = Instant::now();
+        let (first_seen, needs_redraws) =
+            first_seen_for(&[], card, arrives_with_surface(false, false), now);
+        assert!(fade_alpha(first_seen) < 0.01);
+        assert!(needs_redraws);
     }
 
     /// A surface that MOVES keeps its backdrops settled.

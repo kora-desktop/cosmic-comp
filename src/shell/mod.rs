@@ -8092,11 +8092,17 @@ impl Shell {
     // Fade+rise open/close-animation methods (the default layer transition)
     // -----------------------------------------------------------------------
 
-    /// Moves every open on to a frame drawn at `now`, before the frame reads their poses.
-    pub fn tick_layer_opens(&self, now: Instant) {
-        for open in &self.layer_opens {
-            open.tick(now);
+    /// Moves the opens of `output`'s layer surfaces on to a frame of it drawn at `now`, before
+    /// the frame reads their poses. Another output's frames say nothing of whether this one drew.
+    pub fn tick_layer_opens(&self, output: &Output, now: Instant) {
+        if self.layer_opens.is_empty() {
+            return;
         }
+        let map = layer_map_for_output(output);
+        layer_open::tick_drawn(&self.layer_opens, now, |surface_id| {
+            map.layers()
+                .any(|layer| layer.wl_surface().id() == *surface_id)
+        });
     }
 
     /// True if this surface currently has an active open animation. Used to gate

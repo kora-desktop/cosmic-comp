@@ -564,6 +564,13 @@ impl LayerOpen {
     }
 }
 
+/// Moves on the opens whose surface `drawn` says this frame drew.
+pub fn tick_drawn(opens: &[LayerOpen], now: Instant, drawn: impl Fn(&ObjectId) -> bool) {
+    for open in opens.iter().filter(|open| drawn(&open.surface_id)) {
+        open.tick(now);
+    }
+}
+
 /// How many durations an open may wait on frames that draw it before it is let go.
 const PENDING_DRAW_LIMIT: u32 = 4;
 
@@ -974,6 +981,27 @@ mod tests {
         }
         assert!(open.alpha() > 0.99);
         assert!(!open.is_animating());
+    }
+
+    /// With two outputs, the other one's 60 Hz frames during this output's slow first frame ran
+    /// the open on unseen. Only frames of the output that holds the surface move it.
+    #[test]
+    fn another_outputs_frames_leave_an_open_alone() {
+        let motion = kit_motion();
+        let style = Style::for_role(Role::Popover, &motion);
+        let opens = [LayerOpen::styled(ObjectId::null(), motion, style)];
+        let on_this_output = |_: &ObjectId| true;
+        let on_the_other = |_: &ObjectId| false;
+
+        let t0 = Instant::now();
+        tick_drawn(&opens, t0, on_this_output);
+        for frame in 1..25 {
+            tick_drawn(&opens, t0 + Duration::from_millis(frame * 16), on_the_other);
+        }
+        assert_eq!(opens[0].elapsed(), Duration::ZERO);
+        tick_drawn(&opens, t0 + Duration::from_millis(400), on_this_output);
+        assert_eq!(opens[0].elapsed(), Duration::from_millis(33));
+        assert!(opens[0].alpha() < 0.5);
     }
 
     /// An open whose surface is never drawn still ends, so redraws stop.
