@@ -149,6 +149,13 @@ fn first_seen_for(
     }
 }
 
+/// Whether a new rect comes in with its surface rather than fading on its own. A surface still
+/// fading in brings the rect in at its alpha: a rect of its own fade would trail the surface,
+/// and restart whenever the surface grew a new one mid-open.
+fn arrives_with_surface(surface_is_new: bool, surface_alpha: f32) -> bool {
+    surface_is_new || surface_alpha < 1.
+}
+
 /// How opaque a rect that first appeared `since` ago should be drawn.
 ///
 /// Smoothstep rather than linear: a backdrop entering at a constant rate reads
@@ -858,8 +865,12 @@ impl BlurElement {
 
             let local = surface_local(geometry, rect_geo);
             let opacity = blur.region_opacity.get(idx).copied();
-            let (first_seen, needs_redraws) =
-                first_seen_for(&previously_seen, local, surface_is_new, now);
+            let (first_seen, needs_redraws) = first_seen_for(
+                &previously_seen,
+                local,
+                arrives_with_surface(surface_is_new, alpha),
+                now,
+            );
             if needs_redraws && opacity.is_none() {
                 // Claim redraws for the whole fade: nothing else will schedule
                 // the frames it needs to advance.
@@ -1579,8 +1590,8 @@ mod gl_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        BLUR_FADE_IN, BlurState, fade_alpha, first_seen_for, physical_rect_snapped, rect_strength,
-        surface_local,
+        BLUR_FADE_IN, BlurState, arrives_with_surface, fade_alpha, first_seen_for,
+        physical_rect_snapped, rect_strength, surface_local,
     };
     use smithay::utils::{Buffer, Logical, Rectangle, Size};
 
@@ -1720,6 +1731,36 @@ mod tests {
         assert!(
             !needs_redraws,
             "nothing is animating, so no frames need claiming for it"
+        );
+    }
+
+    /// A card that grows a new backdrop while it opens: the backdrop came in at the card's alpha
+    /// rather than restarting a fade of its own from zero behind the card.
+    #[test]
+    fn a_rect_added_mid_open_follows_the_surface_alpha() {
+        let header = Rectangle::<f64, Logical>::new((0., 0.).into(), (300., 40.).into());
+        let grown = Rectangle::<f64, Logical>::new((0., 60.).into(), (300., 200.).into());
+        let now = Instant::now();
+        let first = [(header, now - BLUR_FADE_IN)];
+
+        for surface_alpha in [0., 0.4, 0.99] {
+            let (first_seen, needs_redraws) = first_seen_for(
+                &first,
+                grown,
+                arrives_with_surface(false, surface_alpha),
+                now,
+            );
+            let strength = rect_strength(None, first_seen);
+            assert_eq!(
+                strength, 1.,
+                "at alpha {surface_alpha} the card's alpha governs"
+            );
+            assert_eq!(surface_alpha * strength, surface_alpha);
+            assert!(!needs_redraws);
+        }
+        assert!(
+            !arrives_with_surface(false, 1.),
+            "a settled surface still fades a new rect"
         );
     }
 

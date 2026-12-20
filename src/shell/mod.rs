@@ -8092,6 +8092,13 @@ impl Shell {
     // Fade+rise open/close-animation methods (the default layer transition)
     // -----------------------------------------------------------------------
 
+    /// Moves every open on to a frame drawn at `now`, before the frame reads their poses.
+    pub fn tick_layer_opens(&self, now: Instant) {
+        for open in &self.layer_opens {
+            open.tick(now);
+        }
+    }
+
     /// True if this surface currently has an active open animation. Used to gate
     /// the translate/scale render path so settled layers are untouched.
     pub fn is_layer_opening(&self, surface_id: &ObjectId) -> bool {
@@ -8978,7 +8985,6 @@ impl Shell {
         // A client names its role once its first buffer is up, so the entrance that buffer
         // started is restarted in the role's motion, on the same clock.
         let style = self.layer_style(&surface_id);
-        let motion = self.theme.motion;
         if let Some(open) = self
             .layer_opens
             .iter_mut()
@@ -8986,9 +8992,7 @@ impl Shell {
             && open.start.elapsed() < Duration::from_millis(100)
             && open.style() != style
         {
-            let start = open.start;
-            *open = layer_open::LayerOpen::styled(surface_id, motion, style);
-            open.start = start;
+            open.restyle(style);
         }
     }
 
@@ -9077,7 +9081,7 @@ impl Shell {
         let close_backdate_ms: u64 = if hidden {
             let backdate =
                 if let Some(o) = self.layer_opens.iter().find(|o| o.surface_id == surface_id) {
-                    let p = (o.start.elapsed().as_secs_f32() / motion.layer_open.as_secs_f32())
+                    let p = (o.elapsed().as_secs_f32() / motion.layer_open.as_secs_f32())
                         .clamp(0.0, 1.0);
                     ((1.0 - p) * motion.layer_open.as_millis() as f32) as u64
                 } else if self.pending_layer_opens.contains_key(&surface_id) {
@@ -10003,13 +10007,10 @@ impl Shell {
         // would otherwise sit in `pending_*` forever, and those keep
         // `animations_going()` true — pinning the compositor to a permanent
         // redraw loop. After the timeout it animates regardless.
-        let waited_long_enough = |since: Instant| {
-            since.elapsed() >= self.theme.motion.layer_open * PENDING_CONTENT_TIMEOUT_FACTOR
-        };
+        let window = self.theme.motion.layer_open * PENDING_CONTENT_TIMEOUT_FACTOR;
+        let now = Instant::now();
         let ready = |pending: &std::collections::HashMap<ObjectId, Instant>| {
-            pending
-                .get(surface_id)
-                .is_some_and(|since| has_content || waited_long_enough(*since))
+            entrance_ready(pending.get(surface_id).copied(), has_content, window, now)
         };
 
         if ready(&self.pending_layer_fade_in) {
@@ -15215,6 +15216,17 @@ mod realm_transition_tests {
     }
 }
 
+/// Whether a waiting entrance starts on this commit: on its first buffer with real content, or
+/// once `window` has run out on a placeholder.
+fn entrance_ready(
+    waiting_since: Option<Instant>,
+    has_content: bool,
+    window: Duration,
+    now: Instant,
+) -> bool {
+    waiting_since.is_some_and(|since| has_content || now.duration_since(since) >= window)
+}
+
 /// The waiting entrances past `window` whose surface has a buffer to show. One without a buffer
 /// keeps waiting for its first commit, which starts it.
 fn expired_pending<K: Eq + std::hash::Hash + Clone>(
@@ -15232,7 +15244,7 @@ fn expired_pending<K: Eq + std::hash::Hash + Clone>(
 
 #[cfg(test)]
 mod pending_entrance_tests {
-    use super::expired_pending;
+    use super::{entrance_ready, expired_pending};
     use std::{
         collections::HashMap,
         time::{Duration, Instant},
@@ -15250,6 +15262,22 @@ mod pending_entrance_tests {
             expired_pending(&pending, &buffered, window, start + window),
             vec!["swaybg"],
             "the surface without a buffer waits for its first commit"
+        );
+    }
+
+    /// A popover's buffer-less and placeholder commits leave its open waiting at alpha 0; its first
+    /// buffer with content starts it, and a placeholder alone starts it only once the wait runs out.
+    #[test]
+    fn an_entrance_starts_on_its_first_buffer_with_content() {
+        let since = Instant::now();
+        let window = Duration::from_millis(800);
+        let soon = since + Duration::from_millis(30);
+        assert!(!entrance_ready(Some(since), false, window, soon));
+        assert!(entrance_ready(Some(since), true, window, soon));
+        assert!(entrance_ready(Some(since), false, window, since + window));
+        assert!(
+            !entrance_ready(None, true, window, soon),
+            "a surface already open is not restarted by its next commit"
         );
     }
 }

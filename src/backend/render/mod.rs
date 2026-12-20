@@ -1627,6 +1627,7 @@ where
     // `hidden_surfaces`. Applied to the popup's content and shadow below so they
     // fade out together instead of the surface vanishing instantly.
     let popup_fade_alphas = shell.layer_fade_out_alphas();
+    shell.tick_layer_opens(Instant::now());
     // Opening counterpart of the above. Collected but never read after the
     // element-collection rework, so layer popups appeared fully formed instead
     // of fading in.
