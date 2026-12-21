@@ -1728,6 +1728,13 @@ where
                         }
                     });
 
+                // A panel popup opens like its layer surface: its blur comes in at its alpha.
+                let entering = popup_fade_in_alphas.contains_key(&popup_wl_surface.id())
+                    || popup_hidden.contains(&popup_wl_surface.id());
+                with_states(popup_wl_surface, |states| {
+                    wayland::blur_effect::mark_layer_opening(states, entering)
+                });
+
                 let mut geometry = popup_geo.as_global();
                 geometry.loc += location;
 

@@ -149,11 +149,11 @@ fn first_seen_for(
     }
 }
 
-/// Set on a layer surface while the compositor plays its open.
+/// Set on a layer surface, or a popup of one, while the compositor plays its open.
 #[derive(Debug, Default)]
 struct LayerOpening(std::sync::atomic::AtomicBool);
 
-/// Records whether the compositor is opening this layer surface, for the blur drawn under it.
+/// Records whether the compositor is opening this surface, for the blur drawn under it.
 pub fn mark_layer_opening(states: &SurfaceData, opening: bool) {
     use std::sync::atomic::Ordering;
     if opening {
