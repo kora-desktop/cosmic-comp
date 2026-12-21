@@ -99,6 +99,7 @@ mod desktop_menu;
 pub mod dnd_hover;
 mod escape;
 mod fingers;
+pub mod gamepad_activity;
 pub mod gestures;
 mod output_bounds;
 pub mod session_lock;
