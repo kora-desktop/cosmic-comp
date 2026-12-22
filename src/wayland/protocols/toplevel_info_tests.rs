@@ -5,7 +5,7 @@ use crate::wayland::protocols::toplevel_visibility::{
 };
 use crate::wayland::protocols::workspace::{Request, delegate_workspace};
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -25,6 +25,8 @@ impl IsAlive for TestWindow {
 }
 
 impl Window for TestWindow {
+    type Weak = Weak<UserDataMap>;
+
     fn title(&self) -> String {
         "Test".into()
     }
@@ -59,6 +61,26 @@ impl Window for TestWindow {
     fn user_data(&self) -> &UserDataMap {
         &self.0
     }
+    fn downgrade(&self) -> Self::Weak {
+        Arc::downgrade(&self.0)
+    }
+    fn upgrade(weak: &Self::Weak) -> Option<Self> {
+        weak.upgrade().map(TestWindow)
+    }
+}
+
+/// A client that kept its handle kept a closed window's buffers with it.
+#[test]
+fn a_handle_does_not_keep_its_window() {
+    let window = TestWindow::default();
+    let handle = ToplevelHandleStateInner::from_window(&window);
+    let held = || {
+        let handle = handle.lock().unwrap();
+        handle.window.as_ref().and_then(TestWindow::upgrade)
+    };
+    assert!(held().is_some_and(|held| held == window));
+    drop(window);
+    assert!(held().is_none());
 }
 
 /// Where the shell last put a test window.
