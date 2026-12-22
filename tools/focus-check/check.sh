@@ -4,8 +4,10 @@
 # Esc, and the keys typed the moment it is gone reach the window, though the pointer was
 # left on the second output. The same once an overlay unmaps or hides instead, and once a
 # popup of a bar that never takes the keyboard closes, as a panel popover does. A paste typed
-# the moment a screenshot's flash lets go of the keyboard finds the picture just copied. Runs
-# CC_BIN in tools/headless.
+# the moment a screenshot's flash lets go of the keyboard finds the picture just copied, and so
+# does a read of the copy's own offer once the compositor keeps the picture itself. An app that
+# asks for the clipboard after it has the keyboard is told what is on it. Runs CC_BIN in
+# tools/headless.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 hl=$here/../headless/headless.sh
@@ -122,6 +124,11 @@ if [ "$offered" != "offered image/png" ] || ! grep -qx "paste image/png" "$windo
 	fail=1
 fi
 sleep 1
+# The compositor's own copy has replaced the overlay's by now, but an app that is slow to hear
+# of it still reads the first offer.
+typed r
+saw "$window" "read 6" ||
+	{ echo "FAIL: a read of the replaced copy's offer gave '$(grep '^read' "$window")'" >&2; fail=1; }
 
 # A bar on the first output; a click on it opens a popup with the keyboard.
 "$hl" move $((half / 4)) $((height / 2))
@@ -142,6 +149,19 @@ if grep -qx "key 46" "$bar"; then
 	echo "FAIL: the bar got a key typed after its popup closed" >&2
 	fail=1
 fi
+
+# A second window that asks for the clipboard only once it has the keyboard.
+"$hl" run "$bin" window late >/dev/null
+sleep 0.2
+late=$(latest)
+saw "$late" "keyboard enter" || { echo "focus-check: the late window never got the keyboard" >&2; exit 1; }
+# Past the compositor's next focus refresh, which would offer them on its own.
+sleep 0.5
+typed l
+for offered in "late clipboard image/png" "late primary text/plain"; do
+	saw "$late" "$offered" ||
+		{ echo "FAIL: no '$offered' for devices bound after the keyboard came" >&2; fail=1; }
+done
 
 [ "$fail" = 0 ] || exit 1
 echo "focus under an overlay: ok"
