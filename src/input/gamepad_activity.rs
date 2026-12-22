@@ -39,6 +39,8 @@ const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
 const SYN_DROPPED: u16 = 0x03;
+/// The value of a key the kernel repeats because it stays down.
+const REPEAT: i32 = 2;
 const INPUT_PROP_ACCELEROMETER: u32 = 0x06;
 
 /// Sticks, triggers, wheels, pedals and hats. The rest (pressure, touch, sensors) is not asked for.
@@ -119,10 +121,12 @@ impl Watch {
 
         let mut active = false;
         let mut dropped = false;
+        let mut moved = false;
         for event in &events {
             match event.kind {
-                EV_KEY => active = true,
+                EV_KEY => active |= event.value != REPEAT,
                 EV_ABS if usize::from(event.code) < AXIS_COUNT => {
+                    moved = true;
                     active |= self.travelled(event.code.into(), event.value);
                 }
                 // The queue overran: what was lost shows in the pad's state.
@@ -136,6 +140,9 @@ impl Watch {
 
         if active {
             self.pause(pad)
+        } else if !moved && !dropped {
+            // Only a repeating key, which must not keep the axes silent for as long as it is down.
+            self.rested(pad)
         } else {
             pad.listen(Listen::Buttons)?;
             Ok(Verdict {
@@ -588,6 +595,16 @@ mod tests {
             }
         }
 
+        fn repeat(&self) {
+            if self.listen.get() != Listen::Nothing {
+                self.queue(Event {
+                    kind: EV_KEY,
+                    code: SOUTH as u16,
+                    value: REPEAT,
+                });
+            }
+        }
+
         fn wakes(&self) -> bool {
             !self.queue.borrow().is_empty()
         }
@@ -693,6 +710,20 @@ mod tests {
         assert!(!pad.wakes());
         pad.button(false);
         assert_eq!(watch.readable(&pad).unwrap(), ACTIVE);
+    }
+
+    #[test]
+    fn a_key_that_repeats_while_it_is_stuck_counts_once() {
+        let (pad, mut watch) = FakePad::new();
+        pad.button(true);
+        assert_eq!(watch.readable(&pad).unwrap(), ACTIVE);
+        assert_eq!(watch.rested(&pad).unwrap(), QUIET);
+        for _ in 0..100 {
+            pad.repeat();
+            assert_eq!(watch.readable(&pad).unwrap(), QUIET);
+        }
+        pad.axis(STICK, 9000);
+        assert_eq!(watch.readable(&pad).unwrap(), ACTIVE, "the axes are heard");
     }
 
     #[test]
