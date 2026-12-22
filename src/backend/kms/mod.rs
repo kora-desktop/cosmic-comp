@@ -2,6 +2,7 @@
 
 use crate::{
     config::{CompOutputConfig, ScreenFilter},
+    input::gamepad_activity::GamepadActivity,
     shell::Shell,
     state::BackendData,
     utils::{env::dev_var, global::remove_global_with_timer, prelude::*},
@@ -86,6 +87,7 @@ pub struct KmsState {
 
     pub session: LibSeatSession,
     libinput: Libinput,
+    pub gamepads: GamepadActivity,
 
     pub syncobj_state: Option<DrmSyncobjState>,
     pub dmabuf_global: Option<DmabufGlobal>,
@@ -115,6 +117,8 @@ pub fn init_backend(
     // setup input
     let libinput_context = init_libinput(dh, &session, &event_loop.handle())
         .context("Failed to initialize libinput backend")?;
+
+    let gamepads = GamepadActivity::new(session.clone(), event_loop.handle())?;
 
     // watch for gpu events
     let udev_dispatcher = init_udev(session.seat(), &event_loop.handle())
@@ -150,12 +154,18 @@ pub fn init_backend(
 
         session,
         libinput: libinput_context,
+        gamepads,
 
         syncobj_state: None,
         dmabuf_global: None,
         last_gpu_reset_recovery: None,
         connector_retries: HashMap::new(),
     });
+
+    // A session that starts paused opens them when it resumes.
+    if state.backend.kms().session.is_active() {
+        state.backend.kms().gamepads.resume();
+    }
 
     // manually add already present gpus
     let mut outputs = Vec::new();
@@ -618,6 +628,7 @@ impl State {
         if let Err(err) = backend.libinput.resume() {
             error!(?err, "Failed to resume libinput context.");
         }
+        backend.gamepads.resume();
         // active drm, resume leases
         for device in backend.drm_devices.values_mut() {
             // `activate(true)` resets every CRTC (blanks the display); `false` adopts the
@@ -717,6 +728,7 @@ impl State {
     fn pause_session(&mut self) {
         let backend = self.backend.kms();
         backend.libinput.suspend();
+        backend.gamepads.pause();
         for device in backend.drm_devices.values_mut() {
             if let Some(lease_state) = device.inner.leasing_global.as_mut() {
                 lease_state.suspend();
