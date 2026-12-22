@@ -86,7 +86,8 @@ use crate::{
     utils::{prelude::*, process::workspaces_enabled, quirks::WORKSPACE_OVERVIEW_NAMESPACE},
     wayland::{
         handlers::{
-            toplevel_management::minimize_rectangle, xdg_activation::ActivationContext,
+            toplevel_management::minimize_rectangle,
+            xdg_activation::{ActivationContext, asked_from_shell},
             xdg_shell::popup::get_popup_toplevel,
         },
         protocols::{
@@ -10938,11 +10939,35 @@ impl Shell {
             })
             .flatten();
         // The launcher coming back while a game is up maps beside it.
-        let launcher_beside_game = self
-            .game_mode
-            .output
-            .as_ref()
-            .and_then(|output| self.launcher_desktop_beside_game(&window, output));
+        let beside_game = self.game_mode.output.clone().and_then(|output| {
+            Some((self.launcher_desktop_beside_game(&window, &output)?, output))
+        });
+        // Only the person brings it over a game: a game or a background start does not.
+        let asked_on = match pending_activation {
+            Some(ActivationContext::Workspace(handle))
+                if window
+                    .wl_surface()
+                    .is_some_and(|surface| asked_from_shell(&surface)) =>
+            {
+                self.workspaces().output_holding(&handle).cloned()
+            }
+            _ => None,
+        };
+        let launcher_place = beside_game
+            .map(|(desktop, output)| launcher_place(asked_on.as_ref(), &output, desktop));
+        if let Some(LauncherPlace::InFront(desktop)) = launcher_place
+            && let Some(output) = self.game_mode.output.clone()
+            && let Some(idx) = self.workspaces().idx_for_handle(&output, &desktop)
+            && let Err(err) = self.activate(
+                &output,
+                idx,
+                WorkspaceDelta::new_shortcut(),
+                &mut workspace_state.update(),
+            )
+        {
+            tracing::warn!(?err, "failed to show the launcher's desktop");
+        }
+        let launcher_beside_game = launcher_place.and_then(LauncherPlace::desktop);
         let workspace_handle = launcher_desktop
             .or(launcher_beside_game)
             .or(workspace_handle);
@@ -15008,6 +15033,41 @@ fn launcher_key_is_game_modes<'a>(
         running = true;
     }
     running && launcher_shown
+}
+
+/// Where a launcher opening while a game has a desktop goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LauncherPlace {
+    /// Beside the game, brought on screen: the person asked for it there.
+    InFront(WorkspaceHandle),
+    /// Beside the game, off screen until asked for.
+    Waiting(WorkspaceHandle),
+    /// On the other screen it was asked for on, as any window; the game stays.
+    OtherScreen,
+}
+
+impl LauncherPlace {
+    /// The desktop beside the game it takes.
+    fn desktop(self) -> Option<WorkspaceHandle> {
+        match self {
+            Self::InFront(desktop) | Self::Waiting(desktop) => Some(desktop),
+            Self::OtherScreen => None,
+        }
+    }
+}
+
+/// `asked_on` is the screen a click asked for the launcher on, `beside` the free desktop next
+/// to the game on `game_output`.
+fn launcher_place(
+    asked_on: Option<&Output>,
+    game_output: &Output,
+    beside: WorkspaceHandle,
+) -> LauncherPlace {
+    match asked_on {
+        Some(output) if output == game_output => LauncherPlace::InFront(beside),
+        Some(_) => LauncherPlace::OtherScreen,
+        None => LauncherPlace::Waiting(beside),
+    }
 }
 
 #[cfg(test)]

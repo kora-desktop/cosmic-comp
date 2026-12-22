@@ -257,3 +257,30 @@ fn quick_access_opens_on_the_screen_super_goes_to_play_on() {
     );
     assert_eq!(launcher_screen(&laptop, outputs.iter(), |_| false), None);
 }
+
+#[test]
+fn the_launcher_asked_for_on_the_game_s_screen_comes_forward() {
+    with_screens(|laptop, on_laptop, external, _| {
+        let beside = on_laptop.workspaces[PLAY].handle;
+        assert_eq!(
+            launcher_place(Some(laptop), laptop, beside),
+            LauncherPlace::InFront(beside)
+        );
+        assert_eq!(
+            launcher_place(Some(external), laptop, beside),
+            LauncherPlace::OtherScreen,
+            "asked for elsewhere, it opens there and the game stays"
+        );
+    });
+}
+
+/// Started by a game or in the background, it takes no one out of the game.
+#[test]
+fn the_launcher_nobody_asked_for_waits_beside_the_game() {
+    with_screens(|laptop, on_laptop, _, _| {
+        let beside = on_laptop.workspaces[PLAY].handle;
+        let place = launcher_place(None, laptop, beside);
+        assert_eq!(place, LauncherPlace::Waiting(beside));
+        assert_eq!(place.desktop(), Some(beside));
+    });
+}
