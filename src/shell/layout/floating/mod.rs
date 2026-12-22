@@ -958,9 +958,9 @@ impl FloatingLayout {
         original_geometry: Rectangle<i32, Local>,
     ) {
         let output = self.space.outputs().next().unwrap().clone();
-        let layers = layer_map_for_output(&output);
-        let target_geometry =
-            window_zone(layers.non_exclusive_zone(), mapped.maximized_room()).as_local();
+        // Not kept locked: `drawn_geometry` locks the layers again.
+        let zone = layer_map_for_output(&output).non_exclusive_zone();
+        let target_geometry = window_zone(zone, mapped.maximized_room()).as_local();
 
         mapped.set_bounds(target_geometry.size.as_logical());
         let original_geometry = self.drawn_geometry(&mapped, original_geometry);
