@@ -1,12 +1,16 @@
 //! `focus-check window`: a flat-colour window that prints `activated true|false` when its
-//! state changes, and `keyboard enter|leave` and `key CODE` as its keyboard focus does.
+//! state changes, and `keyboard enter|leave` and `key CODE` as its keyboard focus does. It copies
+//! some text when it first gets the keyboard, and on V prints `paste MIME`, what it was offered.
+//! `offered MIME` is what had come with the keyboard, before any key could.
 //!
-//! `focus-check overlay [unmap|hide]`: a clear overlay-layer surface on every output that takes
+//! `focus-check overlay [unmap|hide|flash]`: a clear overlay-layer surface on every output that takes
 //! the keyboard, as a capture overlay does; prints the same keyboard lines plus `keyboard on N`
 //! (the surface that got it). On Esc it takes its surfaces down one at a time, the one with
 //! the keyboard first, and prints `exit`. With `unmap` it attaches no buffer instead, and with
 //! `hide` it hides them and gives up the keyboard as the launcher does; either way it then
-//! prints `unmapped` or `hidden` and stays connected.
+//! prints `unmapped` or `hidden` and stays connected. With `flash` it copies a picture, stays on
+//! screen without the keyboard as a screenshot's flash does, and prints `flashing`,
+//! and leaves a second later.
 //!
 //! `focus-check popup`: a bar at the bottom of the output that never takes the keyboard, as
 //! the panel is, printing `bar up` once drawn. A click on it opens a popup that grabs the
@@ -23,11 +27,12 @@ use std::{
 };
 
 use wayland_client::{
-    Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
+    Connection, Dispatch, QueueHandle, WEnum, delegate_noop, event_created_child,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
+        wl_data_offer, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat,
+        wl_shm, wl_shm_pool, wl_surface,
     },
 };
 use wayland_protocols::xdg::shell::client::{
@@ -65,6 +70,7 @@ const WINDOW_SIZE: (u32, u32) = (640, 400);
 const BAR_HEIGHT: u32 = 40;
 const MENU_SIZE: (u32, u32) = (200, 120);
 const ESC: u32 = 1;
+const V: u32 = 47;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -79,6 +85,7 @@ enum Close {
     Destroy,
     Unmap,
     Hide,
+    Flash,
 }
 
 /// The bar's popup: its surface and roles, destroyed together on Esc.
@@ -111,6 +118,14 @@ struct App {
     menu: Option<Menu>,
     close_menu: bool,
     visibility: Option<visibility_manager::ZcosmicLayerSurfaceVisibilityManagerV1>,
+    data_devices: wl_data_device_manager::WlDataDeviceManager,
+    data_device: wl_data_device::WlDataDevice,
+    // The mime types of the offer being announced, then what the clipboard has.
+    announced: Vec<String>,
+    clipboard: Option<Vec<String>>,
+    copied: bool,
+    // Of the last key or keyboard enter, which a copy names.
+    serial: u32,
     // The pools' files stay open until the compositor has their fds.
     files: Vec<File>,
 }
@@ -154,6 +169,13 @@ impl App {
         surface.commit();
     }
 
+    fn copy(&mut self, mime: &str) {
+        let source = self.data_devices.create_data_source(&self.qh, ());
+        source.offer(mime.into());
+        self.data_device.set_selection(Some(&source), self.serial);
+        self.copied = true;
+    }
+
     /// Opens the bar's popup above it, grabbing the keyboard with the click's serial.
     fn open_menu(&mut self, serial: u32) {
         let Some((bar, width)) = &self.bar else {
@@ -193,10 +215,13 @@ fn main() {
         ["overlay"] => show(Mode::Overlay(Close::Destroy)),
         ["overlay", "unmap"] => show(Mode::Overlay(Close::Unmap)),
         ["overlay", "hide"] => show(Mode::Overlay(Close::Hide)),
+        ["overlay", "flash"] => show(Mode::Overlay(Close::Flash)),
         ["popup"] => show(Mode::Bar),
         ["diff", a, b, width] => diff(a, b, width),
         _ => {
-            eprintln!("usage: focus-check window | overlay [unmap|hide] | popup | diff A B WIDTH");
+            eprintln!(
+                "usage: focus-check window | overlay [unmap|hide|flash] | popup | diff A B WIDTH"
+            );
             exit(2);
         }
     }
@@ -292,6 +317,9 @@ fn show(mode: Mode) {
         }
     }
 
+    let data_devices: wl_data_device_manager::WlDataDeviceManager =
+        globals.bind(&qh, 1..=3, ()).expect("data devices");
+    let data_device = data_devices.get_data_device(&seat, &qh, ());
     let visibility = globals.bind(&qh, 1..=4, ()).ok();
     let mut app = App {
         qh,
@@ -310,6 +338,12 @@ fn show(mode: Mode) {
         menu: None,
         close_menu: false,
         visibility,
+        data_devices,
+        data_device,
+        announced: Vec::new(),
+        clipboard: None,
+        copied: false,
+        serial: 0,
         files: Vec::new(),
     };
     while !app.done {
@@ -364,6 +398,15 @@ fn show(mode: Mode) {
                     .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
                 surface.commit();
             }
+            Close::Flash => {
+                if !app.copied {
+                    app.copy("image/png");
+                    conn.roundtrip().expect("roundtrip");
+                }
+                app.layers[i]
+                    .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+                app.surfaces[i].commit();
+            }
         }
         conn.roundtrip().expect("roundtrip");
     }
@@ -371,11 +414,15 @@ fn show(mode: Mode) {
         say("exit");
         return;
     }
-    say(if close == Close::Unmap {
-        "unmapped"
-    } else {
-        "hidden"
+    say(match close {
+        Close::Unmap => "unmapped",
+        Close::Flash => "flashing",
+        _ => "hidden",
     });
+    if close == Close::Flash {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        exit(0);
+    }
     loop {
         queue.blocking_dispatch(&mut app).expect("dispatch");
     }
@@ -447,12 +494,21 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         _: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _: &(),
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter {
+                surface, serial, ..
+            } => {
                 say("keyboard enter");
+                app.serial = serial;
+                if app.mode == Mode::Window && !app.copied {
+                    app.copy("text/plain");
+                }
+                if app.mode == Mode::Window {
+                    conn.display().sync(&app.qh, ());
+                }
                 if let Some(i) = app.surfaces.iter().position(|s| s == &surface) {
                     app.keyboard_on = Some(i);
                     say(&format!("keyboard on {i}"));
@@ -460,10 +516,20 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
             }
             wl_keyboard::Event::Leave { .. } => say("keyboard leave"),
             wl_keyboard::Event::Key {
+                key: V,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                let clipboard = app.clipboard.as_deref().unwrap_or_default();
+                say(&format!("paste {}", clipboard.join(" ")));
+            }
+            wl_keyboard::Event::Key {
                 key,
+                serial,
                 state: WEnum::Value(wl_keyboard::KeyState::Released),
                 ..
             } => {
+                app.serial = serial;
                 say(&format!("key {key}"));
                 if key == ESC {
                     match app.mode {
@@ -474,6 +540,75 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// The answer to a sync sent on `enter`: whatever came with the keyboard has been read by now.
+impl Dispatch<wl_callback::WlCallback, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let clipboard = app.clipboard.as_deref().unwrap_or_default();
+        say(&format!("offered {}", clipboard.join(" ")));
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::DataOffer { .. } => app.announced.clear(),
+            wl_data_device::Event::Selection { id } => {
+                app.clipboard = id.map(|_| app.announced.clone());
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(App, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            app.announced.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // The compositor reads every copy, to keep it after the client is gone.
+        if let wl_data_source::Event::Send { fd, .. } = event {
+            File::from(fd).write_all(b"copied").ok();
         }
     }
 }
@@ -640,6 +775,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, usize> for App {
 }
 
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
+delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore wl_buffer::WlBuffer);
