@@ -1279,6 +1279,7 @@ impl State {
                 }
             }
 
+            Action::AskKoraByVoice => self.ask_binding_pressed(seat, &pattern),
             Action::SpeechToText => self.speech_binding_pressed(seat, &pattern, time),
 
             Action::FocusHalo => {
