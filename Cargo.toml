@@ -127,7 +127,7 @@ git = "https://github.com/Drakulix/id-tree.git"
 
 [dependencies.smithay]
 git = "https://github.com/playtron-os/smithay.git"
-rev = "71da477804829b1ba0c8db1beaacf87fb3aa46ec"
+rev = "68313cacb5bd7e874fd10684ea2bdb9934367e9b"
 default-features = false
 features = [
     "backend_drm",
@@ -249,7 +249,7 @@ iced_widget = { git = "https://github.com/playtron-os/iced.git" }
 cosmic-settings-config = { git = "https://github.com/playtron-os/cosmic-settings-daemon", rev = "9f1cb97bb955527e1f06397faae74068cfe9503f" }
 [patch.crates-io]
 smithay-egui = { git = "https://github.com/Smithay/smithay-egui.git", rev = "6511552" }
-smithay = { git = "https://github.com/playtron-os/smithay.git", rev = "71da477804829b1ba0c8db1beaacf87fb3aa46ec" }
+smithay = { git = "https://github.com/playtron-os/smithay.git", rev = "68313cacb5bd7e874fd10684ea2bdb9934367e9b" }
 
 #[patch."https://github.com/playtron-os/iced.git"]
 #iced = { path = "../iced" }

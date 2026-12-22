@@ -83,6 +83,7 @@ impl State {
     /// and the pointer off the desktop.
     pub fn end_input_for_lock(&mut self) {
         self.drop_capture_hold();
+        self.drop_key_hold();
         self.common.speech_to_text.cancel();
         self.common.special_action_state.cancel();
         self.close_overview();

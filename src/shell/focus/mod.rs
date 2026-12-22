@@ -278,7 +278,9 @@ impl Shell {
         {
             return;
         }
-        update_focus_state(seat, target, state, serial, update_cursor);
+        if !state.capture_keeps_focus(seat, target) {
+            update_focus_state(seat, target, state, serial, update_cursor);
+        }
 
         state.common.shell.write().update_active();
     }
@@ -526,6 +528,7 @@ fn update_focus_state(
     if let Some(keyboard) = seat.get_keyboard() {
         // remove constraint when target changed
         let old_focus = keyboard.current_focus();
+        state.capture_takes_keyboard(old_focus.as_ref(), target);
         if let Some(old_target) = old_focus
             && target != Some(&old_target)
             && let Some(surface) = old_target.wl_surface()
@@ -620,6 +623,7 @@ fn update_focus_state(
                 seat.set_window_output(None);
             }
         };
+        state.capture_keyboard_moved(seat);
     }
 }
 

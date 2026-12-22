@@ -865,6 +865,9 @@ pub struct Shell {
     /// below Exclusive or the surface is hidden/destroyed.
     pub exclusive_focus_granted: std::collections::HashSet<ObjectId>,
 
+    /// Capture overlays that kept the keyboard too long and take it no more.
+    pub given_up_overlays: std::collections::HashSet<ObjectId>,
+
     /// Surfaces registered for compositor-driven auto-hide.
     pub auto_hide_surfaces: Vec<auto_hide::AutoHideSurface>,
 
@@ -5235,6 +5238,7 @@ impl Shell {
 
             // Exclusive keyboard focus already granted (avoid re-granting every frame)
             exclusive_focus_granted: std::collections::HashSet::new(),
+            given_up_overlays: std::collections::HashSet::new(),
 
             // Compositor-driven auto-hide surfaces
             auto_hide_surfaces: Vec::new(),
@@ -9486,7 +9490,9 @@ impl Shell {
 
     /// Whether a layer surface may hold the keyboard: shown and not on its way out.
     pub fn is_layer_focusable(&self, surface_id: &ObjectId) -> bool {
-        self.is_layer_shown(surface_id) && !self.is_layer_hiding(surface_id)
+        self.is_layer_shown(surface_id)
+            && !self.is_layer_hiding(surface_id)
+            && !self.given_up_overlays.contains(surface_id)
     }
 
     /// Check if a layer surface was created without a specific output

@@ -97,7 +97,7 @@ use smithay::{
         wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode,
         wayland_server::{
             Client, DisplayHandle, Resource,
-            backend::{ClientData, ClientId, DisconnectReason},
+            backend::{ClientData, ClientId, DisconnectReason, ObjectId},
             protocol::{wl_shm, wl_surface::WlSurface},
         },
     },
@@ -320,6 +320,10 @@ pub struct State {
     /// A timer is set to send window places held back by the frame limit.
     pub live_refresh_scheduled: bool,
     pub capture_hold: Option<crate::input::capture_hold::Active>,
+    pub key_hold: Option<crate::input::key_hold::KeyHold>,
+    pub under_capture: Option<crate::input::key_hold::Under>,
+    /// The overlay that keeps the keys, and since when.
+    pub kept_since: Option<(ObjectId, Instant)>,
     pub kiosk_command: Option<Command>,
 }
 smithay::delegate_dispatch2!(State);
@@ -1167,6 +1171,9 @@ impl State {
             last_refresh: LastRefresh::None,
             live_refresh_scheduled: false,
             capture_hold: None,
+            key_hold: None,
+            under_capture: None,
+            kept_since: None,
             kiosk_command,
         }
     }
