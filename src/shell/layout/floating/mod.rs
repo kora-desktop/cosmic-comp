@@ -297,6 +297,17 @@ impl Animation {
         now.checked_sub(left).unwrap_or(now)
     }
 
+    fn restoring_to(&self) -> Option<Rectangle<i32, Local>> {
+        match self {
+            Animation::ClientPipelinedResize {
+                target_geometry,
+                is_maximize: Some(false),
+                ..
+            } => Some(*target_geometry),
+            _ => None,
+        }
+    }
+
     fn start(&self) -> &Instant {
         match self {
             Animation::Tiled { start, .. } => start,
@@ -952,6 +963,7 @@ impl FloatingLayout {
             window_zone(layers.non_exclusive_zone(), mapped.maximized_room()).as_local();
 
         mapped.set_bounds(target_geometry.size.as_logical());
+        let original_geometry = self.drawn_geometry(&mapped, original_geometry);
 
         // Send first configure 1 frame ahead on the curve
         let frame_interval = Duration::from_millis(16);
@@ -1062,6 +1074,7 @@ impl FloatingLayout {
                 .map(RectExt::as_local)
                 .unwrap_or(target_geometry)
         };
+        let current_geo = self.drawn_geometry(&mapped, current_geo);
 
         let output = self.space.outputs().next().unwrap().clone();
 
@@ -1128,6 +1141,38 @@ impl FloatingLayout {
             mapped.set_maximized(*maximize);
             mapped.set_tiled(*maximize);
         }
+    }
+
+    /// Where `mapped` is drawn now: a maximize or restore that cuts another motion off starts
+    /// there instead of jumping to `resting`, where it would be without one.
+    fn drawn_geometry(
+        &self,
+        mapped: &CosmicMapped,
+        resting: Rectangle<i32, Local>,
+    ) -> Rectangle<i32, Local> {
+        let (Some(anim), Some(output)) = (self.animations.get(mapped), self.space.outputs().next())
+        else {
+            return resting;
+        };
+        let zone = window_zone(
+            layer_map_for_output(output).non_exclusive_zone(),
+            mapped.window_room(),
+        );
+        anim.geometry(
+            zone,
+            resting,
+            mapped.floating_tiled.lock().unwrap().as_ref(),
+            self.gaps(),
+            mapped.halo_clearance() > 0,
+            self.theme.motion,
+        )
+    }
+
+    /// Where a restore still running takes `mapped`: its size until then is only passing.
+    pub fn restoring_to(&self, mapped: &CosmicMapped) -> Option<Rectangle<i32, Local>> {
+        self.animations
+            .get(mapped)
+            .and_then(Animation::restoring_to)
     }
 
     /// Update an existing animation's target or insert a new animation.
@@ -4343,6 +4388,25 @@ fn summoned_open(geometry: Rectangle<i32, Local>, from: Rectangle<i32, Local>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Maximized again before a restore ended, a window kept the size it was passing through.
+    #[test]
+    fn only_a_running_restore_says_where_it_goes() {
+        let window = Rectangle::new(at(100, 100), size(400, 300));
+        let full = Rectangle::new(at(0, 0), size(1920, 1080));
+        let now = Instant::now();
+        let resize = |is_maximize| Animation::ClientPipelinedResize {
+            start: now,
+            previous_geometry: full,
+            target_geometry: window,
+            last_configure_time: now,
+            is_maximize,
+            finalized: false,
+        };
+        assert_eq!(resize(Some(false)).restoring_to(), Some(window));
+        assert_eq!(resize(Some(true)).restoring_to(), None);
+        assert_eq!(resize(None).restoring_to(), None);
+    }
 
     #[test]
     fn reduced_motion_minimizes_in_place() {

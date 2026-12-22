@@ -13493,7 +13493,10 @@ impl Shell {
         // If the window has a pending size (e.g., it was created with a specific size
         // but immediately maximized), use that as the original geometry size.
         // This ensures windows that start maximized remember their intended windowed size.
-        if let Some(pending_size) = mapped.pending_size() {
+        // A restore cut off half way was still on its way to the size to keep.
+        if let Some(restoring_to) = floating_layer.restoring_to(mapped) {
+            original_geometry = restoring_to;
+        } else if let Some(pending_size) = mapped.pending_size() {
             original_geometry.size = pending_size.as_local();
         }
 
