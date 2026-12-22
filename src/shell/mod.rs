@@ -7288,6 +7288,9 @@ impl Shell {
         // `output` resolves only once the surface is MAPPED. An unmapped
         // (startup) registration can't read desktop state.
         let mapped = output.is_some();
+        let holder = output
+            .as_ref()
+            .and_then(|output| self.fullscreen_screen_holder(output));
         let should_hide = match output {
             Some(output) => mode.should_hide(
                 self.output_has_maximized_or_fullscreen(&output),
@@ -7313,6 +7316,7 @@ impl Shell {
                 self.auto_hide_surface_margin_rect(surface, edge),
             )
         });
+        entry.screen_holder = auto_hide::ScreenHolder::new(holder);
         if entry
             .visibility
             .arm(should_hide, mapped, entry.cursor_over, self.theme.motion)
@@ -7537,6 +7541,18 @@ impl Shell {
         fullscreen_holds_screen(workspace, seat, output, game_mode_exclusive)
     }
 
+    /// The fullscreen window holding the screen on `output`, by its surface.
+    fn fullscreen_screen_holder(&self, output: &Output) -> Option<Option<ObjectId>> {
+        if !self.output_has_focused_fullscreen(output) {
+            return None;
+        }
+        let fullscreen = self
+            .active_space(output)
+            .zip(self.seats.last_active_checked())
+            .and_then(|(workspace, seat)| workspace.get_fullscreen(seat));
+        Some(fullscreen.and_then(|f| f.surface.wl_surface().map(|surface| surface.id())))
+    }
+
     /// Check whether any toplevel on an output is maximized or fullscreen.
     pub fn output_has_maximized_or_fullscreen(&self, output: &Output) -> bool {
         if let Some(workspace) = self.active_space(output) {
@@ -7666,6 +7682,9 @@ impl Shell {
         let has_fullscreen = self.output_has_focused_fullscreen(output);
         let has_windows = self.output_has_visible_windows(output);
         let output_id = output.name();
+        let holder = self.fullscreen_screen_holder(output);
+        let dragging =
+            (self.seats.last_active_checked()).is_some_and(|seat| get_dnd_icon(seat).is_some());
 
         // Find which auto-hide surfaces belong to this output.
         // Use ObjectId for comparison (globally unique across clients).
@@ -7699,6 +7718,19 @@ impl Shell {
 
         for surface in &mut self.auto_hide_surfaces {
             if !matching_object_ids.contains(&surface.surface.id()) {
+                continue;
+            }
+
+            if surface.screen_holder.taken_by(holder.clone(), dragging)
+                && surface.mode.should_hide(has_max, has_fullscreen)
+            {
+                surface.touch_held = false;
+                surface.visibility.make_way(self.theme.motion);
+                tracing::debug!(
+                    surface_id = surface.surface_id,
+                    output = %output_id,
+                    "auto_hide: made way for a fullscreen window"
+                );
                 continue;
             }
 
