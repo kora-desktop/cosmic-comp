@@ -10470,6 +10470,10 @@ impl Shell {
                 && home.is_none_or(|home| self.space_for(mapped).map(|w| w.handle) == Some(home))
             {
                 let idx = stack_state.idx.min(stack.len());
+                if let Some(workspace) = self.space_for(mapped) {
+                    toplevel_enter_output(&surface, &workspace.output);
+                    toplevel_enter_workspace(&surface, &workspace.handle);
+                }
                 stack.add_window(surface, Some(idx), None);
                 return mapped.clone();
             } else {
