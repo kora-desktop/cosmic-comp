@@ -770,7 +770,11 @@ impl LockedBackend<'_> {
                 .borrow();
 
             match final_config.enabled {
-                OutputState::Enabled => shell_ref.add_output(output, workspace_state),
+                OutputState::Enabled => {
+                    // Before it is shown: its render thread draws it as soon as it can.
+                    shell_ref.prepare_zoom(output, loop_handle);
+                    shell_ref.add_output(output, workspace_state)
+                }
                 _ => {
                     let shell = &mut *shell_ref;
                     shell.remove_output(output, workspace_state, xdg_activation_state)

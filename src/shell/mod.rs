@@ -3747,19 +3747,7 @@ impl Common {
             .user_data()
             .insert_if_missing_threadsafe(|| OutputId(next_output_id()));
 
-        if let Some(state) = shell.zoom_state.as_ref() {
-            output.user_data().insert_if_missing_threadsafe(|| {
-                Mutex::new(OutputZoomState::new(
-                    &state.seat,
-                    output,
-                    1.0,
-                    state.increment,
-                    state.movement,
-                    self.event_loop_handle.clone(),
-                    shell.theme.clone(),
-                ))
-            });
-        }
+        shell.prepare_zoom(output, &self.event_loop_handle);
 
         std::mem::drop(shell);
         self.refresh(); // fixes indicies of any moved workspaces
@@ -10203,6 +10191,24 @@ impl Shell {
 
     pub fn appearance_config(&self) -> AppearanceConfig {
         self.appearance_conf
+    }
+
+    /// While the magnifier is on, drawing an output expects it to have a zoom state.
+    pub fn prepare_zoom(&self, output: &Output, loop_handle: &LoopHandle<'static, State>) {
+        let Some(state) = self.zoom_state.as_ref() else {
+            return;
+        };
+        output.user_data().insert_if_missing_threadsafe(|| {
+            Mutex::new(OutputZoomState::new(
+                &state.seat,
+                output,
+                1.0,
+                state.increment,
+                state.movement,
+                loop_handle.clone(),
+                self.theme.clone(),
+            ))
+        });
     }
 
     pub fn trigger_zoom(
