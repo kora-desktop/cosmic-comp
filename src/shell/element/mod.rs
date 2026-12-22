@@ -522,15 +522,18 @@ impl CosmicMapped {
         window.is_tiled(pending)
     }
 
-    pub fn set_fullscreen(&self, fullscreen: bool) {
-        for window in match &self.element {
-            CosmicMappedInternal::Stack(s) => {
-                Box::new(s.surfaces()) as Box<dyn Iterator<Item = CosmicSurface>>
-            }
-            CosmicMappedInternal::Window(w) => Box::new(std::iter::once(w.surface())),
+    /// Only `window`: the other tabs of a stack stay as they are.
+    pub fn set_fullscreen<S>(&self, window: &S, fullscreen: bool)
+    where
+        CosmicSurface: PartialEq<S>,
+    {
+        let surface = match &self.element {
+            CosmicMappedInternal::Stack(s) => s.surfaces().find(|s| s == window),
+            CosmicMappedInternal::Window(w) => Some(w.surface()).filter(|s| s == window),
             _ => unreachable!(),
-        } {
-            window.set_fullscreen(fullscreen);
+        };
+        if let Some(surface) = surface {
+            surface.set_fullscreen(fullscreen);
         }
     }
 

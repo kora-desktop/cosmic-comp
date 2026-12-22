@@ -14000,7 +14000,7 @@ impl Shell {
                 // Must be set before `map_internal`/`unmap` below, as both may call
                 // intermediate `configure()`, which would send a configure event without the
                 // fullscreen state, causing clients like Chromium to cancel the transition.
-                mapped.set_fullscreen(true);
+                mapped.set_fullscreen(surface, true);
 
                 if let Some(state) = mapped.maximized_state.lock().unwrap().take() {
                     mapped.set_maximized(false);
@@ -14055,7 +14055,7 @@ impl Shell {
             // Must be set before `unmap_surface()`.
             // `Workspace::unmap_surface` may call intermediate `configure()` internally, which would send
             // a configure event without the fullscreen state, causing clients like Chromium to cancel the transition.
-            mapped.set_fullscreen(true);
+            mapped.set_fullscreen(surface, true);
 
             let from = workspace.element_geometry(&mapped).unwrap();
             let (surface, state) = workspace.unmap_surface(surface).unwrap();
