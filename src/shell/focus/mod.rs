@@ -881,7 +881,8 @@ impl Common {
     }
 
     /// Hands the keyboard on as soon as the surface holding it, a layer surface or a popup of
-    /// one, goes away: the next refresh can be 150 ms off, and the keys typed until then are lost.
+    /// one, goes away or gives it up: the next refresh can be 150 ms off, and the keys typed
+    /// until then are lost.
     pub fn refocus_off_closed_surface(state: &mut State, surface: &ObjectId) {
         let seats = state
             .common
