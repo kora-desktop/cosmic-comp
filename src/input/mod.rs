@@ -3409,9 +3409,25 @@ impl State {
                             return ControlFlow::Break(Ok(None));
                         }
                     }
-                    Stage::OverrideRedirect { .. } => {
-                        // Override redirect windows take a grab on their own via
-                        // the Xwayland keyboard grab protocol. Don't focus them via click.
+                    Stage::OverrideRedirect {
+                        surface,
+                        location,
+                        scaled,
+                    } => {
+                        // They take the keyboard through Xwayland's grab, never by a click, and
+                        // a click on one, such as a menu, isn't for the window under it.
+                        let (point, location) = match scaled {
+                            Some(ScaledPopup { placement, .. }) => {
+                                (placement.window_point(global_pos), Point::from((0, 0)))
+                            }
+                            None => (global_pos.as_logical(), location.as_logical()),
+                        };
+                        if surface
+                            .surface_under(point, location, WindowSurfaceType::ALL)
+                            .is_some()
+                        {
+                            return ControlFlow::Break(Ok(None));
+                        }
                     }
                     Stage::OverlaySurface { surface } => {
                         // A blocking overlay gets the pointer, so a click on it keeps keyboard
