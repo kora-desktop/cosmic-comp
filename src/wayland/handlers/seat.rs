@@ -68,9 +68,10 @@ impl SeatHandler for State {
 
     fn focus_changed(
         &mut self,
-        _seat: &smithay::input::Seat<Self>,
-        _focused: Option<&Self::KeyboardFocus>,
+        seat: &smithay::input::Seat<Self>,
+        focused: Option<&Self::KeyboardFocus>,
     ) {
+        crate::shell::focus::offer_selections(&self.common.display_handle, seat, focused);
         // Smithay calls this holding the keyboard's lock, which replaying keys takes.
         self.common
             .event_loop_handle

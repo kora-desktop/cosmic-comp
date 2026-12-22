@@ -3,8 +3,9 @@
 # overlay on every output holds the keyboard, as a capture overlay does. The overlay gets
 # Esc, and the keys typed the moment it is gone reach the window, though the pointer was
 # left on the second output. The same once an overlay unmaps or hides instead, and once a
-# popup of a bar that never takes the keyboard closes, as a panel popover does. Runs CC_BIN
-# in tools/headless.
+# popup of a bar that never takes the keyboard closes, as a panel popover does. A paste typed
+# the moment a screenshot's flash lets go of the keyboard finds the picture just copied. Runs
+# CC_BIN in tools/headless.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 hl=$here/../headless/headless.sh
@@ -102,6 +103,25 @@ t0=$(now)
 typed d
 t1=$(now)
 arrived 32 "the overlay hid" $((t1 - t0))
+
+# An overlay that copies a picture and stays up without the keyboard, as a screenshot's flash.
+"$hl" run "$bin" overlay flash >/dev/null
+sleep 0.2
+flash=$(latest)
+saw "$flash" "keyboard enter" || { echo "focus-check: the flash never got the keyboard" >&2; exit 1; }
+sleep 0.5
+typed Escape
+gone "$flash" flashing || { echo "focus-check: the flash kept the keyboard" >&2; exit 1; }
+t0=$(now)
+typed v
+t1=$(now)
+arrived 47 "the flash let go" $((t1 - t0))
+offered=$(grep '^offered' "$window" | tail -n1)
+if [ "$offered" != "offered image/png" ] || ! grep -qx "paste image/png" "$window"; then
+	echo "FAIL: the keyboard came back with '$offered', and a paste found '$(grep '^paste' "$window")'" >&2
+	fail=1
+fi
+sleep 1
 
 # A bar on the first output; a click on it opens a popup with the keyboard.
 "$hl" move $((half / 4)) $((height / 2))
