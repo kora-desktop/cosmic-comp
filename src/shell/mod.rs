@@ -3982,6 +3982,11 @@ impl Shell {
         }
     }
 
+    /// Every desktop, those of workspaces off screen included.
+    pub fn every_space(&self) -> impl Iterator<Item = &Workspace> {
+        self.realms.values().flat_map(|realm| realm.spaces())
+    }
+
     pub fn workspaces(&self) -> &Workspaces {
         self.realms
             .get(&self.active_realm)
