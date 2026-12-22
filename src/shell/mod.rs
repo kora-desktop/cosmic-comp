@@ -173,6 +173,13 @@ pub enum Trigger {
     Touch(TouchSlot),
 }
 
+/// When the opposite fade has to have begun to carry on from where the one begun at `since`,
+/// `run` long, is `now`.
+fn turned_around(since: Instant, run: Duration, now: Instant) -> Instant {
+    let left = run.saturating_sub(now.saturating_duration_since(since));
+    now.checked_sub(left).unwrap_or(now)
+}
+
 #[derive(Debug, Clone)]
 pub enum OverviewMode {
     None,
@@ -8902,25 +8909,28 @@ impl Shell {
                 if matches!(trigger, Trigger::KeyboardSwap(_, _)) {
                     self.swap_indicator = Some(SwapIndicator::new(evlh, self.theme.clone()));
                 }
-                self.overview_mode = OverviewMode::Started(trigger, Instant::now());
+                let now = Instant::now();
+                let start = match self.overview_mode {
+                    OverviewMode::Ended(_, end) => {
+                        turned_around(end, self.theme.motion.animation, now)
+                    }
+                    _ => now,
+                };
+                self.overview_mode = OverviewMode::Started(trigger, start);
             }
         } else if matches!(
             self.overview_mode,
             OverviewMode::Started(_, _) | OverviewMode::Active(_)
         ) {
-            let (reverse_duration, trigger) =
-                if let OverviewMode::Started(trigger, start) = self.overview_mode.clone() {
-                    (
-                        self.theme.motion.animation
-                            - Instant::now()
-                                .duration_since(start)
-                                .min(self.theme.motion.animation),
-                        Some(trigger),
-                    )
-                } else {
-                    (Duration::ZERO, self.overview_mode.active_trigger().cloned())
-                };
-            self.overview_mode = OverviewMode::Ended(trigger, Instant::now() - reverse_duration);
+            let now = Instant::now();
+            let end = match self.overview_mode {
+                OverviewMode::Started(_, start) => {
+                    turned_around(start, self.theme.motion.animation, now)
+                }
+                _ => now,
+            };
+            let trigger = self.overview_mode.active_trigger().cloned();
+            self.overview_mode = OverviewMode::Ended(trigger, end);
         }
     }
 
@@ -10135,7 +10145,14 @@ impl Shell {
                 *old_pattern = pattern;
                 *old_direction = direction;
             } else {
-                self.resize_mode = ResizeMode::Started(pattern, Instant::now(), direction);
+                let now = Instant::now();
+                let start = match self.resize_mode {
+                    ResizeMode::Ended(end, _) => {
+                        turned_around(end, self.theme.motion.animation, now)
+                    }
+                    _ => now,
+                };
+                self.resize_mode = ResizeMode::Started(pattern, start, direction);
             }
             self.resize_indicator = Some(ResizeIndicator::new(
                 direction,
@@ -10144,7 +10161,14 @@ impl Shell {
                 self.theme.clone(),
             ));
         } else if let Some(direction) = self.resize_mode.active_direction() {
-            self.resize_mode = ResizeMode::Ended(Instant::now(), direction);
+            let now = Instant::now();
+            let end = match self.resize_mode {
+                ResizeMode::Started(_, start, _) => {
+                    turned_around(start, self.theme.motion.animation, now)
+                }
+                _ => now,
+            };
+            self.resize_mode = ResizeMode::Ended(end, direction);
             if let Some((_, direction, edge, _, _, _)) = self.resize_state.as_ref() {
                 self.finish_resize(*direction, *edge);
             }
@@ -14862,7 +14886,7 @@ fn machine_window_listed(held: bool, dragging: impl FnOnce() -> bool) -> bool {
 
 #[cfg(test)]
 mod overview_dim_tests {
-    use super::{OverviewMode, Trigger};
+    use super::{OverviewMode, Trigger, turned_around};
     use std::time::{Duration, Instant};
 
     // Integer division once held the dim at full brightness, then snapped it.
@@ -14875,6 +14899,18 @@ mod overview_dim_tests {
         assert!((started - 0.8).abs() < 0.05, "{started}");
         assert!((ended - 0.8).abs() < 0.05, "{ended}");
         assert_eq!(OverviewMode::Ended(None, half).dim(Duration::ZERO), 1.0);
+    }
+
+    /// A tap of the shortcut flashed: the fade out began at full strength.
+    #[test]
+    fn a_fade_cut_off_turns_around_where_it_is() {
+        let run = Duration::from_millis(200);
+        let now = Instant::now();
+        let begun = now - Duration::from_millis(50);
+        let back = turned_around(begun, run, now);
+        assert_eq!(now - back, Duration::from_millis(150));
+        assert_eq!(turned_around(back, run, now), begun);
+        assert_eq!(turned_around(now - run * 2, run, now), now, "it was over");
     }
 }
 
