@@ -558,6 +558,8 @@ pub struct GameMode {
     /// workspace and switching between apps is a workspace switch, so nothing is
     /// minimized; this only records where "normal desktop" was.
     pub home_workspace: Option<WorkspaceHandle>,
+    /// The desktop its screen showed when the game last came on it.
+    pub came_from: Option<WorkspaceHandle>,
     /// Set when entry was requested but no window carrying that app id was mapped
     /// yet; resolved by `try_resolve_pending_game_mode` (the refresh tick and the
     /// `STEAM_GAME` property hook) once a matching window appears.
@@ -5279,6 +5281,7 @@ impl Shell {
         workspace_delta: WorkspaceDelta,
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
     ) -> Result<Point<i32, Global>, InvalidWorkspaceIndex> {
+        let left = self.active_space(output).map(|ws| ws.handle);
         let result = match &mut Shell::realm_mut(&mut self.realms, &self.active_realm).mode {
             WorkspaceMode::OutputBound => {
                 if let Some(set) = Shell::realm_mut(&mut self.realms, &self.active_realm)
@@ -5310,6 +5313,16 @@ impl Shell {
                 Ok(output_geo.loc + Point::from((output_geo.size.w / 2, output_geo.size.h / 2)))
             }
         };
+
+        let shown = self.active_space(output).map(|ws| ws.handle);
+        if left != shown {
+            let parked = self.game_sessions.parked.iter_mut();
+            for game in std::iter::once(&mut self.game_mode).chain(parked.map(|p| &mut p.mode)) {
+                if game.active && game.workspace.is_some() && game.workspace == shown {
+                    game.came_from = left;
+                }
+            }
+        }
 
         // Re-evaluate auto-hide state after workspace switch — the new
         // workspace may or may not have maximized/fullscreen windows.
@@ -15068,6 +15081,31 @@ fn launcher_place(
         Some(_) => LauncherPlace::OtherScreen,
         None => LauncherPlace::Waiting(beside),
     }
+}
+
+/// Which of its screen's `desktops`, each with whether it is empty, comes after a game that
+/// ended: none when the screen no longer showed the game, else the one the game was started
+/// from, the one the person last came to it from, or the first. Another screen's desktop is
+/// never picked, so that screen stays as it is.
+pub fn desktop_after_game(
+    game_shown: bool,
+    desktops: &[(WorkspaceHandle, bool)],
+    started_from: Option<WorkspaceHandle>,
+    came_from: Option<WorkspaceHandle>,
+) -> Option<usize> {
+    if !game_shown || desktops.is_empty() {
+        return None;
+    }
+    let candidates = [started_from, came_from];
+    // One left empty has nothing to go back to while the other still holds windows.
+    let find = |empty_too: bool| {
+        candidates.iter().flatten().find_map(|wanted| {
+            desktops
+                .iter()
+                .position(|(desktop, empty)| desktop == wanted && (empty_too || !empty))
+        })
+    };
+    Some(find(false).or_else(|| find(true)).unwrap_or(0))
 }
 
 #[cfg(test)]
