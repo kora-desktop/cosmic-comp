@@ -117,6 +117,8 @@ pub struct CosmicStackInternal {
     previous_index: Mutex<Option<(Serial, usize)>>,
     scroll_to_focus: AtomicBool,
     previous_keyboard: AtomicUsize,
+    /// Last sent to the stack: a tab it hands the keyboard to must hear them too.
+    modifiers: Mutex<ModifiersState>,
     pointer_entered: AtomicU8,
     touch_serial: AtomicU32,
     reenter: AtomicBool,
@@ -212,6 +214,7 @@ impl CosmicStack {
                 previous_index: Mutex::new(None),
                 scroll_to_focus: AtomicBool::new(false),
                 previous_keyboard: AtomicUsize::new(0),
+                modifiers: Mutex::new(ModifiersState::default()),
                 pointer_entered: AtomicU8::new(0),
                 touch_serial: AtomicU32::new(0),
                 reenter: AtomicBool::new(false),
@@ -704,7 +707,9 @@ impl CosmicStack {
                     data,
                     Vec::new(), /* TODO */
                     serial,
-                )
+                );
+                let modifiers = *p.modifiers.lock().unwrap();
+                KeyboardTarget::modifiers(&windows[active], seat, data, modifiers, serial);
             }
             active
         })
@@ -1807,6 +1812,8 @@ impl KeyboardTarget<State> for CosmicStack {
         modifiers: ModifiersState,
         serial: Serial,
     ) {
+        self.0
+            .with_program(|p| *p.modifiers.lock().unwrap() = modifiers);
         let active = self.keyboard_leave_if_previous(seat, data, serial);
         self.0.with_program(|p| {
             if !p.group_focused.load(Ordering::SeqCst) {
