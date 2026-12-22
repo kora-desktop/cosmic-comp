@@ -19,6 +19,7 @@ use smithay::{
 use tracing::trace;
 
 use crate::{
+    backend::render::animations::motion,
     backend::render::{ElementFilter, LayerVisibilityContext, game::GameFilter},
     logger::GAMING_TARGET,
     shell::{
@@ -494,8 +495,7 @@ fn render_input_order_internal<R: 'static>(
                             EaseInOutCubic,
                             0.0,
                             1.0,
-                            Instant::now().duration_since(*st).as_millis() as f32
-                                / shell.theme().motion.animation.as_millis() as f32,
+                            motion::progress(*st, Instant::now(), shell.theme().motion.animation),
                         ),
                     ),
                     WorkspaceDelta::Gesture {

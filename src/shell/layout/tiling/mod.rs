@@ -4,7 +4,7 @@ use crate::shell::element::surface::PopupShadow;
 use crate::{
     backend::render::{
         ACTIVE_GROUP_COLOR, BackdropShader, GROUP_COLOR, IndicatorShader, Key, Usage,
-        element::AsGlowRenderer,
+        animations::motion, element::AsGlowRenderer,
     },
     shell::{
         CosmicSurface, Direction, FocusResult, MoveResult, OverviewMode, ResizeMode, Trigger,
@@ -4119,12 +4119,7 @@ impl TilingLayout {
             if *duration == Duration::ZERO {
                 1.0
             } else {
-                let now = Instant::now();
-                let total = duration.as_millis() as f32;
-                let since = now.duration_since(animation_start).as_millis() as f32;
-                let percentage = since / total;
-                debug_assert!(!percentage.is_nan());
-                debug_assert!(!percentage.is_infinite());
+                let percentage = motion::progress(animation_start, Instant::now(), *duration);
                 ease(EaseInOutCubic, 0.0, 1.0, percentage)
             }
         } else {
@@ -4286,8 +4281,7 @@ impl TilingLayout {
             if *duration == Duration::ZERO {
                 1.0
             } else {
-                let percentage = Instant::now().duration_since(animation_start).as_millis() as f32
-                    / duration.as_millis() as f32;
+                let percentage = motion::progress(animation_start, Instant::now(), *duration);
                 ease(EaseInOutCubic, 0.0, 1.0, percentage)
             }
         } else {
