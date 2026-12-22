@@ -1708,32 +1708,13 @@ impl SpaceElement for CosmicStack {
         })
     }
     fn refresh(&self) {
-        self.0.with_program(|p| {
+        let resized = self.0.with_program(|p| {
             let mut windows = p.windows.lock().unwrap();
-
-            // don't let the stack become empty
-            let old_active = p.active.load(Ordering::SeqCst);
-            let active = windows[old_active].clone();
-            windows.retain(IsAlive::alive);
-            if windows.is_empty() {
-                windows.push(active);
-            }
-
-            let len = windows.len();
-            let _ = p
-                .active
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
-                    (active >= len).then_some(len - 1)
-                });
-            let active = p.active.load(Ordering::SeqCst);
-
-            if old_active != active {
-                self.0.resize(Size::from((
-                    self.active().geometry().size.w,
-                    p.tab_height(),
-                )));
-                self.0.force_redraw();
-            }
+            let count = windows.len();
+            let active = drop_dead_tabs(&mut windows, p.active.load(Ordering::SeqCst));
+            p.active.store(active, Ordering::SeqCst);
+            let resized = (windows.len() != count)
+                .then(|| Size::from((windows[active].geometry().size.w, p.tab_height())));
 
             windows.iter().enumerate().for_each(|(i, w)| {
                 if i == active {
@@ -1745,9 +1726,26 @@ impl SpaceElement for CosmicStack {
 
                 SpaceElement::refresh(w)
             });
+            resized
         });
+        // Only here: the program is locked inside `with_program`, and both lock it again.
+        if let Some(size) = resized {
+            self.0.resize(size);
+            self.0.force_redraw();
+        }
         SpaceElement::refresh(&self.0);
     }
+}
+
+/// Drops closed tabs, but never the last one, and returns where the active one is now.
+fn drop_dead_tabs<W: IsAlive + Clone>(windows: &mut Vec<W>, active: usize) -> usize {
+    let before = windows[..active].iter().filter(|w| w.alive()).count();
+    let last = windows[active].clone();
+    windows.retain(IsAlive::alive);
+    if windows.is_empty() {
+        windows.push(last);
+    }
+    before.min(windows.len() - 1)
 }
 
 impl KeyboardTarget<State> for CosmicStack {
@@ -2340,5 +2338,46 @@ where
                 elem.capture_framebuffer(frame, src, dst, cache)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dead_tab_tests {
+    use super::{IsAlive, drop_dead_tabs};
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Tab(char, bool);
+
+    impl IsAlive for Tab {
+        fn alive(&self) -> bool {
+            self.1
+        }
+    }
+
+    fn after(tabs: &[Tab], active: usize) -> (String, char) {
+        let mut tabs = tabs.to_vec();
+        let active = drop_dead_tabs(&mut tabs, active);
+        (tabs.iter().map(|tab| tab.0).collect(), tabs[active].0)
+    }
+
+    /// A tab closing before the active one used to hand the stack to its neighbour.
+    #[test]
+    fn the_active_tab_stays_when_another_closes() {
+        let tabs = [Tab('a', false), Tab('b', true), Tab('c', true)];
+        assert_eq!(after(&tabs, 1), ("bc".into(), 'b'));
+    }
+
+    #[test]
+    fn a_closed_active_tab_hands_over_to_a_neighbour() {
+        let tabs = [Tab('a', true), Tab('b', false), Tab('c', true)];
+        assert_eq!(after(&tabs, 1), ("ac".into(), 'c'));
+        let tabs = [Tab('a', true), Tab('b', false)];
+        assert_eq!(after(&tabs, 1), ("a".into(), 'a'));
+    }
+
+    #[test]
+    fn the_last_tab_is_kept() {
+        let tabs = [Tab('a', false), Tab('b', false)];
+        assert_eq!(after(&tabs, 1), ("b".into(), 'b'));
     }
 }
