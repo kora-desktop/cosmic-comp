@@ -101,6 +101,7 @@ impl SelectionHandler for State {
     ) {
         if target == SelectionTarget::Clipboard && source.is_some() {
             self.common.clipboard_state.copies += 1;
+            self.awaited_copy_came();
         }
 
         // Clipboard persistence: snapshot client-set clipboard selections so the

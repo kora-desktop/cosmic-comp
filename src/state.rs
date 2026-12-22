@@ -322,6 +322,8 @@ pub struct State {
     pub capture_hold: Option<crate::input::capture_hold::Active>,
     pub key_hold: Option<crate::input::key_hold::KeyHold>,
     pub under_capture: Option<crate::input::key_hold::Under>,
+    /// The whole screen's picture a paste must wait for.
+    pub awaited_copy: Option<crate::input::key_hold::AwaitedCopy>,
     /// The overlay that keeps the keys, and since when.
     pub kept_since: Option<(ObjectId, Instant)>,
     pub kiosk_command: Option<Command>,
@@ -1173,6 +1175,7 @@ impl State {
             capture_hold: None,
             key_hold: None,
             under_capture: None,
+            awaited_copy: None,
             kept_since: None,
             kiosk_command,
         }

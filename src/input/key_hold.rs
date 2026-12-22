@@ -8,6 +8,9 @@
 //! go to no other surface: when the focus ends up elsewhere they are dropped.
 //!
 //! Shortcuts act at once; only keys that would have gone to the overlay are kept.
+//!
+//! A capture of the whole screen has no overlay. There the keys are kept from the first paste on,
+//! until something is copied; typing before it goes on as usual.
 
 use std::time::{Duration, Instant};
 
@@ -224,8 +227,25 @@ pub struct Under {
     picked: bool,
 }
 
+/// A whole screen's picture is being taken and is not copied yet.
+#[derive(Debug, Clone, Copy)]
+pub struct AwaitedCopy {
+    /// How much had been copied when it was asked for.
+    copies: u64,
+    until: Instant,
+}
+
+impl AwaitedCopy {
+    /// Whether a key pressed `now` must wait for the copy: only a paste would find the old one.
+    fn holds(&self, pastes: bool, copies: u64, now: Instant) -> bool {
+        pastes && copies == self.copies && now < self.until
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
+    /// The app has the keyboard, and pasted before the whole screen's picture was copied.
+    Copying,
     /// The pick is over: the overlay is about to keep the keys, or goes on as before.
     Picked,
     /// The overlay keeps them.
@@ -359,6 +379,9 @@ impl State {
             self.drop_key_hold();
             return;
         }
+        if hold.stage == Stage::Copying {
+            return;
+        }
         hold.stage = Stage::Returned;
         if hold.keys.kept.is_empty() && hold.keys.refused.is_empty() {
             self.drop_key_hold();
@@ -472,7 +495,7 @@ impl State {
                 let given = hold.keys.give(true, true);
                 self.play_keys(&hold.seat, given);
             }
-            Stage::Returned => self.give_kept_keys(),
+            Stage::Returned | Stage::Copying => self.give_kept_keys(),
             Stage::Held => {
                 warn!("a capture overlay kept the keyboard too long: giving it to the app");
                 let seat = hold.seat.clone();
@@ -617,9 +640,54 @@ impl State {
         }
     }
 
+    /// A capture of the whole screen was asked for: a paste waits until it is copied.
+    pub fn await_copy(&mut self) {
+        self.awaited_copy = Some(AwaitedCopy {
+            copies: self.common.clipboard_state.copies,
+            until: Instant::now() + LIMIT,
+        });
+    }
+
+    /// Something was copied. The keys go once the clipboard has it, after this event.
+    pub fn awaited_copy_came(&mut self) {
+        self.awaited_copy = None;
+        if let Some(hold) = (self.key_hold.as_mut()).filter(|hold| hold.stage == Stage::Copying) {
+            hold.stage = Stage::Returned;
+            self.time_key_hold(Duration::ZERO);
+        }
+    }
+
+    /// Keeps the keys from this paste on, when the picture it is for is still to be copied.
+    fn hold_for_copy(&mut self, seat: &Seat<State>, key: &Pressed) {
+        let copies = self.common.clipboard_state.copies;
+        let now = Instant::now();
+        let Some(awaited) = (self.awaited_copy)
+            .filter(|awaited| awaited.holds(key.pastes && key.forwarded, copies, now))
+        else {
+            return;
+        };
+        let focus = Self::keyboard_focus(seat);
+        if self.key_hold.is_some() || self.is_locked() || overlay(focus.as_ref()).is_some() {
+            return;
+        }
+        let Some(to) = focus.as_ref().and_then(To::of) else {
+            return;
+        };
+        self.key_hold = Some(KeyHold {
+            seat: seat.clone(),
+            to: Some(to),
+            copies: awaited.copies,
+            keys: Keys::default(),
+            stage: Stage::Copying,
+            timer: None,
+        });
+        self.time_key_hold(awaited.until.saturating_duration_since(now));
+    }
+
     /// Keeps a key event for the app under the overlay; `false` when it goes on as usual.
     /// `keymap` brings back the keymap of the device it came from.
     pub fn keep_key(&mut self, seat: &Seat<State>, key: Pressed, keymap: Keymap) -> bool {
+        self.hold_for_copy(seat, &key);
         let Some(hold) = self.key_hold.as_mut().filter(|hold| hold.seat == *seat) else {
             return false;
         };
@@ -721,6 +789,19 @@ mod tests {
 
     fn up(code: u32) -> Key<()> {
         key(code, KeyState::Released, plain(), plain())
+    }
+
+    #[test]
+    fn only_a_paste_waits_for_a_whole_screen_and_only_until_it_is_copied() {
+        let start = Instant::now();
+        let awaited = AwaitedCopy {
+            copies: 3,
+            until: start + LIMIT,
+        };
+        assert!(awaited.holds(true, 3, start));
+        assert!(!awaited.holds(false, 3, start), "typing goes on");
+        assert!(!awaited.holds(true, 4, start), "copied");
+        assert!(!awaited.holds(true, 3, start + LIMIT), "it never came");
     }
 
     /// Ctrl+V, and an `a` after it.
