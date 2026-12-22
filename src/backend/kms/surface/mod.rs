@@ -1751,12 +1751,18 @@ impl SurfaceThreadState {
             // elapses we also wait to find out whether anyone is going to ask
             // at all — the claimant's process does not exist yet at this point.
             let grace_expired = adopt.started.elapsed() > crate::handoff_hold_grace();
-            let (still_fading_in, background_ready, hold) = {
+            let (still_fading_in, background_ready, hold, awaiting_ground) = {
                 let shell = self.shell.read();
+                // Another workspace's wallpaper, or the machine's, is not the
+                // one this session opens on.
+                let awaiting_ground = shell.awaiting_ground(&self.output);
+                let realm = (shell.stream_realm(&self.output)).unwrap_or(shell.active_realm());
                 (
                     shell.layer_fade_in_active(),
-                    shell.background_layer_ready(&self.output),
-                    shell.handoff_hold_active(grace_expired),
+                    shell.background_layer_ready(&self.output)
+                        || shell.grounds.stands(&self.output, realm),
+                    shell.handoff_hold_active(grace_expired) || awaiting_ground,
+                    awaiting_ground,
                 )
             };
             // The wallpaper alone is enough: it fills the output, so once it is opaque
@@ -1776,7 +1782,12 @@ impl SurfaceThreadState {
                 has_content,
                 still_fading_in,
             );
-            let timed_out = adopt.started.elapsed() > crate::handoff_hold_cap();
+            let cap = if awaiting_ground {
+                crate::handoff_hold_cap().max(crate::shell::ground::REVEAL_WAIT)
+            } else {
+                crate::handoff_hold_cap()
+            };
+            let timed_out = adopt.started.elapsed() > cap;
             if adopt.fade_start.is_none() && (content_visible || timed_out) {
                 let (pending_fade, pending_open, fading, opening) =
                     self.shell.read().layer_fade_in_blockers();
@@ -1790,6 +1801,7 @@ impl SurfaceThreadState {
                     opening,
                     background_ready,
                     hold,
+                    awaiting_ground,
                     grace_expired,
                     resumed,
                     reason = match (content_visible, background_ready, timed_out) {

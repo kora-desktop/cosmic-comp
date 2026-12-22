@@ -323,7 +323,14 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
             // stationary pointer, so re-evaluate the hover sash/cursor below.
             let edge_resize_active =
                 shell.active_layer_resize_anim.is_some() || shell.layer_resize_settle.is_some();
-            (shell.update_animations(), edge_resize_active)
+            let clients = shell.update_animations();
+            let cut = crate::backend::kms::handoff_active();
+            let grounds = shell.tend_grounds(cut);
+            drop(shell);
+            for output in grounds {
+                state.backend.schedule_render(&output);
+            }
+            (clients, edge_resize_active)
         };
 
         // Re-evaluate the side-panel edge hover after a resize tick: the edge can

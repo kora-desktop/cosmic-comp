@@ -12,6 +12,7 @@ use calloop::LoopHandle;
 use futures_executor::ThreadPool;
 use tracing::{debug, warn};
 
+use crate::shell::ground::{self, Done, Job, Pixels};
 use crate::state::State;
 
 const DEST: &str = "inc.kora.Workspaces1";
@@ -59,18 +60,38 @@ pub enum Registry {
     },
 }
 
-pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool) {
+/// `kiosk`: this compositor shows one program, a greeter, and no workspaces.
+pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool, kiosk: bool) {
     if !enabled() {
         debug!("COSMIC_WORKSPACES is not set; workspaces stay off");
         return;
     }
 
-    let (tx, rx) = calloop::channel::channel::<Registry>();
+    let (tx, rx) = calloop::channel::channel::<Event>();
+
+    if !kiosk {
+        // Once the state exists, before the first answer can be taken in.
+        let done = tx.clone();
+        handle.insert_idle(move |state| {
+            let mut shell = state.common.shell.write();
+            shell.grounds.follow(move |job| work(job, done.clone()));
+        });
+    }
 
     if let Err(err) = handle.insert_source(rx, |event, _, state| {
-        if let calloop::channel::Event::Msg(registry) = event {
-            debug!(?registry, "workspace registry changed");
-            state.set_workspace_registry(registry);
+        let calloop::channel::Event::Msg(event) = event else {
+            return;
+        };
+        match event {
+            Event::Registry(registry) => {
+                debug!(?registry, "workspace registry changed");
+                state.set_workspace_registry(registry);
+            }
+            Event::WallpaperChanged(id) => {
+                debug!(id, "a workspace's wallpaper changed");
+                state.common.shell.write().grounds.wallpaper_changed(&id);
+            }
+            Event::Ground(done) => state.ground_done(done),
         }
     }) {
         warn!(?err, "Failed to register workspace channel");
@@ -84,24 +105,96 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool) {
     });
 }
 
-async fn watch(tx: calloop::channel::Sender<Registry>) -> zbus::Result<()> {
-    let conn = zbus::Connection::session().await?;
+enum Event {
+    Registry(Registry),
+    WallpaperChanged(String),
+    Ground(Done),
+}
 
-    let from_registry = |member: &'static str| -> zbus::Result<zbus::MatchRule<'static>> {
-        Ok(zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender(DEST)?
-            .interface(DEST)?
-            .member(member)?
-            .build())
-    };
+/// The connection pictures are asked for on: the one the registry is followed on.
+static CONNECTION: std::sync::OnceLock<zbus::Connection> = std::sync::OnceLock::new();
+
+/// Do `job` on a thread of its own: the registry may take seconds to draw a
+/// picture, and a file may be slow to read.
+fn work(job: Job, tx: calloop::channel::Sender<Event>) {
+    let named = std::thread::Builder::new().name("wallpaper".into());
+    let started = named.spawn(move || {
+        let done = match job {
+            Job::Ask {
+                realm,
+                size,
+                epoch,
+                full,
+            } => {
+                let picture = futures_executor::block_on(wallpaper(&realm, size))
+                    .map_err(|err| err.to_string())
+                    .and_then(|file| {
+                        ground::fetched(file, size, full).map_err(|err| err.to_string())
+                    })
+                    .inspect_err(|err| debug!(err, realm, "no picture of the wallpaper"))
+                    .ok();
+                Done::Asked {
+                    realm,
+                    size,
+                    epoch,
+                    picture,
+                }
+            }
+            Job::Read {
+                realm,
+                size,
+                id,
+                file,
+            } => Done::Read {
+                buffer: ground::read_job(&file, size),
+                realm,
+                size,
+                id,
+            },
+        };
+        let _ = tx.send(Event::Ground(done));
+    });
+    if let Err(err) = started {
+        warn!(?err, "no thread to read a wallpaper on");
+    }
+}
+
+/// `realm`'s wallpaper as its own client draws it at `size`.
+async fn wallpaper(realm: &str, (width, height): Pixels) -> zbus::Result<std::fs::File> {
+    let conn = CONNECTION.get().ok_or(zbus::Error::InvalidReply)?;
+    let reply = conn
+        .call_method(
+            Some(DEST),
+            PATH,
+            Some(DEST),
+            "Wallpaper",
+            &(realm, width, height),
+        )
+        .await?;
+    let fd = reply.body().deserialize::<zbus::zvariant::OwnedFd>()?;
+    Ok(std::os::fd::OwnedFd::from(fd).into())
+}
+
+async fn watch(tx: calloop::channel::Sender<Event>) -> zbus::Result<()> {
+    let conn = zbus::Connection::session().await?;
+    let conn = CONNECTION.get_or_init(|| conn).clone();
 
     // Subscribe before the first read. Watching the name is what stops the
     // start order from mattering — the registry and the compositor come up
     // together — and picks the registry up again when it restarts.
     let mut events = futures_util::stream::select_all([
-        zbus::MessageStream::for_match_rule(from_registry("ActiveChanged")?, &conn, None).await?,
-        zbus::MessageStream::for_match_rule(from_registry("ListChanged")?, &conn, None).await?,
+        // One stream for all of them: a wallpaper that changed is told of right
+        // before the switch to it, and two streams would lose that order.
+        zbus::MessageStream::for_match_rule(
+            zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender(DEST)?
+                .interface(DEST)?
+                .build(),
+            &conn,
+            None,
+        )
+        .await?,
         zbus::MessageStream::for_match_rule(
             zbus::MatchRule::builder()
                 .msg_type(zbus::message::Type::Signal)
@@ -118,19 +211,31 @@ async fn watch(tx: calloop::channel::Sender<Registry>) -> zbus::Result<()> {
         .await?,
     ]);
 
-    let _ = tx.send(read(&conn).await);
+    let _ = tx.send(Event::Registry(read(&conn).await));
 
     use futures_util::stream::StreamExt;
     // ActiveChanged carries only an id; ListChanged carries accent updates.
-    while events.next().await.is_some() {
-        if tx.send(read(&conn).await).is_err() {
+    while let Some(event) = events.next().await {
+        let Ok(message) = event else { continue };
+        let header = message.header();
+        let event = match header.member().map(|member| member.as_str()) {
+            Some("WallpaperChanged") => match message.body().deserialize() {
+                Ok(id) => Event::WallpaperChanged(id),
+                Err(_) => continue,
+            },
+            Some("ActiveChanged" | "ListChanged" | "NameOwnerChanged") => {
+                Event::Registry(read(&conn).await)
+            }
+            _ => continue,
+        };
+        if tx.send(event).is_err() {
             break;
         }
     }
 
     // The streams end only with the connection. Say so rather than keep hiding
     // clients for a registry we can no longer hear.
-    let _ = tx.send(Registry::Absent);
+    let _ = tx.send(Event::Registry(Registry::Absent));
     Ok(())
 }
 
