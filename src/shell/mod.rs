@@ -3506,21 +3506,21 @@ impl Workspaces {
     }
 
     pub fn active_num(&self, output: &Output) -> (Option<usize>, usize) {
-        let set = self.sets.get(output).or(self.backup_set.as_ref()).unwrap();
-        (set.previously_active.map(|(idx, _)| idx), set.active)
+        self.set_for(output).map_or((None, 0), |set| {
+            (set.previously_active.map(|(idx, _)| idx), set.active)
+        })
     }
 
     pub fn idx_for_handle(&self, output: &Output, handle: &WorkspaceHandle) -> Option<usize> {
-        let set = self.sets.get(output).unwrap();
-        set.workspaces
+        self.set_for(output)?
+            .workspaces
             .iter()
             .enumerate()
             .find_map(|(i, w)| (&w.handle == handle).then_some(i))
     }
 
     pub fn len(&self, output: &Output) -> usize {
-        let set = self.sets.get(output).unwrap();
-        set.workspaces.len()
+        self.set_for(output).map_or(0, |set| set.workspaces.len())
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Output, &WorkspaceSet)> {
@@ -4668,6 +4668,13 @@ impl Shell {
         }
         self.follow_game_desktops();
         if added {
+            // The first output after none may not be the one the seats were left on.
+            for seat in self.seats.iter() {
+                if !self.outputs().any(|o| *o == seat.active_output()) {
+                    seat.set_active_output(output);
+                    seat.set_focused_output(None);
+                }
+            }
             self.follow_focus_to_outputs();
         }
     }
@@ -12979,7 +12986,9 @@ impl Shell {
             return FocusResult::None;
         }
 
-        let set = self.workspaces().sets.get(&output).unwrap();
+        let Some(set) = self.workspaces().sets.get(&output) else {
+            return FocusResult::None;
+        };
         let sticky_layer = &set.sticky_layer;
         let workspace = &set.workspaces[set.active];
 
@@ -13755,7 +13764,7 @@ impl Shell {
         loop_handle: &LoopHandle<'static, State>,
     ) -> Option<KeyboardFocusTarget> {
         let focused_output = seat.focused_output()?;
-        let set = self.workspaces_mut().sets.get_mut(&focused_output).unwrap();
+        let set = self.workspaces_mut().sets.get_mut(&focused_output)?;
         let workspace = &mut set.workspaces[set.active];
 
         if matches!(
