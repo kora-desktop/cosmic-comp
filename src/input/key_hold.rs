@@ -57,6 +57,9 @@ const CLICKED: Duration = Duration::from_millis(250);
 /// How long an input method has to take the keyboard in the app before it gets the keys.
 const INPUT_METHOD: Duration = Duration::from_millis(100);
 
+/// How long a kept paste waits for the compositor's own copy of a picture just copied.
+const SETTLED: Duration = Duration::from_millis(250);
+
 /// More key events than a person types within `LIMIT`; a program's flood is cut off here.
 const MOST: usize = 512;
 
@@ -124,6 +127,10 @@ impl<T> Keys<T> {
         }
         self.kept.push(key);
         true
+    }
+
+    fn pastes(&self) -> bool {
+        self.kept.iter().any(|key| key.pastes)
     }
 
     /// What was pressed after the last shortcut, for the capture it opened.
@@ -252,6 +259,15 @@ enum Stage {
     Held,
     /// The app has the keyboard back, and gets them next.
     Returned,
+    /// As `Returned`, once the compositor's own copy of what was copied is on the clipboard.
+    Settling,
+}
+
+impl Stage {
+    /// Whether to wait for that copy: a browser drops a paste when the clipboard changes in it.
+    fn settles(self, pastes: bool, being_kept: bool) -> bool {
+        self == Stage::Returned && pastes && being_kept
+    }
 }
 
 /// Brings back the keymap of the device a key came from; `true` when that changed it.
@@ -486,6 +502,12 @@ impl State {
         };
         // It has fired: nothing is left to remove.
         hold.timer = None;
+        if self.settle_key_hold() {
+            return;
+        }
+        let Some(hold) = self.key_hold.as_ref() else {
+            return;
+        };
         match hold.stage {
             Stage::Picked => {
                 let Some(hold) = self.key_hold.take() else {
@@ -495,7 +517,7 @@ impl State {
                 let given = hold.keys.give(true, true);
                 self.play_keys(&hold.seat, given);
             }
-            Stage::Returned | Stage::Copying => self.give_kept_keys(),
+            Stage::Returned | Stage::Copying | Stage::Settling => self.give_kept_keys(),
             Stage::Held => {
                 warn!("a capture overlay kept the keyboard too long: giving it to the app");
                 let seat = hold.seat.clone();
@@ -532,8 +554,28 @@ impl State {
         let ready = (self.key_hold.as_ref()).is_some_and(|hold| {
             hold.stage == Stage::Returned && hold.seat.input_method().keyboard_grabbed()
         });
-        if ready {
+        if ready && !self.settle_key_hold() {
             self.give_kept_keys();
+        }
+    }
+
+    /// Has a kept paste wait while the clipboard is about to change once more.
+    fn settle_key_hold(&mut self) -> bool {
+        let being_kept = self.common.clipboard_state.is_being_kept();
+        let Some(hold) = (self.key_hold.as_mut())
+            .filter(|hold| hold.stage.settles(hold.keys.pastes(), being_kept))
+        else {
+            return false;
+        };
+        hold.stage = Stage::Settling;
+        self.time_key_hold(SETTLED);
+        true
+    }
+
+    /// The clipboard has the compositor's own copy, or will not get one.
+    pub fn clipboard_settled(&mut self) {
+        if (self.key_hold.as_ref()).is_some_and(|hold| hold.stage == Stage::Settling) {
+            self.time_key_hold(Duration::ZERO);
         }
     }
 
@@ -802,6 +844,16 @@ mod tests {
         assert!(!awaited.holds(false, 3, start), "typing goes on");
         assert!(!awaited.holds(true, 4, start), "copied");
         assert!(!awaited.holds(true, 3, start + LIMIT), "it never came");
+    }
+
+    #[test]
+    fn only_a_paste_waits_for_the_compositors_own_copy_and_only_once() {
+        assert!(Stage::Returned.settles(true, true));
+        assert!(!Stage::Returned.settles(false, true), "typing goes on");
+        assert!(!Stage::Returned.settles(true, false), "already there");
+        assert!(!Stage::Settling.settles(true, true), "waited long enough");
+        assert!(!Stage::Held.settles(true, true));
+        assert!(paste_then_a().pastes());
     }
 
     /// Ctrl+V, and an `a` after it.
