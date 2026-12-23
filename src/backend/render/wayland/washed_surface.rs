@@ -5,8 +5,11 @@ use std::borrow::{Borrow, BorrowMut};
 
 use iced_core::Color;
 use smithay::backend::renderer::{
-    ImportAll, Renderer,
-    element::{Element, Id, Kind, RenderElement, UnderlyingStorage},
+    ImportAll, ImportMem, Renderer,
+    element::{
+        Element, Id, Kind, RenderElement, UnderlyingStorage,
+        memory::MemoryRenderBufferRenderElement, render_elements,
+    },
     gles::{GlesFrame, GlesRenderer, GlesTexProgram, Uniform},
     utils::{CommitCounter, DamageSet, OpaqueRegions},
 };
@@ -179,6 +182,13 @@ where
     fn underlying_storage(&self, _renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
         None
     }
+}
+
+render_elements! {
+    /// A wallpaper drawn from memory, washed like the surface it stands in for.
+    pub GroundElement<R> where R: AsGlowRenderer + ImportAll + ImportMem, R::TextureId: Send;
+    Plain=MemoryRenderBufferRenderElement<R>,
+    Washed=WashedSurfaceRenderElement<MemoryRenderBufferRenderElement<R>>,
 }
 
 #[cfg(test)]

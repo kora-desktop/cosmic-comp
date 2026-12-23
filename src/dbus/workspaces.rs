@@ -8,10 +8,13 @@
 //! Two things gate it: `COSMIC_WORKSPACES` decides whether the session runs
 //! workspaces at all, and [`Registry`] says whether one is actually answering.
 
+use std::time::Instant;
+
 use calloop::LoopHandle;
 use futures_executor::ThreadPool;
 use tracing::{debug, warn};
 
+use crate::shell::ground::{self, Done, Job, Pixels};
 use crate::state::State;
 
 const DEST: &str = "inc.kora.Workspaces1";
@@ -59,18 +62,43 @@ pub enum Registry {
     },
 }
 
-pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool) {
+/// `kiosk`: this compositor shows one program, a greeter, and no workspaces.
+pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool, kiosk: bool) {
     if !enabled() {
         debug!("COSMIC_WORKSPACES is not set; workspaces stay off");
         return;
     }
 
-    let (tx, rx) = calloop::channel::channel::<Registry>();
+    let (tx, rx) = calloop::channel::channel::<Event>();
+
+    if !kiosk {
+        let _ = OPENS_ON_ONE.set(());
+        // Once the state exists, before the first answer can be taken in.
+        let done = tx.clone();
+        handle.insert_idle(move |state| {
+            let mut shell = state.common.shell.write();
+            shell.grounds.follow(move |job| work(job, done.clone()));
+        });
+    }
 
     if let Err(err) = handle.insert_source(rx, |event, _, state| {
-        if let calloop::channel::Event::Msg(registry) = event {
-            debug!(?registry, "workspace registry changed");
-            state.set_workspace_registry(registry);
+        let calloop::channel::Event::Msg(event) = event else {
+            return;
+        };
+        match event {
+            Event::Registry(registry) => {
+                debug!(?registry, "workspace registry changed");
+                state.set_workspace_registry(registry);
+            }
+            Event::RegistryLeft => {
+                debug!("the workspace registry left");
+                state.common.shell.write().grounds.registry_left();
+            }
+            Event::WallpaperChanged(id) => {
+                debug!(id, "a workspace's wallpaper changed");
+                state.common.shell.write().grounds.wallpaper_changed(&id);
+            }
+            Event::Ground(done) => state.ground_done(done),
         }
     }) {
         warn!(?err, "Failed to register workspace channel");
@@ -84,24 +112,181 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool) {
     });
 }
 
-async fn watch(tx: calloop::channel::Sender<Registry>) -> zbus::Result<()> {
-    let conn = zbus::Connection::session().await?;
+#[derive(Debug)]
+enum Event {
+    Registry(Registry),
+    /// Another may answer already, and has been asked for no wallpaper yet.
+    RegistryLeft,
+    WallpaperChanged(String),
+    Ground(Done),
+}
 
-    let from_registry = |member: &'static str| -> zbus::Result<zbus::MatchRule<'static>> {
-        Ok(zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender(DEST)?
-            .interface(DEST)?
-            .member(member)?
-            .build())
-    };
+/// The connection pictures are asked for on: the one the registry is followed on.
+static CONNECTION: std::sync::OnceLock<zbus::Connection> = std::sync::OnceLock::new();
+
+/// Do `job` on a thread of its own: the registry may take seconds to draw a
+/// picture, and a file may be slow to read.
+fn work(job: Job, tx: calloop::channel::Sender<Event>) {
+    let named = std::thread::Builder::new().name("wallpaper".into());
+    let started = named.spawn(move || {
+        let done = match job {
+            Job::Ask {
+                realm,
+                size,
+                epoch,
+                full,
+            } => {
+                let file = futures_executor::block_on(async {
+                    let conn = CONNECTION.get().ok_or(zbus::Error::InvalidReply)?;
+                    wallpaper(conn, &realm, size).await
+                });
+                if file.as_ref().is_err_and(is_unsupported) {
+                    debug!("the workspace registry has no pictures of wallpapers");
+                    Done::Unsupported { realm, epoch }
+                } else {
+                    let picture = file
+                        .map_err(|err| err.to_string())
+                        .and_then(|file| {
+                            ground::fetched(file, size, full).map_err(|err| err.to_string())
+                        })
+                        .inspect_err(|err| debug!(err, realm, "no picture of the wallpaper"))
+                        .ok();
+                    Done::Asked {
+                        realm,
+                        size,
+                        epoch,
+                        picture,
+                    }
+                }
+            }
+            Job::Read {
+                realm,
+                size,
+                id,
+                file,
+            } => Done::Read {
+                buffer: ground::read_job(&file, size),
+                realm,
+                size,
+                id,
+            },
+        };
+        let _ = tx.send(Event::Ground(done));
+    });
+    if let Err(err) = started {
+        warn!(?err, "no thread to read a wallpaper on");
+    }
+}
+
+/// `realm`'s wallpaper as its own client draws it at `size`.
+async fn wallpaper(
+    conn: &zbus::Connection,
+    realm: &str,
+    (width, height): Pixels,
+) -> zbus::Result<std::fs::File> {
+    let reply = conn
+        .call_method(
+            Some(DEST),
+            PATH,
+            Some(DEST),
+            "Wallpaper",
+            &(realm, width, height),
+        )
+        .await?;
+    let fd = reply.body().deserialize::<zbus::zvariant::OwnedFd>()?;
+    Ok(std::os::fd::OwnedFd::from(fd).into())
+}
+
+/// Set for a session with workspaces: a greeter opens on a picture of its own.
+static OPENS_ON_ONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Whether this session opens on a workspace, and so on its wallpaper.
+pub fn opens_on_one() -> bool {
+    OPENS_ON_ONE.get().is_some()
+}
+
+/// The wallpaper of the workspace this session opens on, before the event loop runs.
+///
+/// The first of these waits up to [`ground::REGISTRY_WAIT`], the next ones only for
+/// what is left of that.
+pub fn opening_wallpaper(size: Pixels) -> Option<Vec<u8>> {
+    static UNTIL: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let until = *UNTIL.get_or_init(|| Instant::now() + ground::REGISTRY_WAIT);
+    ask_opening_wallpaper(zbus::Connection::session(), size, until)
+}
+
+fn ask_opening_wallpaper(
+    connection: impl Future<Output = zbus::Result<zbus::Connection>> + Send + 'static,
+    size: Pixels,
+    until: Instant,
+) -> Option<Vec<u8>> {
+    in_time(until, move || {
+        let file =
+            futures_executor::block_on(async { active_wallpaper(&connection.await?, size).await });
+        file.map_err(|err| err.to_string())
+            .and_then(|file| ground::whole(&file, size).map_err(|err| err.to_string()))
+            .inspect_err(|err| debug!(err, "no wallpaper to open on"))
+            .ok()
+    })
+}
+
+/// What `ask` answers by then, on a thread of its own.
+pub fn in_time<T: Send + 'static>(
+    until: Instant,
+    ask: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let named = std::thread::Builder::new().name("wallpaper".into());
+    let asked = named.spawn(move || {
+        let _ = tx.send(ask());
+    });
+    asked.ok()?;
+    rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+        .ok()
+        .flatten()
+}
+
+async fn active_wallpaper(conn: &zbus::Connection, size: Pixels) -> zbus::Result<std::fs::File> {
+    let reply = conn
+        .call_method(Some(DEST), PATH, Some(DEST), "Active", &())
+        .await?;
+    wallpaper(conn, &reply.body().deserialize::<String>()?, size).await
+}
+
+/// A registry from before it kept pictures, rather than one without this picture.
+fn is_unsupported(err: &zbus::Error) -> bool {
+    matches!(err, zbus::Error::MethodError(name, ..)
+        if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod")
+}
+
+/// Whether `message` says that the registry lost its name. Asking the next one
+/// anything starts it, so it is never seen to be absent.
+fn is_departure(message: &zbus::Message) -> bool {
+    message.header().member().map(|member| member.as_str()) == Some("NameOwnerChanged")
+        && (message.body().deserialize::<(String, String, String)>())
+            .is_ok_and(|(_, before, _)| !before.is_empty())
+}
+
+async fn watch(tx: calloop::channel::Sender<Event>) -> zbus::Result<()> {
+    let conn = zbus::Connection::session().await?;
+    let conn = CONNECTION.get_or_init(|| conn).clone();
 
     // Subscribe before the first read. Watching the name is what stops the
     // start order from mattering — the registry and the compositor come up
     // together — and picks the registry up again when it restarts.
     let mut events = futures_util::stream::select_all([
-        zbus::MessageStream::for_match_rule(from_registry("ActiveChanged")?, &conn, None).await?,
-        zbus::MessageStream::for_match_rule(from_registry("ListChanged")?, &conn, None).await?,
+        // One stream for all of them: a wallpaper that changed is told of right
+        // before the switch to it, and two streams would lose that order.
+        zbus::MessageStream::for_match_rule(
+            zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender(DEST)?
+                .interface(DEST)?
+                .build(),
+            &conn,
+            None,
+        )
+        .await?,
         zbus::MessageStream::for_match_rule(
             zbus::MatchRule::builder()
                 .msg_type(zbus::message::Type::Signal)
@@ -118,19 +303,34 @@ async fn watch(tx: calloop::channel::Sender<Registry>) -> zbus::Result<()> {
         .await?,
     ]);
 
-    let _ = tx.send(read(&conn).await);
+    let _ = tx.send(Event::Registry(read(&conn).await));
 
     use futures_util::stream::StreamExt;
     // ActiveChanged carries only an id; ListChanged carries accent updates.
-    while events.next().await.is_some() {
-        if tx.send(read(&conn).await).is_err() {
+    while let Some(event) = events.next().await {
+        let Ok(message) = event else { continue };
+        if is_departure(&message) && tx.send(Event::RegistryLeft).is_err() {
+            break;
+        }
+        let header = message.header();
+        let event = match header.member().map(|member| member.as_str()) {
+            Some("WallpaperChanged") => match message.body().deserialize() {
+                Ok(id) => Event::WallpaperChanged(id),
+                Err(_) => continue,
+            },
+            Some("ActiveChanged" | "ListChanged" | "NameOwnerChanged") => {
+                Event::Registry(read(&conn).await)
+            }
+            _ => continue,
+        };
+        if tx.send(event).is_err() {
             break;
         }
     }
 
     // The streams end only with the connection. Say so rather than keep hiding
     // clients for a registry we can no longer hear.
-    let _ = tx.send(Registry::Absent);
+    let _ = tx.send(Event::Registry(Registry::Absent));
     Ok(())
 }
 
@@ -246,7 +446,108 @@ pub fn cycle(delta: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_accent;
+    use super::{ask_opening_wallpaper, is_departure, is_unsupported, parse_accent};
+    use std::time::{Duration, Instant};
+
+    /// How long it takes to answer.
+    struct Desk(Duration);
+
+    #[zbus::interface(name = "inc.kora.Workspaces1")]
+    impl Desk {
+        fn active(&self) -> String {
+            "home".into()
+        }
+
+        fn wallpaper(
+            &self,
+            workspace: &str,
+            width: u32,
+            height: u32,
+        ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+            std::thread::sleep(self.0);
+            if workspace != "home" {
+                return Err(zbus::fdo::Error::Failed("another workspace".into()));
+            }
+            let path = std::env::temp_dir().join(format!("wallpaper-{}", std::process::id()));
+            std::fs::write(&path, [7u8; 4].repeat((width * height) as usize)).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            Ok(std::os::fd::OwnedFd::from(file).into())
+        }
+    }
+
+    #[test]
+    fn a_session_opens_on_its_wallpaper_or_goes_on_without_a_late_registry() {
+        let Some(bus) = crate::dbus::private_bus::PrivateBus::start() else {
+            eprintln!("no dbus-daemon; skipping");
+            return;
+        };
+        let ask = |size, wait: Duration| {
+            let address = bus.address.clone();
+            let connection = async move {
+                let bus = zbus::connection::Builder::address(address.as_str())?;
+                bus.build().await
+            };
+            let begun = Instant::now();
+            let picture = ask_opening_wallpaper(connection, size, begun + wait);
+            (picture, begun.elapsed())
+        };
+        let long = Duration::from_secs(20);
+        // None there: known at once, not waited for.
+        let (picture, took) = ask((8, 4), long);
+        assert!(picture.is_none() && took < long / 2);
+
+        let registry = zbus::block_on(bus.connect());
+        let serve = |desk| {
+            zbus::block_on(async {
+                let server = registry.object_server();
+                let _ = server.remove::<Desk, _>(super::PATH).await;
+                server.at(super::PATH, desk).await.unwrap();
+                registry.request_name(super::DEST).await.unwrap();
+            });
+        };
+        serve(Desk(Duration::ZERO));
+        assert_eq!(ask((8, 4), long).0.unwrap(), [7; 8 * 4 * 4]);
+        assert!(ask((0, 0), long).0.is_none());
+        // Late: the first frame waits for its time and no more, and the next one not at all.
+        serve(Desk(Duration::from_secs(5)));
+        let (picture, took) = ask((8, 4), Duration::from_millis(100));
+        assert!(picture.is_none() && took >= Duration::from_millis(100));
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        assert!(ask((8, 4), Duration::ZERO).0.is_none());
+    }
+
+    #[test]
+    fn every_registry_that_goes_is_noticed_even_if_the_next_is_there_already() {
+        let owner = |before: &str, after: &str| {
+            let bus = "org.freedesktop.DBus";
+            zbus::Message::signal("/org/freedesktop/DBus", bus, "NameOwnerChanged")
+                .unwrap()
+                .build(&(super::DEST, before, after))
+                .unwrap()
+        };
+        assert!(is_departure(&owner(":1.5", "")));
+        assert!(is_departure(&owner(":1.5", ":1.9")));
+        // What the first one is asked meanwhile must not be asked twice.
+        assert!(!is_departure(&owner("", ":1.5")));
+    }
+
+    #[test]
+    fn a_registry_without_pictures_is_told_from_one_without_this_picture() {
+        let call = zbus::Message::method_call(super::PATH, "Wallpaper")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let error = |name: &str| {
+            let reply = zbus::Message::error(&call.header(), name).unwrap();
+            zbus::Error::from(reply.build(&"no").unwrap())
+        };
+        assert!(is_unsupported(&error(
+            "org.freedesktop.DBus.Error.UnknownMethod"
+        )));
+        assert!(!is_unsupported(&error("org.freedesktop.DBus.Error.Failed")));
+        assert!(!is_unsupported(&zbus::Error::InvalidReply));
+    }
 
     #[test]
     fn a_registry_accent_becomes_an_rgb_triple() {

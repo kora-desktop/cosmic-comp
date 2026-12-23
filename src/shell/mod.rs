@@ -86,7 +86,8 @@ use crate::{
     utils::{prelude::*, process::workspaces_enabled, quirks::WORKSPACE_OVERVIEW_NAMESPACE},
     wayland::{
         handlers::{
-            toplevel_management::minimize_rectangle, xdg_activation::ActivationContext,
+            toplevel_management::minimize_rectangle,
+            xdg_activation::{ActivationContext, asked_from_shell},
             xdg_shell::popup::get_popup_toplevel,
         },
         protocols::{
@@ -108,6 +109,7 @@ pub mod focus;
 pub mod game_group;
 pub mod game_sessions;
 pub mod grabs;
+pub mod ground;
 pub mod layer_cover;
 pub mod layer_open;
 pub mod layer_resize_anim;
@@ -557,6 +559,8 @@ pub struct GameMode {
     /// workspace and switching between apps is a workspace switch, so nothing is
     /// minimized; this only records where "normal desktop" was.
     pub home_workspace: Option<WorkspaceHandle>,
+    /// The desktop its screen showed when the game last came on it.
+    pub came_from: Option<WorkspaceHandle>,
     /// Set when entry was requested but no window carrying that app id was mapped
     /// yet; resolved by `try_resolve_pending_game_mode` (the refresh tick and the
     /// `STEAM_GAME` property hook) once a matching window appears.
@@ -830,6 +834,8 @@ pub struct Shell {
     lock_fade_in: Option<Instant>,
     lock_fade_in_started: bool,
     pub logout_hold: bool,
+    /// What a desktop stands on until its own wallpaper is up.
+    pub grounds: ground::Grounds,
     /// Start of the fade to black for a pending reboot/poweroff. The exit freeze then
     /// latches that black plate instead of the user's desktop. `None` for a logout,
     /// which keeps the live frame so the greeter can cross-fade from it.
@@ -3982,6 +3988,11 @@ impl Shell {
         }
     }
 
+    /// Every desktop, those of workspaces off screen included.
+    pub fn every_space(&self) -> impl Iterator<Item = &Workspace> {
+        self.realms.values().flat_map(|realm| realm.spaces())
+    }
+
     pub fn workspaces(&self) -> &Workspaces {
         self.realms
             .get(&self.active_realm)
@@ -4505,6 +4516,15 @@ impl Shell {
             return RealmArrival::default();
         }
         self.ensure_realm(id, workspace_state);
+        if animation.is_some() {
+            for screen in self.screens() {
+                // A stream output stays in its own realm.
+                if screen.realm == self.active_realm {
+                    self.grounds
+                        .leave(&screen.output, &screen.realm, screen.own);
+                }
+            }
+        }
 
         let previous = std::mem::replace(&mut self.active_realm, id.to_string());
         self.realm_transition = animation.map(|animation| {
@@ -4556,6 +4576,7 @@ impl Shell {
         }
         self.carry_machine_windows(&previous, workspace_state, evlh);
         self.rearrange_sandboxed_zones(&previous);
+        self.tend_grounds(true);
         tracing::info!(from = previous, to = id, "realm switched");
         RealmArrival {
             window: self.realm_activation.switched(id),
@@ -5222,6 +5243,7 @@ impl Shell {
             lock_fade_in: None,
             lock_fade_in_started: false,
             logout_hold: false,
+            grounds: ground::Grounds::default(),
             shutdown_fade: None,
             handoff_holds: 0,
             handoff_hold_seen: false,
@@ -5278,6 +5300,7 @@ impl Shell {
         workspace_delta: WorkspaceDelta,
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
     ) -> Result<Point<i32, Global>, InvalidWorkspaceIndex> {
+        let left = self.active_space(output).map(|ws| ws.handle);
         let result = match &mut Shell::realm_mut(&mut self.realms, &self.active_realm).mode {
             WorkspaceMode::OutputBound => {
                 if let Some(set) = Shell::realm_mut(&mut self.realms, &self.active_realm)
@@ -5309,6 +5332,16 @@ impl Shell {
                 Ok(output_geo.loc + Point::from((output_geo.size.w / 2, output_geo.size.h / 2)))
             }
         };
+
+        let shown = self.active_space(output).map(|ws| ws.handle);
+        if left != shown {
+            let parked = self.game_sessions.parked.iter_mut();
+            for game in std::iter::once(&mut self.game_mode).chain(parked.map(|p| &mut p.mode)) {
+                if game.active && game.workspace.is_some() && game.workspace == shown {
+                    game.came_from = left;
+                }
+            }
+        }
 
         // Re-evaluate auto-hide state after workspace switch — the new
         // workspace may or may not have maximized/fullscreen windows.
@@ -7088,6 +7121,9 @@ impl Shell {
         if self.realm_transition_active() || self.arrival_cue().is_some() {
             return true;
         }
+        if self.grounds.is_animating() {
+            return true;
+        }
         let workspace_sets = self.workspaces().sets.values().any(|set| {
             set.previously_active
                 .as_ref()
@@ -7288,6 +7324,9 @@ impl Shell {
         // `output` resolves only once the surface is MAPPED. An unmapped
         // (startup) registration can't read desktop state.
         let mapped = output.is_some();
+        let holder = output
+            .as_ref()
+            .and_then(|output| self.fullscreen_screen_holder(output));
         let should_hide = match output {
             Some(output) => mode.should_hide(
                 self.output_has_maximized_or_fullscreen(&output),
@@ -7313,6 +7352,7 @@ impl Shell {
                 self.auto_hide_surface_margin_rect(surface, edge),
             )
         });
+        entry.screen_holder = auto_hide::ScreenHolder::new(holder);
         if entry
             .visibility
             .arm(should_hide, mapped, entry.cursor_over, self.theme.motion)
@@ -7537,6 +7577,18 @@ impl Shell {
         fullscreen_holds_screen(workspace, seat, output, game_mode_exclusive)
     }
 
+    /// The fullscreen window holding the screen on `output`, by its surface.
+    fn fullscreen_screen_holder(&self, output: &Output) -> Option<Option<ObjectId>> {
+        if !self.output_has_focused_fullscreen(output) {
+            return None;
+        }
+        let fullscreen = self
+            .active_space(output)
+            .zip(self.seats.last_active_checked())
+            .and_then(|(workspace, seat)| workspace.get_fullscreen(seat));
+        Some(fullscreen.and_then(|f| f.surface.wl_surface().map(|surface| surface.id())))
+    }
+
     /// Check whether any toplevel on an output is maximized or fullscreen.
     pub fn output_has_maximized_or_fullscreen(&self, output: &Output) -> bool {
         if let Some(workspace) = self.active_space(output) {
@@ -7666,6 +7718,9 @@ impl Shell {
         let has_fullscreen = self.output_has_focused_fullscreen(output);
         let has_windows = self.output_has_visible_windows(output);
         let output_id = output.name();
+        let holder = self.fullscreen_screen_holder(output);
+        let dragging =
+            (self.seats.last_active_checked()).is_some_and(|seat| get_dnd_icon(seat).is_some());
 
         // Find which auto-hide surfaces belong to this output.
         // Use ObjectId for comparison (globally unique across clients).
@@ -7699,6 +7754,19 @@ impl Shell {
 
         for surface in &mut self.auto_hide_surfaces {
             if !matching_object_ids.contains(&surface.surface.id()) {
+                continue;
+            }
+
+            if surface.screen_holder.taken_by(holder.clone(), dragging)
+                && surface.mode.should_hide(has_max, has_fullscreen)
+            {
+                surface.touch_held = false;
+                surface.visibility.make_way(self.theme.motion);
+                tracing::debug!(
+                    surface_id = surface.surface_id,
+                    output = %output_id,
+                    "auto_hide: made way for a fullscreen window"
+                );
                 continue;
             }
 
@@ -9446,6 +9514,11 @@ impl Shell {
             let map = layer_map_for_output(output);
             map.layers()
                 .filter(|layer| layer.layer() == Layer::Background)
+                // A surface with nothing on it yet covers nothing.
+                .filter(|layer| {
+                    !self.layer_realms.contains_key(&layer.wl_surface().id())
+                        || self.is_wallpaper_up(layer)
+                })
                 .map(|layer| {
                     let id = layer.wl_surface().id();
                     let ground = self.layer_realms.get(&id).map(String::as_str);
@@ -9454,6 +9527,36 @@ impl Shell {
                 .collect::<Vec<_>>()
         };
         crate::workspace_tag::covered_machine_grounds(grounds, realm)
+    }
+
+    /// The workspace a layer surface belongs to; none for the machine plane's.
+    pub fn layer_realm(&self, surface_id: &ObjectId) -> Option<&str> {
+        self.layer_realms.get(surface_id).map(String::as_str)
+    }
+
+    /// The machine plane's own wallpapers on `output`.
+    pub fn machine_wallpapers(&self, output: &Output) -> Vec<ObjectId> {
+        self.wallpapers_of(output, None)
+    }
+
+    fn wallpapers_of(&self, output: &Output, realm: Option<&str>) -> Vec<ObjectId> {
+        layer_map_for_output(output)
+            .layers()
+            .filter(|layer| layer.layer() == Layer::Background)
+            .map(|layer| layer.wl_surface().id())
+            .filter(|id| self.layer_realms.get(id).map(String::as_str) == realm)
+            .collect()
+    }
+
+    /// The wallpaper surfaces a ground still shows below its pictures.
+    pub fn wallpapers_behind(
+        &self,
+        output: &Output,
+        ground: &ground::View,
+    ) -> std::collections::HashSet<ObjectId> {
+        (ground.behind.iter())
+            .flat_map(|realm| self.wallpapers_of(output, realm.as_deref()))
+            .collect()
     }
 
     /// The id of the realm a desktop belongs to.
@@ -9810,16 +9913,131 @@ impl Shell {
         layer_map_for_output(output)
             .layers()
             .filter(|l| l.layer() == Layer::Background)
-            .any(|l| {
-                let id = l.wl_surface().id();
-                !self.pending_layer_fade_in.contains_key(&id)
-                    && !self.pending_layer_opens.contains_key(&id)
-                    && !self.layer_fade_in.contains_key(&id)
-                    && !self
-                        .layer_opens
-                        .iter()
-                        .any(|o| o.surface_id == id && o.is_animating())
+            .filter(|l| !self.is_layer_off_realm(&l.wl_surface().id()))
+            .any(|l| self.is_wallpaper_up(l))
+    }
+
+    /// Whether this Background layer has a picture and is done fading in.
+    fn is_wallpaper_up(&self, layer: &LayerSurface) -> bool {
+        let id = layer.wl_surface().id();
+        !self.pending_layer_fade_in.contains_key(&id)
+            && !self.pending_layer_opens.contains_key(&id)
+            && !self.layer_fade_in.contains_key(&id)
+            && !self
+                .layer_opens
+                .iter()
+                .any(|o| o.surface_id == id && o.is_animating())
+            && smithay::backend::renderer::utils::with_renderer_surface_state(
+                layer.wl_surface(),
+                |state| state.buffer().is_some(),
+            )
+            .unwrap_or(false)
+    }
+
+    /// `output` under `realm`'s desktop, as a ground sees it.
+    fn screen(&self, output: &Output, realm: &str) -> ground::Screen {
+        let own = layer_map_for_output(output)
+            .layers()
+            .filter(|l| l.layer() == Layer::Background)
+            .filter(|l| (self.layer_realms.get(&l.wl_surface().id())).is_some_and(|of| of == realm))
+            .any(|l| self.is_wallpaper_up(l));
+        ground::Screen {
+            output: output.clone(),
+            realm: realm.to_string(),
+            size: ground::pixels(output),
+            own,
+        }
+    }
+
+    /// Every output with the realm it shows.
+    fn screens(&self) -> Vec<ground::Screen> {
+        self.outputs()
+            .map(|output| {
+                let realm = self.stream_realm(output).unwrap_or(&self.active_realm);
+                self.screen(output, realm)
             })
+            .collect()
+    }
+
+    /// Bring what stands in for a wallpaper up to date; the outputs to redraw.
+    /// `cut` where the whole desktop changes at once and nothing should fade.
+    pub fn tend_grounds(&mut self, cut: bool) -> Vec<Output> {
+        let screens = self.screens();
+        self.grounds.tend(&screens, cut, Instant::now())
+    }
+
+    /// Whether a switch to `realm` waits for its wallpaper to be read.
+    pub fn expect_ground(&mut self, realm: &str) -> bool {
+        if self.active_realm == realm {
+            return self.grounds.expect(realm, &[]);
+        }
+        let outputs = self.outputs().cloned().collect::<Vec<_>>();
+        let bare = (outputs.iter())
+            .filter(|output| self.stream_realm(output).is_none())
+            .map(|output| self.screen(output, realm))
+            .filter(|screen| !screen.own)
+            .map(|screen| screen.size)
+            .collect::<Vec<_>>();
+        self.grounds.expect(realm, &bare)
+    }
+
+    /// What stands under `realm`'s desktop in a picture of it on `output`.
+    pub fn ground_view(&self, output: &Output, realm: &str) -> ground::View {
+        let shown = self.stream_realm(output).unwrap_or(&self.active_realm);
+        self.grounds
+            .view(&self.screen(output, realm), shown, Instant::now())
+    }
+
+    /// Whose wallpaper `surface` is, where that is on screen: what
+    /// [`Self::wallpaper_lost`] needs once the surface is gone.
+    pub fn wallpaper_in_view(&self, surface: &ObjectId) -> Vec<ground::Screen> {
+        let Some(realm) = self.layer_realms.get(surface) else {
+            return Vec::new();
+        };
+        let shows = |output: &&Output| {
+            layer_map_for_output(output).layers().any(|l| {
+                l.wl_surface().id() == *surface
+                    && l.layer() == Layer::Background
+                    && self.is_wallpaper_up(l)
+            })
+        };
+        self.outputs()
+            .filter(shows)
+            .filter(|output| {
+                let shown = self.stream_realm(output).unwrap_or(&self.active_realm);
+                shown == realm
+                    || self.ground_view(output, shown).behind.as_ref() == Some(&Some(realm.clone()))
+            })
+            .map(|output| self.screen(output, realm))
+            .collect()
+    }
+
+    /// A wallpaper in view is gone; its picture stays until the next is up.
+    pub fn wallpaper_lost(&mut self, screens: &[ground::Screen]) {
+        for screen in screens {
+            self.grounds
+                .surface_lost(&screen.output, &screen.realm, screen.size);
+        }
+        if !screens.is_empty() {
+            self.tend_grounds(false);
+        }
+    }
+
+    /// Whether the desktop on `output` has a wallpaper without a gap: its own,
+    /// or a picture standing in.
+    pub fn has_wallpaper(&self, output: &Output) -> bool {
+        let realm = self.stream_realm(output).unwrap_or(&self.active_realm);
+        self.screen(output, realm).own || self.grounds.covers(output)
+    }
+
+    /// Whether the session should stay behind the last one's frame: the
+    /// wallpaper of the workspace it opens on is on its way.
+    pub fn awaiting_ground(&self, output: &Output) -> bool {
+        let realm = self.stream_realm(output).unwrap_or(&self.active_realm);
+        let screen = self.screen(output, realm);
+        !screen.own
+            && !self.grounds.stands(output, realm)
+            && self.grounds.may_come(realm, screen.size, Instant::now())
     }
 
     /// Per-bucket counts of what `layer_fade_in_active` is waiting on. Diagnostic
@@ -10938,11 +11156,35 @@ impl Shell {
             })
             .flatten();
         // The launcher coming back while a game is up maps beside it.
-        let launcher_beside_game = self
-            .game_mode
-            .output
-            .as_ref()
-            .and_then(|output| self.launcher_desktop_beside_game(&window, output));
+        let beside_game = self.game_mode.output.clone().and_then(|output| {
+            Some((self.launcher_desktop_beside_game(&window, &output)?, output))
+        });
+        // Only the person brings it over a game: a game or a background start does not.
+        let asked_on = match pending_activation {
+            Some(ActivationContext::Workspace(handle))
+                if window
+                    .wl_surface()
+                    .is_some_and(|surface| asked_from_shell(&surface)) =>
+            {
+                self.workspaces().output_holding(&handle).cloned()
+            }
+            _ => None,
+        };
+        let launcher_place = beside_game
+            .map(|(desktop, output)| launcher_place(asked_on.as_ref(), &output, desktop));
+        if let Some(LauncherPlace::InFront(desktop)) = launcher_place
+            && let Some(output) = self.game_mode.output.clone()
+            && let Some(idx) = self.workspaces().idx_for_handle(&output, &desktop)
+            && let Err(err) = self.activate(
+                &output,
+                idx,
+                WorkspaceDelta::new_shortcut(),
+                &mut workspace_state.update(),
+            )
+        {
+            tracing::warn!(?err, "failed to show the launcher's desktop");
+        }
+        let launcher_beside_game = launcher_place.and_then(LauncherPlace::desktop);
         let workspace_handle = launcher_desktop
             .or(launcher_beside_game)
             .or(workspace_handle);
@@ -14544,6 +14786,13 @@ impl Shell {
             indicator.set_theme(theme.clone());
         }
 
+        for output in self.outputs() {
+            overview::set_theme(output, &theme);
+        }
+        for seat in self.seats.iter() {
+            grabs::set_open_menu_theme(seat, &theme);
+        }
+
         // Update zoom UI elements on all outputs
         if self.zoom_state.is_some() {
             for output in self.outputs().cloned().collect::<Vec<_>>() {
@@ -15008,6 +15257,66 @@ fn launcher_key_is_game_modes<'a>(
         running = true;
     }
     running && launcher_shown
+}
+
+/// Where a launcher opening while a game has a desktop goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LauncherPlace {
+    /// Beside the game, brought on screen: the person asked for it there.
+    InFront(WorkspaceHandle),
+    /// Beside the game, off screen until asked for.
+    Waiting(WorkspaceHandle),
+    /// On the other screen it was asked for on, as any window; the game stays.
+    OtherScreen,
+}
+
+impl LauncherPlace {
+    /// The desktop beside the game it takes.
+    fn desktop(self) -> Option<WorkspaceHandle> {
+        match self {
+            Self::InFront(desktop) | Self::Waiting(desktop) => Some(desktop),
+            Self::OtherScreen => None,
+        }
+    }
+}
+
+/// `asked_on` is the screen a click asked for the launcher on, `beside` the free desktop next
+/// to the game on `game_output`.
+fn launcher_place(
+    asked_on: Option<&Output>,
+    game_output: &Output,
+    beside: WorkspaceHandle,
+) -> LauncherPlace {
+    match asked_on {
+        Some(output) if output == game_output => LauncherPlace::InFront(beside),
+        Some(_) => LauncherPlace::OtherScreen,
+        None => LauncherPlace::Waiting(beside),
+    }
+}
+
+/// Which of its screen's `desktops`, each with whether it is empty, comes after a game that
+/// ended: none when the screen no longer showed the game, else the one the game was started
+/// from, the one the person last came to it from, or the first. Another screen's desktop is
+/// never picked, so that screen stays as it is.
+pub fn desktop_after_game(
+    game_shown: bool,
+    desktops: &[(WorkspaceHandle, bool)],
+    started_from: Option<WorkspaceHandle>,
+    came_from: Option<WorkspaceHandle>,
+) -> Option<usize> {
+    if !game_shown || desktops.is_empty() {
+        return None;
+    }
+    let candidates = [started_from, came_from];
+    // One left empty has nothing to go back to while the other still holds windows.
+    let find = |empty_too: bool| {
+        candidates.iter().flatten().find_map(|wanted| {
+            desktops
+                .iter()
+                .position(|(desktop, empty)| desktop == wanted && (empty_too || !empty))
+        })
+    };
+    Some(find(false).or_else(|| find(true)).unwrap_or(0))
 }
 
 #[cfg(test)]

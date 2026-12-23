@@ -504,11 +504,57 @@ pub struct GameModeShared {
 
     /// Every game session, for `Games`.
     pub games: Vec<GameSessionRow>,
+    /// Every launcher window that is not minimized, for `Launchers`.
+    pub launchers: Vec<LauncherRow>,
 }
 
 /// A `Games` entry: session id, workspace ("" for none), app id, output name, whether its
 /// output shows it, and whether it is the focused one the other properties describe.
 pub type GameSessionRow = (u32, String, u32, String, bool, bool);
+
+/// A `Launchers` entry: workspace ("" for none), output name, and whether that output shows
+/// the desktop the window is on.
+pub type LauncherRow = (String, String, bool);
+
+fn launcher_rows(shell: &Shell) -> Vec<LauncherRow> {
+    let mut rows = Vec::new();
+    for space in shell.every_space() {
+        let fullscreen = space.get_fullscreen_surfaces().map(|f| f.surface.clone());
+        let windows =
+            (space.mapped()).flat_map(|mapped| mapped.windows().map(|(window, _)| window));
+        for window in fullscreen.chain(windows) {
+            let allowed = || {
+                let client = window.wl_surface().and_then(|surface| surface.client());
+                client.is_some_and(|client| client_may_be_launcher(&client))
+            };
+            if is_launcher_window(&window) && allowed() {
+                let on = shell.active_space(space.output()).map(|ws| ws.handle);
+                rows.push(launcher_row(
+                    shell.client_workspace(&window),
+                    space.output().name(),
+                    space.handle,
+                    on,
+                ));
+            }
+        }
+    }
+    // A new stacking order alone is no change to announce.
+    rows.sort();
+    rows
+}
+
+fn launcher_row<H: PartialEq>(
+    workspace: Option<String>,
+    output: String,
+    desktop: H,
+    on_output: Option<H>,
+) -> LauncherRow {
+    (
+        workspace.unwrap_or_default(),
+        output,
+        on_output == Some(desktop),
+    )
+}
 
 fn game_session_rows(shell: &Shell) -> Vec<GameSessionRow> {
     let row = |mode: &GameMode, focused: bool| {
@@ -1171,6 +1217,23 @@ impl GameModeBridge {
         });
     }
 
+    /// `Launchers` changed.
+    pub fn notify_launchers_changed(&self) {
+        let Some(conn) = self.conn.get().cloned() else {
+            return;
+        };
+        self.spawn(async move {
+            if let Ok(iref) = conn
+                .object_server()
+                .interface::<_, GameModeInterface>(OBJECT_PATH)
+                .await
+            {
+                let e = iref.signal_emitter().clone();
+                let _ = iref.get().await.launchers_changed(&e).await;
+            }
+        });
+    }
+
     /// Property changes for the tunables (fps limit / tearing / vrr / scaling).
     pub fn notify_tunables_changed(&self) {
         let Some(conn) = self.conn.get().cloned() else {
@@ -1260,6 +1323,13 @@ impl GameModeInterface {
     #[zbus(property)]
     async fn games(&self) -> Vec<GameSessionRow> {
         self.io.with_shared(|s| s.games.clone())
+    }
+
+    /// Every launcher window that is not minimized: (workspace, output, whether that output
+    /// shows its desktop). The launcher has no session in `Games`.
+    #[zbus(property)]
+    async fn launchers(&self) -> Vec<LauncherRow> {
+        self.io.with_shared(|s| s.launchers.clone())
     }
 
     /// Register a launch root without depending on the client's window protocol or PID namespace.
@@ -2127,6 +2197,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|output| shell.game_session_shown(&shell.game_mode, output));
         let games = game_session_rows(&shell);
+        let launchers = launcher_rows(&shell);
         let shown_app_id = shell
             .game_mode
             .input_grab
@@ -2168,7 +2239,7 @@ impl State {
         // HDR has no output pipeline yet, so it is never supported.
         let hdr_supported = false;
 
-        let (state_changed, focus_changed, caps_changed, games_changed) = {
+        let (state_changed, focus_changed, caps_changed, games_changed, launchers_changed) = {
             let mut s = bridge.shared().lock().unwrap();
             let state_changed = s.active != active || s.active_app_id != active_app_id;
             let focus_changed = s.focused_app_id != focused_app_id
@@ -2194,8 +2265,16 @@ impl State {
             s.tearing_supported = tearing_supported;
             let games_changed = s.games != games;
             s.games = games;
+            let launchers_changed = s.launchers != launchers;
+            s.launchers = launchers;
 
-            (state_changed, focus_changed, caps_changed, games_changed)
+            (
+                state_changed,
+                focus_changed,
+                caps_changed,
+                games_changed,
+                launchers_changed,
+            )
         };
 
         if state_changed {
@@ -2209,6 +2288,9 @@ impl State {
         }
         if games_changed {
             bridge.notify_games_changed();
+        }
+        if launchers_changed {
+            bridge.notify_launchers_changed();
         }
     }
 
@@ -3029,6 +3111,7 @@ impl State {
                 game_surface: Some(game),
                 output: Some(output),
                 home_workspace,
+                came_from: shell.game_mode.came_from,
                 pending_app_id: None,
                 overlay_asserted: prev_overlay_asserted,
                 overlay_blocking: prev_overlay_blocking,
@@ -3119,6 +3202,10 @@ impl State {
             return;
         }
 
+        // Read before the game's window leaves its desktop.
+        let game_shown = (shell.game_mode.output.as_ref())
+            .is_some_and(|output| shell.game_session_shown(&shell.game_mode, output));
+
         // Quick access belongs to the session, so it closes with it.
         for window in &session_quick_access(&shell) {
             window.close();
@@ -3138,25 +3225,21 @@ impl State {
             let _ = shell.unfullscreen_request(game, &loop_handle);
         }
 
-        // Slide back to the desktop workspace game mode was entered from. That
-        // workspace may have been auto-reaped once the app moved off it and it
-        // emptied, so fall back to the first workspace on the game's output —
-        // exit must never strand us on the game-mode workspace.
-        let target = game_mode
-            .home_workspace
-            .and_then(|home| {
-                shell
-                    .workspaces()
-                    .space_for_handle(&home)
-                    .map(|w| w.output().clone())
-                    .and_then(|output| {
-                        shell
-                            .workspaces()
-                            .idx_for_handle(&output, &home)
-                            .map(|idx| (output, idx))
-                    })
-            })
-            .or_else(|| game_mode.output.clone().map(|output| (output, 0)));
+        // Exit must never strand anyone on the game's desktop, which goes with the game.
+        let target = game_mode.output.clone().and_then(|output| {
+            let desktops: Vec<_> = shell
+                .workspaces()
+                .spaces_for_output(&output)
+                .map(|desktop| (desktop.handle, desktop.is_empty()))
+                .collect();
+            let idx = crate::shell::desktop_after_game(
+                game_shown,
+                &desktops,
+                game_mode.home_workspace,
+                game_mode.came_from,
+            )?;
+            Some((output, idx))
+        });
         if let Some((output, idx)) = target {
             let dbg_target_output = output.name();
             let _ = shell.activate(
@@ -3176,6 +3259,8 @@ impl State {
                 target_idx = idx,
                 "exited game mode: returned to desktop/launcher workspace"
             );
+        } else if !game_shown {
+            info!(target: GAMING_TARGET, game_app_id = ?dbg_game_app_id, "exited game mode: its screen already shows another desktop");
         } else {
             drop(shell);
             warn!(
@@ -4197,6 +4282,23 @@ mod tests {
     }
 
     #[test]
+    fn a_launcher_is_shown_while_its_output_shows_its_desktop() {
+        let row = |workspace: Option<&str>, on_output| {
+            launcher_row(workspace.map(Into::into), "eDP-1".into(), 1, on_output)
+        };
+        assert_eq!(
+            row(Some("w1"), Some(1)),
+            ("w1".into(), "eDP-1".into(), true)
+        );
+        assert_eq!(
+            row(Some("w1"), Some(2)),
+            ("w1".into(), "eDP-1".into(), false)
+        );
+        assert_eq!(row(None, Some(1)), (String::new(), "eDP-1".into(), true));
+        assert_eq!(row(None, None), (String::new(), "eDP-1".into(), false));
+    }
+
+    #[test]
     fn another_apps_quick_access_window_is_not_drawn_over_the_game() {
         let (launcher, notes) = (1, 2);
         assert!(quick_access_from_launcher(
@@ -4656,6 +4758,7 @@ mod tests {
                 "StateChanged",
                 "FocusChanged",
                 "CapabilitiesChanged",
+                "<property name=\"Launchers\" type=\"a(ssb)\"",
             ] {
                 assert!(xml.contains(member), "interface missing `{member}`:\n{xml}");
             }

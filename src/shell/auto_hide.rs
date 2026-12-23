@@ -18,6 +18,7 @@
 use keyframe::{ease, functions::EaseInOutCubic};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::Weak;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 use std::time::{Duration, Instant};
@@ -290,6 +291,8 @@ pub enum AutoHideVisibility {
         start: Instant,
         from_factor: f32,
         duration: Duration,
+        /// Making way for a fullscreen window: the pointer cannot turn it around.
+        making_way: bool,
     },
     /// Fully hidden (factor = 1.0).
     Hidden,
@@ -312,6 +315,7 @@ impl AutoHideVisibility {
                 start,
                 from_factor,
                 duration,
+                ..
             } => {
                 let t = progress_clamped(*start, *duration);
                 let eased = ease(EaseInOutCubic, 0.0_f32, 1.0_f32, t);
@@ -345,6 +349,7 @@ impl AutoHideVisibility {
                         start: Instant::now(),
                         from_factor: 0.0,
                         duration: motion.panel_hide_travel(),
+                        making_way: false,
                     };
                 }
                 None
@@ -418,6 +423,7 @@ impl AutoHideVisibility {
                         start: Instant::now(),
                         from_factor: 0.0,
                         duration: motion.panel_hide_travel(),
+                        making_way: false,
                     };
                 }
             }
@@ -428,6 +434,7 @@ impl AutoHideVisibility {
                     start: Instant::now(),
                     from_factor: current,
                     duration: motion.panel_hide_travel(),
+                    making_way: false,
                 };
             }
             Self::HoverPending { .. } => {
@@ -455,6 +462,9 @@ impl AutoHideVisibility {
                     };
                 }
             }
+            Self::SlidingOut {
+                making_way: true, ..
+            } if with_delay => {}
             Self::SlidingOut { .. } => {
                 // Reverse from current position.
                 let current = self.factor();
@@ -479,6 +489,23 @@ impl AutoHideVisibility {
             self.force_show(motion);
         } else if !held {
             self.start_hide(false, motion);
+        }
+    }
+
+    /// A fullscreen window took the screen: leave at once, under a resting pointer too.
+    pub fn make_way(&mut self, motion: Motion) {
+        match self {
+            Self::Hidden => {}
+            Self::HoverPending { .. } => *self = Self::Hidden,
+            Self::SlidingOut { making_way, .. } => *making_way = true,
+            Self::Visible | Self::HidePending { .. } | Self::SlidingIn { .. } => {
+                *self = Self::SlidingOut {
+                    start: Instant::now(),
+                    from_factor: self.factor(),
+                    duration: motion.panel_hide_travel(),
+                    making_way: true,
+                };
+            }
         }
     }
 
@@ -532,6 +559,28 @@ impl AutoHideVisibility {
     }
 }
 
+/// The fullscreen window a surface last made way for.
+#[derive(Debug)]
+pub struct ScreenHolder<T>(Option<T>);
+
+impl<T: PartialEq> ScreenHolder<T> {
+    /// A surface registered while `holder` has the screen does not make way for it again.
+    pub fn new(holder: Option<T>) -> Self {
+        Self(holder)
+    }
+
+    /// Whether `holder` newly took the screen. A drag keeps the surface it may drop on,
+    /// and the next change asks again.
+    pub fn taken_by(&mut self, holder: Option<T>, dragging: bool) -> bool {
+        let taken = holder.is_some() && holder != self.0;
+        if taken && dragging {
+            return false;
+        }
+        self.0 = holder;
+        taken
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-surface auto-hide tracking
 // ---------------------------------------------------------------------------
@@ -552,6 +601,8 @@ pub struct AutoHideSurface {
     pub cursor_over: bool,
     /// Swiped in by touch: shown until a touch lands outside its client.
     pub touch_held: bool,
+    /// The window holding the screen, by its surface: a game may have none here.
+    pub screen_holder: ScreenHolder<Option<ObjectId>>,
 }
 
 impl AutoHideSurface {
@@ -564,6 +615,7 @@ impl AutoHideSurface {
             visibility: AutoHideVisibility::Visible,
             cursor_over: false,
             touch_held: false,
+            screen_holder: ScreenHolder::new(None),
         }
     }
 
@@ -952,6 +1004,89 @@ mod tests {
             requested.as_ref(),
             margin
         ));
+    }
+
+    /// An app opened from the bar goes fullscreen while the pointer still rests on the bar.
+    #[test]
+    fn a_new_fullscreen_window_sends_the_bar_away_under_the_pointer() {
+        let mut visibility = AutoHideVisibility::Visible;
+        visibility.make_way(m());
+        assert!(matches!(visibility, AutoHideVisibility::SlidingOut { .. }));
+        visibility.start_show(true, m());
+        assert!(
+            matches!(visibility, AutoHideVisibility::SlidingOut { .. }),
+            "the pointer catches the sliding bar and does not bring it back"
+        );
+        visibility.start_show(false, m());
+        assert!(
+            matches!(visibility, AutoHideVisibility::SlidingIn { .. }),
+            "a touch swipe does"
+        );
+    }
+
+    #[test]
+    fn the_edge_reveals_a_bar_that_made_way() {
+        let mut visibility = AutoHideVisibility::Visible;
+        visibility.make_way(m());
+        let reduced = Motion {
+            reduced: true,
+            ..m()
+        };
+        assert_eq!(visibility.update_with(reduced), Some(false));
+        visibility.start_show(true, m());
+        assert!(matches!(
+            visibility,
+            AutoHideVisibility::HoverPending { .. }
+        ));
+        visibility.make_way(m());
+        assert!(matches!(visibility, AutoHideVisibility::Hidden));
+    }
+
+    #[test]
+    fn making_way_ends_a_pending_hide_and_a_reveal() {
+        let mut pending = AutoHideVisibility::Visible;
+        pending.start_hide(true, m());
+        pending.make_way(m());
+        assert!(matches!(pending, AutoHideVisibility::SlidingOut { .. }));
+        let mut revealing = AutoHideVisibility::Hidden;
+        revealing.start_show(false, m());
+        revealing.make_way(m());
+        assert!(matches!(revealing, AutoHideVisibility::SlidingOut { .. }));
+    }
+
+    /// Only a window that newly takes the screen counts, so a bar revealed over it stays.
+    #[test]
+    fn a_bar_makes_way_once_per_fullscreen_window() {
+        let mut holder = ScreenHolder::new(None);
+        assert!(!holder.taken_by(None, false));
+        assert!(holder.taken_by(Some(1), false));
+        assert!(!holder.taken_by(Some(1), false), "still the same window");
+        assert!(
+            holder.taken_by(Some(2), false),
+            "another one came to the front"
+        );
+        assert!(!holder.taken_by(None, false), "it left the screen");
+        assert!(holder.taken_by(Some(2), false), "and came back");
+        assert!(
+            !ScreenHolder::new(Some(1)).taken_by(Some(1), false),
+            "registered over it"
+        );
+    }
+
+    /// A game grabs the pointer and may have no fullscreen window of its own here.
+    #[test]
+    fn a_game_takes_the_screen_without_a_window() {
+        let mut holder = ScreenHolder::new(None);
+        assert!(holder.taken_by(Some(None), false));
+        assert!(!holder.taken_by(Some(None), false));
+        assert!(holder.taken_by(Some(Some(1)), false));
+    }
+
+    #[test]
+    fn a_drag_keeps_the_bar_until_the_next_change() {
+        let mut holder = ScreenHolder::new(None);
+        assert!(!holder.taken_by(Some(1), true));
+        assert!(holder.taken_by(Some(1), false));
     }
 
     #[test]

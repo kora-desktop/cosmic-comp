@@ -3351,7 +3351,7 @@ impl State {
             element_filter,
             |stage| {
                 match stage {
-                    Stage::ZoomUI => {}
+                    Stage::ZoomUI | Stage::Ground { .. } => {}
                     // Answered above.
                     Stage::SessionLock(_) => return ControlFlow::Break(Ok(None)),
                     Stage::LayerPopup {
@@ -3584,6 +3584,7 @@ impl State {
             element_filter,
             |stage| {
                 match stage {
+                    Stage::Ground { .. } => {}
                     Stage::ZoomUI => {
                         if let Some(zoom_state) = shell.zoom_state()
                             && let Some((target, loc)) =
