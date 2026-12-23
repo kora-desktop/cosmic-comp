@@ -7702,8 +7702,7 @@ impl Shell {
         let has_windows = self.output_has_visible_windows(output);
         let output_id = output.name();
         let holder = self.fullscreen_screen_holder(output);
-        let dragging =
-            (self.seats.last_active_checked()).is_some_and(|seat| get_dnd_icon(seat).is_some());
+        let dragging = self.seats.iter().any(crate::input::dnd_hover::dragging);
 
         // Find which auto-hide surfaces belong to this output.
         // Use ObjectId for comparison (globally unique across clients).
