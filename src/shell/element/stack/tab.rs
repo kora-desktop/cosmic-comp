@@ -1,5 +1,6 @@
 use iced_core::{
     Background, Border, Color, Length, Point, Rectangle, Renderer as _, Shell, Size, Vector, event,
+    image::{self, Renderer as ImageRenderer},
     layout::{Layout, Limits, Node},
     mouse, overlay, renderer,
     svg::{self, Renderer as SvgRenderer},
@@ -14,7 +15,7 @@ use icetron_p::{
 };
 
 use crate::comp_theme::CompTheme;
-use crate::shell::element::header_bar::{BACKGROUND_TITLE_WEIGHT, FRONT_TITLE_WEIGHT};
+use crate::shell::element::header_bar::{AppIcon, BACKGROUND_TITLE_WEIGHT, FRONT_TITLE_WEIGHT};
 use crate::utils::iced::CompElement;
 
 pub trait TabMessage: Clone {
@@ -80,7 +81,7 @@ fn title_style(theme: &CompTheme, weight: u16) -> TextStyle {
 
 pub struct Tab<Message: TabMessage> {
     id: Id,
-    app_id: String,
+    icon: Option<AppIcon>,
     title: String,
     close_message: Option<Message>,
     press_message: Option<Message>,
@@ -89,10 +90,10 @@ pub struct Tab<Message: TabMessage> {
 }
 
 impl<Message: TabMessage + 'static> Tab<Message> {
-    pub fn new(title: impl Into<String>, app_id: impl Into<String>, id: Id) -> Self {
+    pub fn new(title: impl Into<String>, icon: Option<AppIcon>, id: Id) -> Self {
         Tab {
             id,
-            app_id: app_id.into(),
+            icon,
             title: title.into(),
             close_message: None,
             press_message: None,
@@ -136,7 +137,14 @@ impl<Message: TabMessage + 'static> Tab<Message> {
 
         TabInternal {
             id: self.id,
-            app_id: self.app_id,
+            icon: self.icon.map(|icon| match icon {
+                AppIcon::Svg { bytes, symbolic } => {
+                    let mut mark = svg::Svg::new(svg::Handle::from_memory(bytes));
+                    mark.color = symbolic.then_some(style.text_color);
+                    TabIcon::Vector(mark)
+                }
+                AppIcon::Image(handle) => TabIcon::Raster(handle),
+            }),
             title: self.title,
             idx,
             active: self.active,
@@ -148,20 +156,24 @@ impl<Message: TabMessage + 'static> Tab<Message> {
     }
 }
 
+/// An app's icon, ready to draw.
+enum TabIcon {
+    Vector(svg::Svg),
+    Raster(image::Handle),
+}
+
 /// Local widget state stored in the tree.
 struct TabState {
     /// Pre-measured title paragraph.
     paragraph: <iced_tiny_skia::Renderer as TextRenderer>::Paragraph,
     /// Hash of the title and its type to detect changes.
     content_hash: u64,
-    /// App icon SVG handle (resolved from XDG).
-    icon_handle: Option<iced_core::svg::Handle>,
     /// Close icon SVG handle.
     close_handle: iced_core::svg::Handle,
 }
 
 impl TabState {
-    fn new(title: &str, style: &TextStyle, app_id: &str) -> Self {
+    fn new(title: &str, style: &TextStyle) -> Self {
         let paragraph =
             <iced_tiny_skia::Renderer as TextRenderer>::Paragraph::with_text(iced_core::Text {
                 content: title,
@@ -178,8 +190,6 @@ impl TabState {
                 hint_factor: None,
             });
 
-        let icon_handle = crate::utils::xdg_icon::icon_handle(app_id);
-
         let close_handle =
             iced_core::svg::Handle::from_memory(icetron_p::icetron_themes::icons::X.bytes);
 
@@ -188,7 +198,6 @@ impl TabState {
         TabState {
             paragraph,
             content_hash,
-            icon_handle,
             close_handle,
         }
     }
@@ -207,7 +216,7 @@ impl TabState {
 /// No child elements - draws background, icon, text, and close button directly.
 pub(super) struct TabInternal<Message: TabMessage> {
     id: Id,
-    app_id: String,
+    icon: Option<TabIcon>,
     title: String,
     idx: usize,
     active: bool,
@@ -219,8 +228,12 @@ pub(super) struct TabInternal<Message: TabMessage> {
 
 impl<Message: TabMessage> TabInternal<Message> {
     /// The room a tab of this width leaves for its title, beside the icon and the close button.
-    fn title_width(&self, width: f32, has_icon: bool) -> f32 {
-        let icon = if has_icon { ICON_SIZE + ICON_GAP } else { 0.0 };
+    fn title_width(&self, width: f32) -> f32 {
+        let icon = if self.icon.is_some() {
+            ICON_SIZE + ICON_GAP
+        } else {
+            0.0
+        };
         let close = if width >= CLOSE_BREAKPOINT && self.close_message.is_some() {
             CLOSE_ICON_SIZE + ICON_GAP
         } else {
@@ -247,18 +260,14 @@ where
     }
 
     fn state(&self) -> iced_core::widget::tree::State {
-        iced_core::widget::tree::State::new(TabState::new(
-            &self.title,
-            &self.style.title,
-            &self.app_id,
-        ))
+        iced_core::widget::tree::State::new(TabState::new(&self.title, &self.style.title))
     }
 
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<TabState>();
         let hash = TabState::compute_hash(&self.title, &self.style.title);
         if state.content_hash != hash {
-            *state = TabState::new(&self.title, &self.style.title, &self.app_id);
+            *state = TabState::new(&self.title, &self.style.title);
         }
     }
 
@@ -293,10 +302,7 @@ where
             size.height.max(TAB_CONTENT_HEIGHT),
         );
         let state = tree.state.downcast_mut::<TabState>();
-        let room = Size::new(
-            self.title_width(size.width, state.icon_handle.is_some()),
-            TAB_CONTENT_HEIGHT,
-        );
+        let room = Size::new(self.title_width(size.width), TAB_CONTENT_HEIGHT);
         if state.paragraph.bounds() != room {
             state.paragraph.resize(room);
         }
@@ -413,23 +419,27 @@ where
 
         // 2. Draw app icon (if wide enough and handle exists)
         let mut text_x = content_x;
-        if bounds.width >= TEXT_BREAKPOINT && state.icon_handle.is_some() {
-            let icon_y = center_y - ICON_SIZE / 2.0;
-            if let Some(ref handle) = state.icon_handle {
-                let icon_bounds = Rectangle {
-                    x: content_x,
-                    y: icon_y,
-                    width: ICON_SIZE,
-                    height: ICON_SIZE,
-                };
-                SvgRenderer::draw_svg(renderer, svg::Svg::new(handle.clone()), icon_bounds, bounds);
+        if bounds.width >= TEXT_BREAKPOINT
+            && let Some(icon) = &self.icon
+        {
+            let icon_bounds = Rectangle {
+                x: content_x,
+                y: center_y - ICON_SIZE / 2.0,
+                width: ICON_SIZE,
+                height: ICON_SIZE,
+            };
+            match icon {
+                TabIcon::Vector(mark) => renderer.draw_svg(mark.clone(), icon_bounds, bounds),
+                TabIcon::Raster(handle) => {
+                    renderer.draw_image(image::Image::new(handle.clone()), icon_bounds, bounds);
+                }
             }
             text_x = content_x + ICON_SIZE + ICON_GAP;
         }
 
         // 3. Draw title text (if wide enough)
         if bounds.width >= TEXT_BREAKPOINT {
-            let text_max_width = self.title_width(bounds.width, state.icon_handle.is_some());
+            let text_max_width = self.title_width(bounds.width);
 
             if text_max_width > 0.0 {
                 let text_bounds = state.paragraph.min_bounds();
@@ -511,14 +521,14 @@ mod tests {
         let theme = CompTheme::default();
         let renderer = iced_tiny_skia::Renderer::new(iced_core::Font::DEFAULT, 16.0.into());
         let title = "Notes for the whole team, second draft with every comment";
-        let mut tab = Tab::<Message>::new(title, "no-such-app", Id::unique()).internal(0, &theme);
+        let mut tab = Tab::<Message>::new(title, None, Id::unique()).internal(0, &theme);
         let mut tree = Tree::new(&tab as &dyn Widget<Message, _, _>);
         for (width, cut) in [(1000.0, false), (150.0, true), (1000.0, false)] {
             let size = Size::new(width, 40.0);
             tab.layout(&mut tree, &renderer, &Limits::new(size, size));
             let state = tree.state.downcast_ref::<TabState>();
             assert_eq!(state.paragraph.is_truncated(), cut, "a tab {width} wide");
-            assert!(state.paragraph.min_bounds().width <= tab.title_width(width, false));
+            assert!(state.paragraph.min_bounds().width <= tab.title_width(width));
         }
     }
 }
