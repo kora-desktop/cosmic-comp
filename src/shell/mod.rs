@@ -109,6 +109,7 @@ pub mod focus;
 pub mod game_group;
 pub mod game_sessions;
 pub mod grabs;
+pub mod ground;
 pub mod layer_cover;
 pub mod layer_open;
 pub mod layer_resize_anim;
@@ -833,6 +834,8 @@ pub struct Shell {
     lock_fade_in: Option<Instant>,
     lock_fade_in_started: bool,
     pub logout_hold: bool,
+    /// What a desktop stands on until its own wallpaper is up.
+    pub grounds: ground::Grounds,
     /// Start of the fade to black for a pending reboot/poweroff. The exit freeze then
     /// latches that black plate instead of the user's desktop. `None` for a logout,
     /// which keeps the live frame so the greeter can cross-fade from it.
@@ -4513,6 +4516,15 @@ impl Shell {
             return RealmArrival::default();
         }
         self.ensure_realm(id, workspace_state);
+        if animation.is_some() {
+            for screen in self.screens() {
+                // A stream output stays in its own realm.
+                if screen.realm == self.active_realm {
+                    self.grounds
+                        .leave(&screen.output, &screen.realm, screen.own);
+                }
+            }
+        }
 
         let previous = std::mem::replace(&mut self.active_realm, id.to_string());
         self.realm_transition = animation.map(|animation| {
@@ -4564,6 +4576,7 @@ impl Shell {
         }
         self.carry_machine_windows(&previous, workspace_state, evlh);
         self.rearrange_sandboxed_zones(&previous);
+        self.tend_grounds(true);
         tracing::info!(from = previous, to = id, "realm switched");
         RealmArrival {
             window: self.realm_activation.switched(id),
@@ -5230,6 +5243,7 @@ impl Shell {
             lock_fade_in: None,
             lock_fade_in_started: false,
             logout_hold: false,
+            grounds: ground::Grounds::default(),
             shutdown_fade: None,
             handoff_holds: 0,
             handoff_hold_seen: false,
@@ -7105,6 +7119,9 @@ impl Shell {
         // any one set's `previously_active` — without this the slide would draw
         // a frame or two and then freeze, because nothing asks for the next one.
         if self.realm_transition_active() || self.arrival_cue().is_some() {
+            return true;
+        }
+        if self.grounds.is_animating() {
             return true;
         }
         let workspace_sets = self.workspaces().sets.values().any(|set| {
@@ -9497,6 +9514,11 @@ impl Shell {
             let map = layer_map_for_output(output);
             map.layers()
                 .filter(|layer| layer.layer() == Layer::Background)
+                // A surface with nothing on it yet covers nothing.
+                .filter(|layer| {
+                    !self.layer_realms.contains_key(&layer.wl_surface().id())
+                        || self.is_wallpaper_up(layer)
+                })
                 .map(|layer| {
                     let id = layer.wl_surface().id();
                     let ground = self.layer_realms.get(&id).map(String::as_str);
@@ -9505,6 +9527,36 @@ impl Shell {
                 .collect::<Vec<_>>()
         };
         crate::workspace_tag::covered_machine_grounds(grounds, realm)
+    }
+
+    /// The workspace a layer surface belongs to; none for the machine plane's.
+    pub fn layer_realm(&self, surface_id: &ObjectId) -> Option<&str> {
+        self.layer_realms.get(surface_id).map(String::as_str)
+    }
+
+    /// The machine plane's own wallpapers on `output`.
+    pub fn machine_wallpapers(&self, output: &Output) -> Vec<ObjectId> {
+        self.wallpapers_of(output, None)
+    }
+
+    fn wallpapers_of(&self, output: &Output, realm: Option<&str>) -> Vec<ObjectId> {
+        layer_map_for_output(output)
+            .layers()
+            .filter(|layer| layer.layer() == Layer::Background)
+            .map(|layer| layer.wl_surface().id())
+            .filter(|id| self.layer_realms.get(id).map(String::as_str) == realm)
+            .collect()
+    }
+
+    /// The wallpaper surfaces a ground still shows below its pictures.
+    pub fn wallpapers_behind(
+        &self,
+        output: &Output,
+        ground: &ground::View,
+    ) -> std::collections::HashSet<ObjectId> {
+        (ground.behind.iter())
+            .flat_map(|realm| self.wallpapers_of(output, realm.as_deref()))
+            .collect()
     }
 
     /// The id of the realm a desktop belongs to.
@@ -9861,16 +9913,131 @@ impl Shell {
         layer_map_for_output(output)
             .layers()
             .filter(|l| l.layer() == Layer::Background)
-            .any(|l| {
-                let id = l.wl_surface().id();
-                !self.pending_layer_fade_in.contains_key(&id)
-                    && !self.pending_layer_opens.contains_key(&id)
-                    && !self.layer_fade_in.contains_key(&id)
-                    && !self
-                        .layer_opens
-                        .iter()
-                        .any(|o| o.surface_id == id && o.is_animating())
+            .filter(|l| !self.is_layer_off_realm(&l.wl_surface().id()))
+            .any(|l| self.is_wallpaper_up(l))
+    }
+
+    /// Whether this Background layer has a picture and is done fading in.
+    fn is_wallpaper_up(&self, layer: &LayerSurface) -> bool {
+        let id = layer.wl_surface().id();
+        !self.pending_layer_fade_in.contains_key(&id)
+            && !self.pending_layer_opens.contains_key(&id)
+            && !self.layer_fade_in.contains_key(&id)
+            && !self
+                .layer_opens
+                .iter()
+                .any(|o| o.surface_id == id && o.is_animating())
+            && smithay::backend::renderer::utils::with_renderer_surface_state(
+                layer.wl_surface(),
+                |state| state.buffer().is_some(),
+            )
+            .unwrap_or(false)
+    }
+
+    /// `output` under `realm`'s desktop, as a ground sees it.
+    fn screen(&self, output: &Output, realm: &str) -> ground::Screen {
+        let own = layer_map_for_output(output)
+            .layers()
+            .filter(|l| l.layer() == Layer::Background)
+            .filter(|l| (self.layer_realms.get(&l.wl_surface().id())).is_some_and(|of| of == realm))
+            .any(|l| self.is_wallpaper_up(l));
+        ground::Screen {
+            output: output.clone(),
+            realm: realm.to_string(),
+            size: ground::pixels(output),
+            own,
+        }
+    }
+
+    /// Every output with the realm it shows.
+    fn screens(&self) -> Vec<ground::Screen> {
+        self.outputs()
+            .map(|output| {
+                let realm = self.stream_realm(output).unwrap_or(&self.active_realm);
+                self.screen(output, realm)
             })
+            .collect()
+    }
+
+    /// Bring what stands in for a wallpaper up to date; the outputs to redraw.
+    /// `cut` where the whole desktop changes at once and nothing should fade.
+    pub fn tend_grounds(&mut self, cut: bool) -> Vec<Output> {
+        let screens = self.screens();
+        self.grounds.tend(&screens, cut, Instant::now())
+    }
+
+    /// Whether a switch to `realm` waits for its wallpaper to be read.
+    pub fn expect_ground(&mut self, realm: &str) -> bool {
+        if self.active_realm == realm {
+            return self.grounds.expect(realm, &[]);
+        }
+        let outputs = self.outputs().cloned().collect::<Vec<_>>();
+        let bare = (outputs.iter())
+            .filter(|output| self.stream_realm(output).is_none())
+            .map(|output| self.screen(output, realm))
+            .filter(|screen| !screen.own)
+            .map(|screen| screen.size)
+            .collect::<Vec<_>>();
+        self.grounds.expect(realm, &bare)
+    }
+
+    /// What stands under `realm`'s desktop in a picture of it on `output`.
+    pub fn ground_view(&self, output: &Output, realm: &str) -> ground::View {
+        let shown = self.stream_realm(output).unwrap_or(&self.active_realm);
+        self.grounds
+            .view(&self.screen(output, realm), shown, Instant::now())
+    }
+
+    /// Whose wallpaper `surface` is, where that is on screen: what
+    /// [`Self::wallpaper_lost`] needs once the surface is gone.
+    pub fn wallpaper_in_view(&self, surface: &ObjectId) -> Vec<ground::Screen> {
+        let Some(realm) = self.layer_realms.get(surface) else {
+            return Vec::new();
+        };
+        let shows = |output: &&Output| {
+            layer_map_for_output(output).layers().any(|l| {
+                l.wl_surface().id() == *surface
+                    && l.layer() == Layer::Background
+                    && self.is_wallpaper_up(l)
+            })
+        };
+        self.outputs()
+            .filter(shows)
+            .filter(|output| {
+                let shown = self.stream_realm(output).unwrap_or(&self.active_realm);
+                shown == realm
+                    || self.ground_view(output, shown).behind.as_ref() == Some(&Some(realm.clone()))
+            })
+            .map(|output| self.screen(output, realm))
+            .collect()
+    }
+
+    /// A wallpaper in view is gone; its picture stays until the next is up.
+    pub fn wallpaper_lost(&mut self, screens: &[ground::Screen]) {
+        for screen in screens {
+            self.grounds
+                .surface_lost(&screen.output, &screen.realm, screen.size);
+        }
+        if !screens.is_empty() {
+            self.tend_grounds(false);
+        }
+    }
+
+    /// Whether the desktop on `output` has a wallpaper without a gap: its own,
+    /// or a picture standing in.
+    pub fn has_wallpaper(&self, output: &Output) -> bool {
+        let realm = self.stream_realm(output).unwrap_or(&self.active_realm);
+        self.screen(output, realm).own || self.grounds.covers(output)
+    }
+
+    /// Whether the session should stay behind the last one's frame: the
+    /// wallpaper of the workspace it opens on is on its way.
+    pub fn awaiting_ground(&self, output: &Output) -> bool {
+        let realm = self.stream_realm(output).unwrap_or(&self.active_realm);
+        let screen = self.screen(output, realm);
+        !screen.own
+            && !self.grounds.stands(output, realm)
+            && self.grounds.may_come(realm, screen.size, Instant::now())
     }
 
     /// Per-bucket counts of what `layer_fade_in_active` is waiting on. Diagnostic
@@ -14617,6 +14784,13 @@ impl Shell {
         }
         if let Some(ref indicator) = self.resize_indicator {
             indicator.set_theme(theme.clone());
+        }
+
+        for output in self.outputs() {
+            overview::set_theme(output, &theme);
+        }
+        for seat in self.seats.iter() {
+            grabs::set_open_menu_theme(seat, &theme);
         }
 
         // Update zoom UI elements on all outputs

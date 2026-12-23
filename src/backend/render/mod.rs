@@ -1154,6 +1154,10 @@ pub struct LayerVisibilityContext {
     pub layer_fade_in_alphas: std::collections::HashMap<ObjectId, f32>,
     /// Layer surfaces currently fading out (surface ObjectId -> current alpha 1.0-0.0)
     pub layer_fade_out_alphas: std::collections::HashMap<ObjectId, f32>,
+    /// What stands in for the realm's own wallpaper.
+    pub ground: crate::shell::ground::View,
+    /// The wallpapers drawn below it.
+    pub behind_ground: std::collections::HashSet<ObjectId>,
 }
 
 impl LayerVisibilityContext {
@@ -1167,7 +1171,15 @@ impl LayerVisibilityContext {
         // the machine plane's, which is drawn in every realm and would
         // otherwise win or lose the top by the order the two happened to map.
         off_realm_surfaces.extend(shell.covered_machine_backgrounds(output, realm));
+        let ground = shell.ground_view(output, realm);
+        let behind_ground = shell.wallpapers_behind(output, &ground);
+        if ground.behind.is_some() || !ground.pictures.is_empty() {
+            off_realm_surfaces.extend(shell.machine_wallpapers(output));
+            off_realm_surfaces.retain(|id| !behind_ground.contains(id));
+        }
         Self {
+            ground,
+            behind_ground,
             hidden_surfaces: shell.hidden_surfaces().clone(),
             off_realm_surfaces,
             covered_surfaces: crate::shell::layer_cover::covered_on(output),
@@ -1800,6 +1812,28 @@ where
                     }
                 }
             }
+            Stage::Ground {
+                realm,
+                picture,
+                location,
+                alpha,
+            } => {
+                let location = (location.to_local(output).as_logical())
+                    .to_physical_precise_round::<_, i32>(scale)
+                    .to_f64();
+                match picture.element(
+                    renderer,
+                    location,
+                    output.geometry().size.as_logical(),
+                    alpha,
+                    shell.desktop_wash(&realm),
+                ) {
+                    Ok(elem) => elements.extend(
+                        crop_to_output(WorkspaceRenderElement::Ground(elem)).map(Into::into),
+                    ),
+                    Err(err) => tracing::warn!(?err, "could not draw a wallpaper"),
+                }
+            }
             Stage::LayerSurface {
                 layer,
                 location,
@@ -2076,7 +2110,18 @@ where
                     // First render the layer surface content (plus upstream's frosted
                     // glass backdrop, emitted from the same traversal).
                     let is_sliding = shell.is_layer_sliding(&surface_id);
-                    let wash = desktop_wash
+                    // A wallpaper left up from another workspace keeps that one's colour.
+                    let own_wash = shell.layer_realm(&surface_id).map(|realm| {
+                        shell.desktop_wash(realm).map(|color| {
+                            (
+                                wayland::washed_surface::DesktopWashShader::get(renderer),
+                                color,
+                            )
+                        })
+                    });
+                    let wash = own_wash
+                        .as_ref()
+                        .unwrap_or(&desktop_wash)
                         .as_ref()
                         .filter(|_| layer.layer() == WlrLayer::Background);
                     let mut pre_crop_count = 0usize;
