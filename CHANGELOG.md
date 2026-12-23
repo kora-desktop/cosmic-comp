@@ -1,3 +1,67 @@
+# [2.18.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.17.1...v2.18.0) (2026-12-23)
+
+
+### Bug Fixes
+
+* **activation:** bring the launcher asked for during a game forward ([cb6f572](https://github.com/kora-desktop/cosmic-comp/commit/cb6f572ca5cab567f079320690e796a3c2de4fc7))
+* **auto-hide:** hide the bar when a window goes fullscreen under the pointer ([aceede6](https://github.com/kora-desktop/cosmic-comp/commit/aceede6fcfc2bc7f63da836c78b99af69cc9857b))
+* **auto-hide:** keep the bar during a drag that has no icon ([82bf707](https://github.com/kora-desktop/cosmic-comp/commit/82bf707d0e6a05440cbfb3e94b5597135deca7b5))
+* **blur:** bring a panel popup's blur in with its open ([6105d09](https://github.com/kora-desktop/cosmic-comp/commit/6105d09b33d26a05b83db88aaa31f5b8b35ee21f))
+* **clipboard:** offer it to late apps and keep a quick paste ([a371c1f](https://github.com/kora-desktop/cosmic-comp/commit/a371c1fefe29ea600dbc8ffa2973af199325cd1f))
+* **floating:** don't hang when a maximize cuts another motion off ([43c8715](https://github.com/kora-desktop/cosmic-comp/commit/43c8715e3edce947200a4733d8514514cb1d22cf))
+* **floating:** start a maximize or restore where the window is drawn ([cfb55a1](https://github.com/kora-desktop/cosmic-comp/commit/cfb55a1dacbe94c0ccc5cadc2b67af97d9f569ce))
+* **game-mode:** stay on the desktop in use when a game ends ([6a8d0da](https://github.com/kora-desktop/cosmic-comp/commit/6a8d0da47d0290abdc14e4144ce290afab60a6c9))
+* **gaming:** show an app asked for behind a fullscreen game ([f039c94](https://github.com/kora-desktop/cosmic-comp/commit/f039c945afae50adbf45adc8c6a4218402bd73cc))
+* **header:** follow the design's name, lines and close colour ([6b62da1](https://github.com/kora-desktop/cosmic-comp/commit/6b62da1ae49f10ba407f45388049a8860b01a8f0))
+* **input:** do not count a key that repeats while stuck ([732f6d5](https://github.com/kora-desktop/cosmic-comp/commit/732f6d5ad81e73ed24a8af50de4c9fc34877683c))
+* **input:** keep a click on an X11 menu from focusing the window under it ([fdb64c1](https://github.com/kora-desktop/cosmic-comp/commit/fdb64c15dda9dbb3948c8bee01cfa5d64fbd8afb))
+* **input:** keep keys until a slow capture overlay answers ([a346818](https://github.com/kora-desktop/cosmic-comp/commit/a34681831b8d1bdd90bfc136ad5d5a013ef79a41))
+* **input:** let a kept paste wait for the clipboard's own copy ([f707be0](https://github.com/kora-desktop/cosmic-comp/commit/f707be0b9784e912193c62b24e759a899fd93f24))
+* **kms:** bound the wallpaper read from disk at the start ([134f9cc](https://github.com/kora-desktop/cosmic-comp/commit/134f9ccce8cc601fe5c6aa2d7b503be8e295cb31))
+* **kms:** drop imports the late gpus do not use ([c0f0e7d](https://github.com/kora-desktop/cosmic-comp/commit/c0f0e7d8f786574a76e5f817a94b190a215bc13b))
+* **kms:** name the types the waiting gpus are passed with ([e0bbd9f](https://github.com/kora-desktop/cosmic-comp/commit/e0bbd9fb7fe011f89724f31fcc75fbb24273ccce))
+* **kms:** open on the machine's wallpaper when nothing else is there ([11834fc](https://github.com/kora-desktop/cosmic-comp/commit/11834fc8f1eb2b1c2ee6b222b31b29a4d97ddc47))
+* **kms:** take over the last session's frame with all its planes ([d4d0e5a](https://github.com/kora-desktop/cosmic-comp/commit/d4d0e5a819ffc47b1bf81d78afb0202cbe0561e9))
+* **layer-shell:** advance an open only on its own output's frames ([7f8e7eb](https://github.com/kora-desktop/cosmic-comp/commit/7f8e7eb5148457e6c678539bae41a31b73aa3f8d))
+* **layer-shell:** run a surface's open on the frames that draw it ([0a5e260](https://github.com/kora-desktop/cosmic-comp/commit/0a5e2607a9185e7af896e99b8998be48762071d4))
+* **menu:** drop two unit bindings clippy rejects ([c16cb8d](https://github.com/kora-desktop/cosmic-comp/commit/c16cb8deae379e4ca232fb7a1484e9df5c03bd5a))
+* **shell:** do not hold a sign-in for a registry that is not there ([8979a30](https://github.com/kora-desktop/cosmic-comp/commit/8979a302ecf82b0758852d567a6fc0d9632404fc))
+* **shell:** do not read every font of the machine during a switch ([8a20d74](https://github.com/kora-desktop/cosmic-comp/commit/8a20d7453b852d575b468c181a295e62a4aae1b2))
+* **shell:** follow a restarted registry, leave an older one alone ([b82af24](https://github.com/kora-desktop/cosmic-comp/commit/b82af241b771f14e90b5bd3d66d7f30fb5b44daf))
+* **shell:** hand the machine's fonts to the overview and an open menu ([6a407b6](https://github.com/kora-desktop/cosmic-comp/commit/6a407b617274d774c1de3492ff0805a4b0d1e593))
+* **shell:** keep running shortcuts and new windows with no display ([b3ce40d](https://github.com/kora-desktop/cosmic-comp/commit/b3ce40dd81bca563bdd44bce440a31145c2dfca3))
+* **shell:** open on the last wallpaper, not on another one ([4660a60](https://github.com/kora-desktop/cosmic-comp/commit/4660a609e067b5a1f702a4085c05d11121f9a1c2))
+* **shell:** show a workspace's own wallpaper from the first frame ([1d794fb](https://github.com/kora-desktop/cosmic-comp/commit/1d794fbef839f93229a4982aa7f6640b1d9196eb))
+* **shell:** slide desktops and tiles in even steps ([1e4f5db](https://github.com/kora-desktop/cosmic-comp/commit/1e4f5db4791bcadd69d17fde206a8be947d1089f))
+* **shell:** turn a resize or tiling fade around where it is ([abd9e72](https://github.com/kora-desktop/cosmic-comp/commit/abd9e727a96794b6b7dc8379489c9d2a2ae10dc7))
+* **stack:** don't hang when a tab closes outside its desktop ([1cc3f74](https://github.com/kora-desktop/cosmic-comp/commit/1cc3f746721bad732a841ccde0fd3a6c3aba2d1f))
+* **stack:** draw every app's icon on its tab ([3434c97](https://github.com/kora-desktop/cosmic-comp/commit/3434c97d8d5122cb0e925c5c1193d0c8b9e88df0))
+* **stack:** draw the tab names again ([86f8080](https://github.com/kora-desktop/cosmic-comp/commit/86f8080140bc25ff4af3c6764785d4cbb8a39e6b))
+* **stack:** draw the tab row like the other headers ([967268b](https://github.com/kora-desktop/cosmic-comp/commit/967268bae90354210bc14230a2fe27893dc709bc))
+* **stack:** leave the other tabs alone when one goes fullscreen ([f0ff74e](https://github.com/kora-desktop/cosmic-comp/commit/f0ff74ef0469eec5d2c35429cfd65f7d7a8108e7))
+* **stack:** list a tab again after it leaves fullscreen ([46503d3](https://github.com/kora-desktop/cosmic-comp/commit/46503d384760f3332dbab50c2b3a413e89edfcd6))
+* **stack:** tell a tab the modifiers when it takes the keyboard ([e6f399d](https://github.com/kora-desktop/cosmic-comp/commit/e6f399de75376a2909d0c46a64f93809eda894e5))
+* **tiling:** bring a window back into a group that changed meanwhile ([1a0491a](https://github.com/kora-desktop/cosmic-comp/commit/1a0491a3b1f1a1f14ccc851f40462fad469edc72))
+* **toplevel-info:** let go of closed windows clients still hold handles to ([e849a68](https://github.com/kora-desktop/cosmic-comp/commit/e849a68b0e4000af051fec5ef02e972fa8134150))
+* **zoom:** keep running when a display is connected under the magnifier ([776eb8f](https://github.com/kora-desktop/cosmic-comp/commit/776eb8f6b02c58693f6be756c0b9c061aca9c8eb))
+* **zoom:** show the new zoom level at once ([29f79d5](https://github.com/kora-desktop/cosmic-comp/commit/29f79d54dc73228e08f09602311f253f6381afc3))
+
+
+### Features
+
+* **game-mode:** list the launcher's windows as `Launchers` ([8cd9344](https://github.com/kora-desktop/cosmic-comp/commit/8cd9344154c6e46fb3074f9e4339a3bed5ebebb6))
+* **input:** count controller input as user activity ([c4f7d3e](https://github.com/kora-desktop/cosmic-comp/commit/c4f7d3e4dfdd4accea4ff26185c91f82df722597))
+* **input:** give the app the keys pressed while a capture is copied ([6a639e7](https://github.com/kora-desktop/cosmic-comp/commit/6a639e706ff647988a22f6ca72dfdb8aa30e12fa))
+* **input:** hold a paste until the whole screen is copied ([538deed](https://github.com/kora-desktop/cosmic-comp/commit/538deed97125dafffaad3df28035f291852e2962))
+* **toplevel-visibility:** tell a follower that a window was pressed ([529fb79](https://github.com/kora-desktop/cosmic-comp/commit/529fb79ff4e9892de4be534ed134f8e078837d23))
+
+
+### Performance Improvements
+
+* **kms:** light the built-in panel before waking a gpu without screens ([abdbf92](https://github.com/kora-desktop/cosmic-comp/commit/abdbf926224eeae1bfe8c8479d4a72b88395e99e))
+* **shell:** read the last wallpaper while the screens come up ([7ad3119](https://github.com/kora-desktop/cosmic-comp/commit/7ad3119b53255976273e067b5d66861130653262))
+* **startup:** read the machine's fonts once the screen is up ([7b893f0](https://github.com/kora-desktop/cosmic-comp/commit/7b893f03d7f52dffce26ef06912037e05c547ed8))
+
 ## [2.17.1](https://github.com/kora-desktop/cosmic-comp/compare/v2.17.0...v2.17.1) (2026-12-22)
 
 
