@@ -2534,6 +2534,15 @@ impl State {
             bridge.notify_tunables_changed();
         }
 
+        let strays = self.common.shell.read().strays_on_game_desktop();
+        if !strays.is_empty() {
+            self.common.shell.write().clear_game_desktop(
+                &strays,
+                &mut self.common.workspace_state.update(),
+                &self.common.event_loop_handle,
+            );
+        }
+
         // Recompute the game's controlled children (its own dialogs / login
         // windows), which the render + input paths use to decide what may appear
         // above the game. Cheap: one workspace scan, and only while game mode is up.
@@ -2979,6 +2988,11 @@ impl State {
                             .chain(
                                 ws.mapped()
                                     .flat_map(|m| m.windows().map(|(w, _)| app_id_of(&w))),
+                            )
+                            .chain(
+                                (ws.minimized_windows.iter())
+                                    .flat_map(|m| m.windows())
+                                    .map(|w| app_id_of(&w)),
                             ),
                     )
                 })
@@ -3034,12 +3048,16 @@ impl State {
                 let target = if alone {
                     Some(source_ws)
                 } else {
-                    shell
+                    // Never one with windows on it: game mode would hide them.
+                    let empty = shell
                         .workspaces()
                         .spaces_for_output(&output)
                         .find(|ws| ws.is_empty())
-                        .or_else(|| shell.workspaces().spaces_for_output(&output).last())
-                        .map(|ws| ws.handle)
+                        .map(|ws| ws.handle);
+                    empty.or_else(|| {
+                        let mut state = self.common.workspace_state.update();
+                        shell.add_desktop(&output, &mut state)
+                    })
                 };
                 if relocate_fullscreen {
                     // It fullscreened itself on the output we are moving it AWAY
