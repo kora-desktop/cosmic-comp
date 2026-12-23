@@ -255,12 +255,22 @@ fn client_may_be_launcher(client: &smithay::reexports::wayland_server::Client) -
     let Some(state) = client.get_data::<crate::state::ClientState>() else {
         return false;
     };
-    launcher_sandbox_allowed(
-        state
-            .security_context
-            .as_ref()
-            .map(|context| (context.sandbox_engine.as_deref(), context.app_id.as_deref())),
-    )
+    (state.security_context.as_ref()).is_none_or(|context| {
+        launcher_sandbox_allowed(Some((
+            context.sandbox_engine.as_deref(),
+            context.app_id.as_deref(),
+        ))) && started_as_itself(context.app_id.as_deref(), context.instance_id.as_deref())
+    })
+}
+
+/// Whether `instance`, the unit a boxed client was started in, is the scope of app `tag`'s own
+/// start.
+fn started_as_itself(tag: Option<&str>, instance: Option<&str>) -> bool {
+    tag.is_some()
+        && instance
+            .and_then(crate::launch_scope::of_app_scope)
+            .as_deref()
+            == tag
 }
 
 /// The rule behind [`client_may_be_launcher`]. The registry sets the tag, so an app cannot
@@ -3981,11 +3991,8 @@ fn launcher_by_tag(
     workspace: Option<&str>,
     session_workspace: Option<&str>,
 ) -> bool {
-    let tag = sandbox.and_then(|(_, tag)| tag);
-    let started_as = instance.and_then(crate::launch_scope::of_app_scope);
-    tag.is_some()
-        && launcher_sandbox_allowed(sandbox)
-        && started_as.as_deref() == tag
+    launcher_sandbox_allowed(sandbox)
+        && started_as_itself(sandbox.and_then(|(_, tag)| tag), instance)
         && workspace.is_some()
         && workspace == session_workspace
 }
@@ -4483,6 +4490,14 @@ mod tests {
             .chain(&games)
         {
             assert!(!closed.is(client));
+        }
+
+        // Whose windows can be the launcher's; an untagged client is one outside any box.
+        for client in [&launcher, &elsewhere, &untagged] {
+            assert!(client_may_be_launcher(client));
+        }
+        for client in games.iter().chain([&other_app]) {
+            assert!(!client_may_be_launcher(client));
         }
 
         // With its window open, only that window's client is.
