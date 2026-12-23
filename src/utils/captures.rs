@@ -283,7 +283,7 @@ pub fn file_into(path: &Path, dir: &Path) -> std::io::Result<PathBuf> {
     if path.parent() == Some(dir) {
         return Ok(path.to_path_buf());
     }
-    std::fs::create_dir_all(dir)?;
+    super::held::make_dir(dir)?;
     let to = free_name(dir, path)?;
     if std::fs::rename(path, &to).is_err() {
         let mut made = std::fs::File::open(path)?;
@@ -478,5 +478,23 @@ mod tests {
             capture_stem(CaptureKind::Recording, &at(9, 5, 0)),
             "Screen Recording 2026-09-10 at 09.05.00"
         );
+    }
+
+    #[test]
+    fn a_capture_is_filed_only_in_its_workspace() {
+        let root = std::env::temp_dir().join(format!(
+            "a_capture_is_filed_only_in_its_workspace-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let (own, workspace) = (root.join("own"), root.join("Workspaces/a"));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let shot = root.join("Shot.png");
+        std::fs::write(&shot, "shot").unwrap();
+        std::os::unix::fs::symlink(&own, workspace.join("Captures")).unwrap();
+        assert!(file_into(&shot, &workspace.join("Captures")).is_err());
+        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

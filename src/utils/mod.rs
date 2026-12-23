@@ -10,6 +10,7 @@ pub mod memlog;
 pub mod missed;
 pub(crate) use self::ids::id_gen;
 pub mod geometry;
+pub mod held;
 pub mod global;
 pub mod iced;
 mod iced_keymap;
