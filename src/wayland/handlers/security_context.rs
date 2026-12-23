@@ -41,6 +41,7 @@ impl SecurityContextHandler for State {
 
                 let workspace = crate::workspace_tag::of_stream(&client_stream);
                 let pid = crate::workspace_tag::peer_pid(&client_stream);
+                let peer = crate::workspace_tag::peer_pidfd(&client_stream);
                 let launched_app = security_context
                     .app_id
                     .clone()
@@ -52,6 +53,7 @@ impl SecurityContextHandler for State {
                         pid,
                         security_context: Some(security_context.clone()),
                         advertised_drm_node: drm_node,
+                        peer,
                         workspace,
                         launched_app,
                         socket,

@@ -196,6 +196,8 @@ pub struct ClientState {
     pub evlh: LoopHandle<'static, State>,
     pub evls: LoopSignal,
     pub security_context: Option<SecurityContext>,
+    /// The process that connected a boxed client: while it runs, `pid` and `workspace` are its.
+    pub peer: Option<std::os::fd::OwnedFd>,
     /// The workspace this client was launched into, resolved once from the
     /// socket's peer credentials. `None` is machine-plane — the panel, dock,
     /// launcher — which is visible from every workspace.
@@ -1390,6 +1392,7 @@ impl State {
             evlh: self.common.event_loop_handle.clone(),
             evls: self.common.event_loop_signal.clone(),
             security_context: None,
+            peer: None,
             // Filled in by the socket sources, which have the peer credentials.
             workspace: None,
             on_machine: false,

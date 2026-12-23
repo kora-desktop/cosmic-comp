@@ -3954,14 +3954,15 @@ impl Launcher {
     /// Whether `client`, a connected one, is the launcher with its window closed.
     fn without_window(&self, client: &crate::state::ClientState) -> bool {
         self.window.is_none()
-            && launcher_by_tag(
-                client
-                    .security_context
-                    .as_ref()
-                    .map(|context| (context.sandbox_engine.as_deref(), context.app_id.as_deref())),
-                client.workspace.as_deref(),
-                self.workspace.as_deref(),
-            )
+            && client.security_context.as_ref().is_some_and(|context| {
+                launcher_by_tag(
+                    Some((context.sandbox_engine.as_deref(), context.app_id.as_deref())),
+                    context.instance_id.as_deref(),
+                    client.workspace.as_deref(),
+                    self.workspace.as_deref(),
+                )
+            })
+            && (client.peer.as_ref()).is_some_and(crate::workspace_tag::still_runs)
     }
 }
 
@@ -3972,14 +3973,19 @@ fn may_be_launcher_of(workspace: Option<&str>, session_workspace: Option<&str>) 
 }
 
 /// The rule behind [`Launcher::without_window`]. With no window to go by, an untagged client
-/// is not the launcher, and a side in no workspace matches nothing.
+/// is not the launcher, and a side in no workspace matches nothing. `instance`, the unit the
+/// client was started in, has to be the scope of that app's own start.
 fn launcher_by_tag(
     sandbox: Option<(Option<&str>, Option<&str>)>,
+    instance: Option<&str>,
     workspace: Option<&str>,
     session_workspace: Option<&str>,
 ) -> bool {
-    sandbox.is_some()
+    let tag = sandbox.and_then(|(_, tag)| tag);
+    let started_as = instance.and_then(crate::launch_scope::of_app_scope);
+    tag.is_some()
         && launcher_sandbox_allowed(sandbox)
+        && started_as.as_deref() == tag
         && workspace.is_some()
         && workspace == session_workspace
 }
@@ -4409,6 +4415,7 @@ mod tests {
             self.sockets.push(socket);
             let state = ClientState {
                 pid: None,
+                peer: crate::workspace_tag::peer_pidfd(&server),
                 compositor_client_state: Default::default(),
                 advertised_drm_node: None,
                 evlh: self.event_loop.handle(),
@@ -4424,11 +4431,18 @@ mod tests {
                 .unwrap()
         }
 
-        fn boxed(&mut self, creator: &Client, app_id: &str, workspace: &str) -> Client {
+        /// A client boxed as `app_id`, started in the unit `instance`.
+        fn boxed(
+            &mut self,
+            creator: &Client,
+            app_id: &str,
+            instance: Option<&str>,
+            workspace: &str,
+        ) -> Client {
             let context = SecurityContext {
                 sandbox_engine: Some(crate::display_grants::APP_ENGINE.into()),
                 app_id: Some(app_id.into()),
-                instance_id: None,
+                instance_id: instance.map(Into::into),
                 creator_client_id: creator.id(),
             };
             self.connect(Some(context), workspace)
@@ -4444,10 +4458,19 @@ mod tests {
             sockets: Vec::new(),
         };
         let untagged = clients.connect(None, "work");
-        let launcher = clients.boxed(&untagged, "inc.kora.grid", "work");
-        let restarted = clients.boxed(&untagged, "inc.kora.grid", "work");
-        let elsewhere = clients.boxed(&untagged, "inc.kora.grid", "home");
-        let other_app = clients.boxed(&untagged, "org.example.Notes", "work");
+        let start = Some("app-kora-inc.kora.grid-1a2b.scope");
+        let launcher = clients.boxed(&untagged, "inc.kora.grid", start, "work");
+        let restarted = clients.boxed(&untagged, "inc.kora.grid", start, "work");
+        let elsewhere = clients.boxed(&untagged, "inc.kora.grid", start, "home");
+        let notes = Some("app-kora-org.example.Notes-1a2b.scope");
+        let other_app = clients.boxed(&untagged, "org.example.Notes", notes, "work");
+        let mut game = |unit| clients.boxed(&untagged, "inc.kora.grid", unit, "work");
+        let games = [
+            game(Some("play-game-3.scope")),
+            game(Some("play-game-install-3.scope")),
+            game(Some("play-game-stream-0a1b.scope")),
+            game(None),
+        ];
 
         let closed = Launcher {
             window: None,
@@ -4455,7 +4478,10 @@ mod tests {
         };
         assert!(closed.is(&launcher));
         assert!(closed.is(&restarted), "two of them are both the launcher");
-        for client in [&elsewhere, &other_app, &untagged] {
+        for client in [&elsewhere, &other_app, &untagged]
+            .into_iter()
+            .chain(&games)
+        {
             assert!(!closed.is(client));
         }
 
@@ -4484,11 +4510,24 @@ mod tests {
     fn a_closed_launcher_is_told_by_the_registry_s_tag_in_the_game_s_workspace() {
         use crate::display_grants::{AGENT_ENGINE, APP_ENGINE};
         let tag = Some((Some(APP_ENGINE), Some("inc.kora.grid")));
-        assert!(launcher_by_tag(tag, Some("work"), Some("work")));
-        assert!(!launcher_by_tag(tag, Some("home"), Some("work")));
-        assert!(!launcher_by_tag(tag, None, Some("work")));
-        assert!(!launcher_by_tag(tag, Some("work"), None));
-        assert!(!launcher_by_tag(tag, None, None));
+        let start = Some("app-kora-inc.kora.grid-1a2b.scope");
+        assert!(launcher_by_tag(tag, start, Some("work"), Some("work")));
+        assert!(!launcher_by_tag(tag, start, Some("home"), Some("work")));
+        assert!(!launcher_by_tag(tag, start, None, Some("work")));
+        assert!(!launcher_by_tag(tag, start, Some("work"), None));
+        assert!(!launcher_by_tag(tag, start, None, None));
+        for unit in [
+            None,
+            Some(""),
+            Some("play-game-3.scope"),
+            Some("kora-launch-42"),
+            Some("app-kora-org.example.Notes-1a2b.scope"),
+        ] {
+            assert!(
+                !launcher_by_tag(tag, unit, Some("work"), Some("work")),
+                "{unit:?}"
+            );
+        }
         for other in [
             None,
             Some((None, None)),
@@ -4498,7 +4537,7 @@ mod tests {
             Some((Some("org.example.Sandbox"), Some("inc.kora.grid"))),
         ] {
             assert!(
-                !launcher_by_tag(other, Some("work"), Some("work")),
+                !launcher_by_tag(other, start, Some("work"), Some("work")),
                 "{other:?}"
             );
         }
