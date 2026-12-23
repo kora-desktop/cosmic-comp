@@ -360,9 +360,9 @@ pub(crate) fn capture_button_id() -> iced_core::widget::Id {
 }
 
 /// `--font-weight-semibold`: the app name of the window in front.
-const FRONT_TITLE_WEIGHT: u16 = 600;
+pub(super) const FRONT_TITLE_WEIGHT: u16 = 600;
 /// `--font-weight-medium`: a background window's title.
-const BACKGROUND_TITLE_WEIGHT: u16 = 500;
+pub(super) const BACKGROUND_TITLE_WEIGHT: u16 = 500;
 
 /// A control the keyboard can stand on in a Halo, in the order Tab walks them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
