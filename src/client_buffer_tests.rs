@@ -8,6 +8,7 @@ use smithay::reexports::wayland_server::{
 use std::{
     os::{fd::AsRawFd, unix::net::UnixStream},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 struct Model;
@@ -125,7 +126,12 @@ fn a_client_dropped_for_not_reading_is_told_from_one_that_hung_up() {
 
     let (quitting_end, quitting, _pointer) = watched_client(&display);
     drop(quitting_end);
-    display.dispatch_clients(&mut Model).unwrap();
+    // This hang-up can come a moment later too, as in `hung_up`.
+    let dropped = Instant::now();
+    while quitting.unread.lock().unwrap().is_none() && dropped.elapsed() < Duration::from_secs(5) {
+        display.dispatch_clients(&mut Model).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(*quitting.unread.lock().unwrap(), Some(None));
 
     // The duplicate must not keep the stalled client connected once the server lets go.
