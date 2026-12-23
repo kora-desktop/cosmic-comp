@@ -12,6 +12,7 @@ use std::{
 
 use kora_notifications_client as preview;
 
+use super::held::Folder;
 use crate::{shell::element::CosmicSurface, state::State};
 
 /// Same variable and values as kora-workspaces' `DefaultRoot`: `home`/`HOME`
@@ -167,14 +168,16 @@ impl Destination {
     }
 
     /// A new recording's path while it is written: `<name>.mp4.part`, under a free name.
-    pub fn partial(&self, time: &jiff::Zoned) -> PathBuf {
+    /// Its folder is made if missing.
+    pub fn partial(&self, time: &jiff::Zoned) -> std::io::Result<PathBuf> {
+        let folder = Folder::make(&self.save_to)?;
         let stem = capture_stem(self.kind, time);
-        let ext = "mp4";
         std::iter::once(stem.clone())
             .chain((2..100).map(|n| format!("{stem} ({n})")))
-            .map(|name| self.save_to.join(format!("{name}.{ext}.{PARTIAL}")))
-            .find(|p| !p.exists() && !p.with_extension("").exists())
-            .unwrap_or_else(|| self.save_to.join(format!("{stem}.{ext}.{PARTIAL}")))
+            .map(|name| format!("{name}.mp4"))
+            .find(|name| !folder.has(name) && !folder.has(format!("{name}.{PARTIAL}")))
+            .map(|name| self.save_to.join(format!("{name}.{PARTIAL}")))
+            .ok_or_else(no_free_name)
     }
 
     /// The poster of the recording at `recording`.
@@ -250,17 +253,21 @@ pub fn finish_partial(path: &Path) -> std::io::Result<PathBuf> {
     if path.extension().and_then(OsStr::to_str) != Some(PARTIAL) {
         return Ok(path.to_path_buf());
     }
-    let whole = path.with_extension("");
-    let Some(dir) = whole.parent() else {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Ok(path.to_path_buf());
     };
-    let to = free_name(dir, &whole)?;
-    std::fs::rename(path, &to)?;
-    Ok(to)
+    let folder = Folder::make(dir)?;
+    let whole = free_name(&folder, &path.with_extension(""))?;
+    folder.move_to(name, &folder, &whole)?;
+    Ok(dir.join(whole))
 }
 
-/// `path`, or `name (n).ext` beside it, whichever is not taken.
-fn free_name(dir: &Path, path: &Path) -> std::io::Result<PathBuf> {
+fn no_free_name() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free name")
+}
+
+/// The name of `path`, or `name (n).ext`, whichever is not taken in `folder`.
+fn free_name(folder: &Folder, path: &Path) -> std::io::Result<String> {
     let name = path
         .file_name()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?
@@ -270,25 +277,25 @@ fn free_name(dir: &Path, path: &Path) -> std::io::Result<PathBuf> {
         Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
         _ => (name.clone(), String::new()),
     };
-    std::iter::once(dir.join(&name))
-        .chain((2..100).map(|n| dir.join(format!("{stem} ({n}){ext}"))))
-        .find(|p| !p.exists())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free name"))
+    std::iter::once(name)
+        .chain((2..100).map(|n| format!("{stem} ({n}){ext}")))
+        .find(|name| !folder.has(name))
+        .ok_or_else(no_free_name)
 }
 
 /// Move `path` into `dir` under a name not taken there; the new path. A file
 /// already in `dir` stays as it is.
 pub fn file_into(path: &Path, dir: &Path) -> std::io::Result<PathBuf> {
-    if path.parent() == Some(dir) {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    if parent == dir {
         return Ok(path.to_path_buf());
     }
-    std::fs::create_dir_all(dir)?;
-    let to = free_name(dir, path)?;
-    if std::fs::rename(path, &to).is_err() {
-        std::fs::copy(path, &to)?;
-        std::fs::remove_file(path)?;
-    }
-    Ok(to)
+    let folder = Folder::make(dir)?;
+    let new_name = free_name(&folder, path)?;
+    Folder::make(parent)?.move_to(name, &folder, &new_name)?;
+    Ok(dir.join(new_name))
 }
 
 /// `Screenshot 2026-09-10 at 14.25.30`, as a capture is named.
@@ -399,7 +406,7 @@ mod tests {
             b"older",
         )
         .unwrap();
-        let partial = dest.partial(&at(14, 25, 30));
+        let partial = dest.partial(&at(14, 25, 30)).unwrap();
         assert_eq!(
             partial,
             dest.save_to
@@ -449,6 +456,22 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_leads_nowhere_keeps_its_name() {
+        let dir =
+            std::env::temp_dir().join(format!("cosmic-comp-file-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Captures")).unwrap();
+        std::fs::write(dir.join("Shot.png"), b"new").unwrap();
+        let link = dir.join("Captures/Shot.png");
+        std::os::unix::fs::symlink(dir.join("elsewhere.png"), &link).unwrap();
+        let to = file_into(&dir.join("Shot.png"), &dir.join("Captures")).unwrap();
+        assert_eq!(to, dir.join("Captures/Shot (2).png"));
+        assert!(link.is_symlink());
+        assert!(!dir.join("elsewhere.png").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn captures_are_named_by_kind_and_time() {
         assert_eq!(
             capture_stem(CaptureKind::Screenshot, &at(14, 25, 30)),
@@ -458,5 +481,49 @@ mod tests {
             capture_stem(CaptureKind::Recording, &at(9, 5, 0)),
             "Screen Recording 2026-09-10 at 09.05.00"
         );
+    }
+
+    #[test]
+    fn a_capture_is_filed_only_in_its_workspace() {
+        let root = std::env::temp_dir().join(format!(
+            "a_capture_is_filed_only_in_its_workspace-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let (own, workspace) = (root.join("own"), root.join("Workspaces/a"));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let shot = root.join("Shot.png");
+        std::fs::write(&shot, "shot").unwrap();
+        std::os::unix::fs::symlink(&own, workspace.join("Captures")).unwrap();
+        assert!(file_into(&shot, &workspace.join("Captures")).is_err());
+        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_recording_is_named_only_in_its_workspace() {
+        let root = std::env::temp_dir().join(format!(
+            "a_recording_is_named_only_in_its_workspace-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dest = Destination::new(CaptureKind::Recording, &root, Some("a"), false, None);
+        let own = root.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&dest.save_to).unwrap();
+
+        let first = dest.partial(&at(14, 25, 30)).unwrap();
+        std::os::unix::fs::symlink(own.join("new.mp4"), &first).unwrap();
+        let second = dest.partial(&at(14, 25, 30)).unwrap();
+        assert_ne!(first, second, "a link that leads nowhere keeps its name");
+
+        std::fs::remove_dir_all(&dest.save_to).unwrap();
+        std::os::unix::fs::symlink(&own, &dest.save_to).unwrap();
+        std::fs::write(own.join("Mine.mp4.part"), "mine").unwrap();
+        assert!(dest.partial(&at(14, 25, 30)).is_err());
+        assert!(finish_partial(&dest.save_to.join("Mine.mp4.part")).is_err());
+        assert!(own.join("Mine.mp4.part").is_file());
+        let _ = std::fs::remove_dir_all(root);
     }
 }
