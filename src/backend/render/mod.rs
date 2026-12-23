@@ -1154,6 +1154,10 @@ pub struct LayerVisibilityContext {
     pub layer_fade_in_alphas: std::collections::HashMap<ObjectId, f32>,
     /// Layer surfaces currently fading out (surface ObjectId -> current alpha 1.0-0.0)
     pub layer_fade_out_alphas: std::collections::HashMap<ObjectId, f32>,
+    /// What stands in for the realm's own wallpaper.
+    pub ground: crate::shell::ground::View,
+    /// The wallpapers drawn below it.
+    pub behind_ground: std::collections::HashSet<ObjectId>,
 }
 
 impl LayerVisibilityContext {
@@ -1167,7 +1171,15 @@ impl LayerVisibilityContext {
         // the machine plane's, which is drawn in every realm and would
         // otherwise win or lose the top by the order the two happened to map.
         off_realm_surfaces.extend(shell.covered_machine_backgrounds(output, realm));
+        let ground = shell.ground_view(output, realm);
+        let behind_ground = shell.wallpapers_behind(output, &ground);
+        if ground.behind.is_some() || !ground.pictures.is_empty() {
+            off_realm_surfaces.extend(shell.machine_wallpapers(output));
+            off_realm_surfaces.retain(|id| !behind_ground.contains(id));
+        }
         Self {
+            ground,
+            behind_ground,
             hidden_surfaces: shell.hidden_surfaces().clone(),
             off_realm_surfaces,
             covered_surfaces: crate::shell::layer_cover::covered_on(output),
@@ -1209,6 +1221,13 @@ pub enum ElementFilter {
     /// previews would otherwise be in every one of them.
     ExcludeTransientShell,
     LayerShellOnly,
+}
+
+impl ElementFilter {
+    /// A frame of the screen itself, rather than a capture or a desktop's preview.
+    pub fn draws_the_screen(self) -> bool {
+        matches!(self, ElementFilter::All | ElementFilter::LayerShellOnly)
+    }
 }
 
 pub fn output_elements<R>(
@@ -1627,6 +1646,9 @@ where
     // `hidden_surfaces`. Applied to the popup's content and shadow below so they
     // fade out together instead of the surface vanishing instantly.
     let popup_fade_alphas = shell.layer_fade_out_alphas();
+    if element_filter.draws_the_screen() {
+        shell.tick_layer_opens(output, Instant::now());
+    }
     // Opening counterpart of the above. Collected but never read after the
     // element-collection rework, so layer popups appeared fully formed instead
     // of fading in.
@@ -1718,6 +1740,13 @@ where
                         }
                     });
 
+                // A panel popup opens like its layer surface: its blur comes in at its alpha.
+                let entering = popup_fade_in_alphas.contains_key(&popup_wl_surface.id())
+                    || popup_hidden.contains(&popup_wl_surface.id());
+                with_states(popup_wl_surface, |states| {
+                    wayland::blur_effect::mark_layer_opening(states, entering)
+                });
+
                 let mut geometry = popup_geo.as_global();
                 geometry.loc += location;
 
@@ -1800,6 +1829,28 @@ where
                     }
                 }
             }
+            Stage::Ground {
+                realm,
+                picture,
+                location,
+                alpha,
+            } => {
+                let location = (location.to_local(output).as_logical())
+                    .to_physical_precise_round::<_, i32>(scale)
+                    .to_f64();
+                match picture.element(
+                    renderer,
+                    location,
+                    output.geometry().size.as_logical(),
+                    alpha,
+                    shell.desktop_wash(&realm),
+                ) {
+                    Ok(elem) => elements.extend(
+                        crop_to_output(WorkspaceRenderElement::Ground(elem)).map(Into::into),
+                    ),
+                    Err(err) => tracing::warn!(?err, "could not draw a wallpaper"),
+                }
+            }
             Stage::LayerSurface {
                 layer,
                 location,
@@ -1838,6 +1889,10 @@ where
                 // All of (translate, scale, alpha) come from one eased factor.
                 let is_opening = shell.is_layer_opening(&surface_id);
                 let is_closing = shell.is_layer_closing(&surface_id);
+                let entering = is_opening || shell.is_layer_fade_in_pending(&surface_id);
+                with_states(layer.wl_surface(), |states| {
+                    wayland::blur_effect::mark_layer_opening(states, entering)
+                });
                 let (anim_x, anim_y, anim_scale) = if is_opening {
                     let (x, y) = shell.get_layer_open_offset(&surface_id);
                     (x, y, shell.get_layer_open_scale(&surface_id))
@@ -2076,7 +2131,18 @@ where
                     // First render the layer surface content (plus upstream's frosted
                     // glass backdrop, emitted from the same traversal).
                     let is_sliding = shell.is_layer_sliding(&surface_id);
-                    let wash = desktop_wash
+                    // A wallpaper left up from another workspace keeps that one's colour.
+                    let own_wash = shell.layer_realm(&surface_id).map(|realm| {
+                        shell.desktop_wash(realm).map(|color| {
+                            (
+                                wayland::washed_surface::DesktopWashShader::get(renderer),
+                                color,
+                            )
+                        })
+                    });
+                    let wash = own_wash
+                        .as_ref()
+                        .unwrap_or(&desktop_wash)
                         .as_ref()
                         .filter(|_| layer.layer() == WlrLayer::Background);
                     let mut pre_crop_count = 0usize;
@@ -3568,5 +3634,19 @@ mod postprocess_placement_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod element_filter_tests {
+    use super::ElementFilter;
+
+    /// A capture or a preview drawing the screen moved a layer surface's open on unseen.
+    #[test]
+    fn only_frames_of_the_screen_move_opens() {
+        assert!(ElementFilter::All.draws_the_screen());
+        assert!(ElementFilter::LayerShellOnly.draws_the_screen());
+        assert!(!ElementFilter::ExcludeTransientShell.draws_the_screen());
+        assert!(!ElementFilter::ExcludeWorkspaceOverview.draws_the_screen());
     }
 }

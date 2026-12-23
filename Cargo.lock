@@ -1054,6 +1054,7 @@ dependencies = [
  "smallvec",
  "smithay",
  "smithay-egui",
+ "sys-locale",
  "thiserror 2.0.20",
  "tikv-jemalloc-ctl",
  "tikv-jemalloc-sys",
@@ -6764,7 +6765,7 @@ checksum = "ba467056f1b547ed52077911161fc86985becbc60e8e1857c8a144dab0def891"
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/playtron-os/smithay.git?rev=959258ac9178ae84a76775a0beb1477e9bdec55a#959258ac9178ae84a76775a0beb1477e9bdec55a"
+source = "git+https://github.com/playtron-os/smithay.git?rev=68313cacb5bd7e874fd10684ea2bdb9934367e9b#68313cacb5bd7e874fd10684ea2bdb9934367e9b"
 dependencies = [
  "aliasable",
  "appendlist",

@@ -97,7 +97,7 @@ use smithay::{
         wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode,
         wayland_server::{
             Client, DisplayHandle, Resource,
-            backend::{ClientData, ClientId, DisconnectReason},
+            backend::{ClientData, ClientId, DisconnectReason, ObjectId},
             protocol::{wl_shm, wl_surface::WlSurface},
         },
     },
@@ -320,6 +320,17 @@ pub struct State {
     /// A timer is set to send window places held back by the frame limit.
     pub live_refresh_scheduled: bool,
     pub capture_hold: Option<crate::input::capture_hold::Active>,
+    /// A switch held until its wallpaper has been read, and when it goes anyway.
+    pub held_switch: Option<(
+        crate::dbus::workspaces::Registry,
+        smithay::reexports::calloop::RegistrationToken,
+    )>,
+    pub key_hold: Option<crate::input::key_hold::KeyHold>,
+    pub under_capture: Option<crate::input::key_hold::Under>,
+    /// The whole screen's picture a paste must wait for.
+    pub awaited_copy: Option<crate::input::key_hold::AwaitedCopy>,
+    /// The overlay that keeps the keys, and since when.
+    pub kept_since: Option<(ObjectId, Instant)>,
     pub kiosk_command: Option<Command>,
 }
 smithay::delegate_dispatch2!(State);
@@ -770,7 +781,11 @@ impl LockedBackend<'_> {
                 .borrow();
 
             match final_config.enabled {
-                OutputState::Enabled => shell_ref.add_output(output, workspace_state),
+                OutputState::Enabled => {
+                    // Before it is shown: its render thread draws it as soon as it can.
+                    shell_ref.prepare_zoom(output, loop_handle);
+                    shell_ref.add_output(output, workspace_state)
+                }
                 _ => {
                     let shell = &mut *shell_ref;
                     shell.remove_output(output, workspace_state, xdg_activation_state)
@@ -1025,7 +1040,7 @@ impl State {
 
         let async_executor = ThreadPool::builder().pool_size(1).create().unwrap();
         let game_mode_bridge = crate::dbus::game_mode::init(&handle, &async_executor);
-        crate::dbus::workspaces::init(&handle, &async_executor);
+        crate::dbus::workspaces::init(&handle, &async_executor, kiosk_command.is_some());
         crate::dbus::display_grants::init(&handle, &async_executor);
         crate::dbus::runs::init(&handle, &async_executor);
         crate::dbus::window_places::init(&handle, &async_executor);
@@ -1167,12 +1182,67 @@ impl State {
             last_refresh: LastRefresh::None,
             live_refresh_scheduled: false,
             capture_hold: None,
+            held_switch: None,
+            key_hold: None,
+            under_capture: None,
+            awaited_copy: None,
+            kept_since: None,
             kiosk_command,
         }
     }
 
     /// Follow the workspace registry: its realms, and their X servers.
+    ///
+    /// A switch to a workspace whose wallpaper has yet to be read waits for
+    /// that, a few milliseconds: everything on screen changes in one frame.
     pub fn set_workspace_registry(&mut self, registry: crate::dbus::workspaces::Registry) {
+        use crate::dbus::workspaces::Registry;
+        let since = self.held_switch.take().map(|(_, timer)| timer);
+        let wait = match &registry {
+            Registry::Present {
+                active: Some(active),
+                ..
+            } => self.common.shell.write().expect_ground(&active.id),
+            _ => false,
+        };
+        if !wait {
+            if let Some(timer) = since {
+                self.common.event_loop_handle.remove(timer);
+            }
+            self.follow_workspace_registry(registry);
+            return;
+        }
+        // One wait for however many switches come meanwhile.
+        let timer = since.map(Ok).unwrap_or_else(|| {
+            self.common.event_loop_handle.insert_source(
+                smithay::reexports::calloop::timer::Timer::from_duration(
+                    crate::shell::ground::SWITCH_WAIT,
+                ),
+                |_, _, state| {
+                    if let Some((registry, _)) = state.held_switch.take() {
+                        tracing::debug!("the wallpaper is still being read; switching without it");
+                        state.follow_workspace_registry(registry);
+                    }
+                    smithay::reexports::calloop::timer::TimeoutAction::Drop
+                },
+            )
+        });
+        match timer {
+            Ok(timer) => self.held_switch = Some((registry, timer)),
+            Err(_) => self.follow_workspace_registry(registry),
+        }
+    }
+
+    /// Take in a picture of a wallpaper, and go on with a switch it held.
+    pub fn ground_done(&mut self, done: crate::shell::ground::Done) {
+        self.common.shell.write().grounds.done(done);
+        if let Some((registry, timer)) = self.held_switch.take() {
+            self.held_switch = Some((registry.clone(), timer));
+            self.set_workspace_registry(registry);
+        }
+    }
+
+    fn follow_workspace_registry(&mut self, registry: crate::dbus::workspaces::Registry) {
         let running = match &registry {
             crate::dbus::workspaces::Registry::Present { running, .. } => Some(running.clone()),
             // A registry restarting is not its workspaces stopping; only its
@@ -1211,6 +1281,7 @@ impl State {
         match registry {
             Registry::Absent => {
                 shell.set_workspace_registry_present(false);
+                shell.grounds.registry_absent();
                 shell.set_active_workspace(None);
                 shell.set_active_workspace_name(None);
                 shell.set_active_workspace_icon(None);
@@ -1225,10 +1296,12 @@ impl State {
                 accents,
             } => {
                 shell.set_workspace_registry_present(true);
+                shell.grounds.set_known(known.clone());
                 let previous = shell.active_workspace().map(ToString::to_string);
                 shell.set_active_workspace(active.as_ref().map(|a| a.id.clone()));
                 shell.set_active_workspace_name(active.as_ref().map(|a| a.name.clone()));
                 shell.set_active_workspace_icon(active.as_ref().and_then(|a| a.icon.clone()));
+                shell.grounds.set_accents(accents.clone());
                 shell.set_workspace_accents(accents);
                 if active.is_none() {
                     shell.set_workspace_accent(None, false);

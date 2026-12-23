@@ -234,6 +234,16 @@ pub fn with<T>(output: &Output, f: impl FnOnce(&mut Overview) -> T) -> T {
     f(&mut overview)
 }
 
+/// Hands `theme` to the chrome kept for `output`, which also lays its text out again.
+pub fn set_theme(output: &Output, theme: &crate::comp_theme::CompTheme) {
+    let overview = output.user_data().get::<Mutex<Overview>>();
+    let chrome = overview.and_then(|o| o.lock().unwrap().chrome.clone());
+    if let Some(ChromeElements { strip, grid }) = chrome {
+        strip.set_theme(theme.clone());
+        grid.set_theme(theme.clone());
+    }
+}
+
 /// Whether it shows at this instant: a run that has reached its end is over.
 pub fn is_shown(output: &Output) -> bool {
     output
@@ -341,6 +351,38 @@ mod tests {
     use super::*;
 
     const RUN: Duration = Duration::from_millis(300);
+
+    fn output() -> Output {
+        use smithay::output::{PhysicalProperties, Subpixel};
+        Output::new(
+            "overview-theme".into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: "test".into(),
+            },
+        )
+    }
+
+    /// Its elements outlive a closing: reopened, they kept the theme and the fonts they had.
+    #[test]
+    fn a_new_theme_reaches_the_chrome_kept_for_the_next_opening() {
+        let theme = |dark| {
+            let pair = icetron_p::icetron_themes::dynamic::DEFAULT_THEME_PAIR;
+            crate::comp_theme::CompTheme::new(std::sync::Arc::new(pair.load(dark)), dark)
+        };
+        let event_loop = smithay::reexports::calloop::EventLoop::<State>::try_new().unwrap();
+        let output = output();
+        set_theme(&output, &theme(true));
+        let chrome = ChromeElements::new(&output, event_loop.handle(), theme(true));
+        with(&output, |o| o.chrome = Some(chrome.clone()));
+        set_theme(&output, &theme(false));
+        for element in [&chrome.strip, &chrome.grid] {
+            assert!(element.with_theme(|theme| !theme.is_dark));
+        }
+    }
 
     #[test]
     fn opens_over_its_duration_then_stays_open() {

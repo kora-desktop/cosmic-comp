@@ -19,11 +19,12 @@ use smithay::{
 use tracing::trace;
 
 use crate::{
+    backend::render::animations::motion,
     backend::render::{ElementFilter, LayerVisibilityContext, game::GameFilter},
     logger::GAMING_TARGET,
     shell::{
         CosmicSurface, LockCover, Shell, Workspace, WorkspaceDelta, game_group::Placement,
-        layer_cover::indicator_namespace, layout::floating::FloatingLayout,
+        ground::Painting, layer_cover::indicator_namespace, layout::floating::FloatingLayout,
     },
     utils::{
         geometry::*,
@@ -58,6 +59,13 @@ pub enum Stage<'a> {
         location: Point<i32, Global>,
         /// Set for the game's menus and tooltips drawn at its scale.
         scaled: Option<ScaledPopup>,
+    },
+    /// A wallpaper standing in for one that is not up. Nothing to point at.
+    Ground {
+        realm: String,
+        picture: Painting,
+        location: Point<i32, Global>,
+        alpha: f32,
     },
     /// A picture-in-picture surface, above every window on every desktop.
     PictureInPicture {
@@ -494,8 +502,7 @@ fn render_input_order_internal<R: 'static>(
                             EaseInOutCubic,
                             0.0,
                             1.0,
-                            Instant::now().duration_since(*st).as_millis() as f32
-                                / shell.theme().motion.animation.as_millis() as f32,
+                            motion::progress(*st, Instant::now(), shell.theme().motion.animation),
                         ),
                     ),
                     WorkspaceDelta::Gesture {
@@ -857,17 +864,14 @@ fn render_input_order_internal<R: 'static>(
     }
 
     if !has_fullscreen {
-        // background layer
-        for (layer, mut location, alpha) in
-            layer_surfaces(output, Layer::Background, element_filter, &layer_visibility)
-        {
-            location += current_offset.as_global();
-            callback(Stage::LayerSurface {
-                layer,
-                location,
-                alpha,
-                workspace_idx: current.1,
-            })?;
+        for stage in grounds(
+            output,
+            current_offset,
+            current.1,
+            element_filter,
+            &layer_visibility,
+        ) {
+            callback(stage)?;
         }
     }
 
@@ -875,21 +879,50 @@ fn render_input_order_internal<R: 'static>(
         && !has_fullscreen
         && !gaming_crossfade
     {
-        // previous background layer
-        for (layer, mut location, alpha) in
-            layer_surfaces(output, Layer::Background, element_filter, &layer_visibility)
-        {
-            location += offset.as_global();
-            callback(Stage::LayerSurface {
-                layer,
-                location,
-                alpha,
-                workspace_idx: **idx,
-            })?;
+        for stage in grounds(output, *offset, **idx, element_filter, &layer_visibility) {
+            callback(stage)?;
         }
     }
 
     ControlFlow::Continue(())
+}
+
+/// The Background layer, topmost first: the realm's own wallpaper, the picture
+/// standing in for it, and what that one comes in over.
+fn grounds(
+    output: &Output,
+    offset: Point<i32, Logical>,
+    workspace_idx: usize,
+    element_filter: ElementFilter,
+    layer_visibility: &LayerVisibilityContext,
+) -> Vec<Stage<'static>> {
+    let (behind, own): (Vec<_>, Vec<_>) =
+        layer_surfaces(output, Layer::Background, element_filter, layer_visibility).partition(
+            |(layer, ..)| (layer_visibility.behind_ground).contains(&layer.wl_surface().id()),
+        );
+    let surface =
+        |(layer, location, alpha): (LayerSurface, Point<i32, Global>, f32)| Stage::LayerSurface {
+            layer,
+            location: location + offset.as_global(),
+            alpha,
+            workspace_idx,
+        };
+    let pictures =
+        layer_visibility
+            .ground
+            .pictures
+            .iter()
+            .cloned()
+            .map(|(realm, picture, alpha)| Stage::Ground {
+                realm,
+                picture,
+                location: output.geometry().loc + offset.as_global(),
+                alpha,
+            });
+    (own.into_iter().map(surface))
+        .chain(pictures)
+        .chain(behind.into_iter().map(surface))
+        .collect()
 }
 
 fn layer_popups<'a>(

@@ -15,7 +15,7 @@
 //! `[stiffness, damping, mass]` arrays, so the presets below are aligned to
 //! their icetron counterparts by *intent*, not copied by value.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use icetron_p::icetron_themes::{LayerMotion, ThemeInterface};
 
@@ -24,6 +24,15 @@ pub use super::spring::{Spring, SpringParams};
 /// Convert `f32` milliseconds (icetron `duration_*` tokens) to a [`Duration`].
 pub fn ms(millis: f32) -> Duration {
     Duration::from_millis(millis.max(0.0).round() as u64)
+}
+
+/// How far a motion `run` long, begun at `start`, is at `now`: 0 to 1. Never in whole
+/// milliseconds, which on a fast display are a visible part of a frame's step.
+pub fn progress(start: Instant, now: Instant, run: Duration) -> f32 {
+    if run.is_zero() {
+        return 1.0;
+    }
+    (now.saturating_duration_since(start).as_secs_f32() / run.as_secs_f32()).min(1.0)
 }
 
 /// Convert an icetron spring preset `[stiffness, damping, mass]` into the
@@ -320,5 +329,20 @@ mod tests {
         };
         approx(s.value_at(Duration::ZERO) as f32, 0.0);
         assert!(s.duration() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn every_frame_of_a_fast_display_moves_as_far() {
+        let (start, run) = (Instant::now(), Duration::from_millis(200));
+        let frame = Duration::from_micros(6944);
+        let at: Vec<f32> = (0..20)
+            .map(|n| progress(start, start + frame * n, run))
+            .collect();
+        let step = frame.as_secs_f32() / run.as_secs_f32();
+        for pair in at.windows(2) {
+            assert!((pair[1] - pair[0] - step).abs() < 1e-4, "{pair:?}");
+        }
+        assert_eq!(progress(start, start + run * 2, run), 1.0);
+        assert_eq!(progress(start, start, Duration::ZERO), 1.0);
     }
 }

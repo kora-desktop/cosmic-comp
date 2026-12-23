@@ -432,8 +432,10 @@ fn a_cancelled_drag_leaves_no_list_for_the_next_drop() {
 #[test]
 fn a_drag_dropped_on_nothing_leaves_no_list_for_the_next_drop() {
     let mut rig = Rig::new();
+    assert!(!dnd_hover::dragging(&rig.seat));
     rig.files_drags_a_list();
     assert!(dnd_hover::carries_list(&rig.seat));
+    assert!(dnd_hover::dragging(&rig.seat), "a drag without an icon too");
 
     let pointer = rig.seat.get_pointer().unwrap();
     let release = ButtonEvent {
@@ -445,6 +447,7 @@ fn a_drag_dropped_on_nothing_leaves_no_list_for_the_next_drop() {
     pointer.button(&mut rig.server, &release);
     pointer.frame(&mut rig.server);
     assert!(!dnd_hover::carries_list(&rig.seat));
+    assert!(!dnd_hover::dragging(&rig.seat));
 }
 
 /// The drop reaches a target that read the list early only once the registry heard, and the

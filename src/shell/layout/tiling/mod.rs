@@ -4,7 +4,7 @@ use crate::shell::element::surface::PopupShadow;
 use crate::{
     backend::render::{
         ACTIVE_GROUP_COLOR, BackdropShader, GROUP_COLOR, IndicatorShader, Key, Usage,
-        element::AsGlowRenderer,
+        animations::motion, element::AsGlowRenderer,
     },
     shell::{
         CosmicSurface, Direction, FocusResult, MoveResult, OverviewMode, ResizeMode, Trigger,
@@ -274,6 +274,37 @@ impl Data {
         }
     }
 
+    /// Makes room for a window coming back at `idx`, with the group's `sizes` from before it
+    /// left while they still fit. A group that changed meanwhile keeps one size per window.
+    fn restore_window(&mut self, idx: usize, orientation: Orientation, mut sizes: Vec<i32>) {
+        let Data::Group {
+            orientation: current_orientation,
+            sizes: current_sizes,
+            ..
+        } = self
+        else {
+            panic!("Restoring window to leaf?");
+        };
+        if *current_orientation != orientation || sizes.len() != current_sizes.len() + 1 {
+            let idx = idx.min(current_sizes.len());
+            return self.add_window(idx);
+        }
+
+        let previous_length: i32 = sizes.iter().copied().sum();
+        let new_length: i32 = current_sizes.iter().copied().sum();
+        if previous_length != new_length {
+            // rescale sizes
+            sizes.iter_mut().for_each(|len| {
+                *len = (((*len as f64) / (previous_length as f64)) * (new_length as f64)).round()
+                    as i32;
+            });
+            // fix rounding issues
+            let sum: i32 = sizes.iter().sum();
+            *sizes.last_mut().unwrap() += new_length - sum;
+        }
+        *current_sizes = sizes;
+    }
+
     fn swap_windows(&mut self, i: usize, j: usize) {
         match self {
             Data::Group { sizes, .. } => {
@@ -484,39 +515,15 @@ impl TilingLayout {
             sibling,
             orientation,
             idx,
-            mut sizes,
+            sizes,
         }) = tiling_state
         {
             if let Some(node) = parent.as_ref().and_then(|parent| tree.get_mut(parent).ok())
-                && let Data::Group {
-                    orientation: current_orientation,
-                    sizes: current_sizes,
-                    ..
-                } = node.data_mut()
+                && node.data().is_group()
             {
                 let parent_id = parent.unwrap();
+                node.data_mut().restore_window(idx, orientation, sizes);
 
-                if *current_orientation == orientation && sizes.len() == current_sizes.len() + 1 {
-                    let previous_length: i32 = sizes.iter().copied().sum();
-                    let new_length: i32 = current_sizes.iter().copied().sum();
-                    if previous_length != new_length {
-                        // rescale sizes
-                        sizes.iter_mut().for_each(|len| {
-                            *len = (((*len as f64) / (previous_length as f64))
-                                * (new_length as f64))
-                                .round() as i32;
-                        });
-                        let sum: i32 = sizes.iter().sum();
-
-                        // fix rounding issues
-                        if sum != new_length {
-                            let diff = new_length - sum;
-                            *sizes.last_mut().unwrap() += diff;
-                        }
-                    }
-                }
-
-                *current_sizes = sizes;
                 let new_node = Node::new(Data::Mapped {
                     mapped: window.clone(),
                     last_geometry: Rectangle::from_size((100, 100).into()),
@@ -4112,12 +4119,7 @@ impl TilingLayout {
             if *duration == Duration::ZERO {
                 1.0
             } else {
-                let now = Instant::now();
-                let total = duration.as_millis() as f32;
-                let since = now.duration_since(animation_start).as_millis() as f32;
-                let percentage = since / total;
-                debug_assert!(!percentage.is_nan());
-                debug_assert!(!percentage.is_infinite());
+                let percentage = motion::progress(animation_start, Instant::now(), *duration);
                 ease(EaseInOutCubic, 0.0, 1.0, percentage)
             }
         } else {
@@ -4279,8 +4281,7 @@ impl TilingLayout {
             if *duration == Duration::ZERO {
                 1.0
             } else {
-                let percentage = Instant::now().duration_since(animation_start).as_millis() as f32
-                    / duration.as_millis() as f32;
+                let percentage = motion::progress(animation_start, Instant::now(), *duration);
                 ease(EaseInOutCubic, 0.0, 1.0, percentage)
             }
         } else {
@@ -6149,6 +6150,52 @@ fn scale_to_center<C>(
             )
                 .into(),
         )
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::{Data, Orientation};
+    use smithay::utils::Rectangle;
+
+    /// A group of two windows, each 600 wide.
+    fn group() -> Data {
+        Data::new_group(
+            Orientation::Vertical,
+            Rectangle::new((0, 0).into(), (1200, 800).into()),
+        )
+    }
+
+    fn sizes(group: &Data) -> Vec<i32> {
+        match group {
+            Data::Group { sizes, .. } => sizes.clone(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_window_comes_back_at_the_size_it_had() {
+        let mut group = group();
+        group.restore_window(1, Orientation::Vertical, vec![300, 600, 300]);
+        assert_eq!(sizes(&group), [300, 600, 300]);
+    }
+
+    /// Closing a window without a size of its own ended the session.
+    #[test]
+    fn a_group_that_grew_meanwhile_keeps_a_size_per_window() {
+        let mut group = group();
+        group.add_window(2);
+        group.restore_window(2, Orientation::Vertical, vec![400, 400, 400]);
+        assert_eq!(sizes(&group).len(), 4);
+        group.remove_window(3);
+        assert_eq!(sizes(&group).iter().sum::<i32>(), 1200);
+    }
+
+    #[test]
+    fn a_group_that_shrank_takes_the_window_last() {
+        let mut group = group();
+        group.restore_window(3, Orientation::Vertical, vec![300, 300, 300, 300]);
+        assert_eq!(sizes(&group).len(), 3);
     }
 }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Whether a listed toplevel can be seen (kora_toplevel_visibility_v1).
+//! Whether a listed toplevel can be seen, and when it was pressed (kora_toplevel_visibility_v1).
 
 pub use generated::{kora_toplevel_visibility_manager_v1, kora_toplevel_visibility_v1};
 
@@ -21,6 +21,8 @@ mod generated {
     wayland_scanner::generate_server_code!("resources/protocols/kora-toplevel-visibility-v1.xml");
 }
 
+use std::time::{Duration, Instant};
+
 use kora_toplevel_visibility_manager_v1::KoraToplevelVisibilityManagerV1;
 use kora_toplevel_visibility_v1::{KoraToplevelVisibilityV1, State as Flags};
 use smithay::reexports::{
@@ -30,6 +32,9 @@ use smithay::reexports::{
         backend::{ClientId, GlobalId},
     },
 };
+
+/// Presses closer together than this are told as one, so their rhythm says nothing of the typing.
+const PRESS_SPACING: Duration = Duration::from_secs(1);
 
 /// Where a toplevel stands, as the shell sees it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -60,6 +65,7 @@ struct Subscription {
     handle: KoraToplevelVisibilityV1,
     toplevel: Weak<ExtForeignToplevelHandleV1>,
     sent: Option<Flags>,
+    pressed: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -86,7 +92,7 @@ impl VisibilityState {
     {
         Self {
             _global: dh.create_global::<D, KoraToplevelVisibilityManagerV1, _>(
-                1,
+                2,
                 VisibilityGlobalData {
                     filter: Box::new(client_filter),
                 },
@@ -98,6 +104,37 @@ impl VisibilityState {
     /// Whether any client follows a toplevel, so the shell can skip the work when none does.
     pub fn is_watched(&self) -> bool {
         !self.subscriptions.is_empty()
+    }
+
+    /// Whether any client is told of presses, so the input path can skip the work when none is.
+    pub fn follows_presses(&self) -> bool {
+        self.subscriptions
+            .iter()
+            .any(|s| s.handle.version() >= kora_toplevel_visibility_v1::EVT_PRESSED_SINCE)
+    }
+
+    /// Tell the followers of each toplevel that `is_pressed` picks that it was pressed at `now`.
+    pub fn pressed<D: VisibilityHandler>(
+        state: &mut D,
+        now: Instant,
+        is_pressed: impl Fn(&D, &ExtForeignToplevelHandleV1) -> bool,
+    ) {
+        let mut subscriptions = std::mem::take(&mut state.visibility_state().subscriptions);
+        for subscription in &mut subscriptions {
+            let handle = &subscription.handle;
+            let told = subscription
+                .pressed
+                .is_some_and(|last| now.duration_since(last) < PRESS_SPACING);
+            if !told
+                && handle.version() >= kora_toplevel_visibility_v1::EVT_PRESSED_SINCE
+                && let Ok(toplevel) = subscription.toplevel.upgrade()
+                && is_pressed(state, &toplevel)
+            {
+                handle.pressed();
+                subscription.pressed = Some(now);
+            }
+        }
+        state.visibility_state().subscriptions = subscriptions;
     }
 
     /// Send each followed toplevel's state where it changed.
@@ -172,6 +209,7 @@ where
                 handle,
                 toplevel: toplevel.downgrade(),
                 sent: None,
+                pressed: None,
             });
             Self::refresh(state);
         }

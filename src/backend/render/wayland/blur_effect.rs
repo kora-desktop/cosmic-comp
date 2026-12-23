@@ -149,6 +149,37 @@ fn first_seen_for(
     }
 }
 
+/// Set on a layer surface, or a popup of one, while the compositor plays its open.
+#[derive(Debug, Default)]
+struct LayerOpening(std::sync::atomic::AtomicBool);
+
+/// Records whether the compositor is opening this surface, for the blur drawn under it.
+pub fn mark_layer_opening(states: &SurfaceData, opening: bool) {
+    use std::sync::atomic::Ordering;
+    if opening {
+        states
+            .data_map
+            .insert_if_missing_threadsafe(LayerOpening::default);
+    }
+    if let Some(mark) = states.data_map.get::<LayerOpening>() {
+        mark.0.store(opening, Ordering::Relaxed);
+    }
+}
+
+fn layer_opening(states: &SurfaceData) -> bool {
+    states
+        .data_map
+        .get::<LayerOpening>()
+        .is_some_and(|mark| mark.0.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether a new rect comes in with its surface rather than fading on its own. A layer surface
+/// the compositor is opening brings the rect in at its alpha: a rect of its own fade would trail
+/// it, and restart whenever it grew a new one mid-open.
+fn arrives_with_surface(surface_is_new: bool, layer_opening: bool) -> bool {
+    surface_is_new || layer_opening
+}
+
 /// How opaque a rect that first appeared `since` ago should be drawn.
 ///
 /// Smoothstep rather than linear: a backdrop entering at a constant rate reads
@@ -858,8 +889,12 @@ impl BlurElement {
 
             let local = surface_local(geometry, rect_geo);
             let opacity = blur.region_opacity.get(idx).copied();
-            let (first_seen, needs_redraws) =
-                first_seen_for(&previously_seen, local, surface_is_new, now);
+            let (first_seen, needs_redraws) = first_seen_for(
+                &previously_seen,
+                local,
+                arrives_with_surface(surface_is_new, layer_opening(states)),
+                now,
+            );
             if needs_redraws && opacity.is_none() {
                 // Claim redraws for the whole fade: nothing else will schedule
                 // the frames it needs to advance.
@@ -1579,8 +1614,8 @@ mod gl_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        BLUR_FADE_IN, BlurState, fade_alpha, first_seen_for, physical_rect_snapped, rect_strength,
-        surface_local,
+        BLUR_FADE_IN, BlurState, arrives_with_surface, fade_alpha, first_seen_for,
+        physical_rect_snapped, rect_strength, surface_local,
     };
     use smithay::utils::{Buffer, Logical, Rectangle, Size};
 
@@ -1721,6 +1756,35 @@ mod tests {
             !needs_redraws,
             "nothing is animating, so no frames need claiming for it"
         );
+    }
+
+    /// A card that grows a new backdrop while it opens: the backdrop came in at the card's alpha
+    /// rather than restarting a fade of its own from zero behind the card.
+    #[test]
+    fn a_rect_added_mid_open_follows_the_surface_alpha() {
+        let header = Rectangle::<f64, Logical>::new((0., 0.).into(), (300., 40.).into());
+        let grown = Rectangle::<f64, Logical>::new((0., 60.).into(), (300., 200.).into());
+        let now = Instant::now();
+        let first = [(header, now - BLUR_FADE_IN)];
+
+        let (first_seen, needs_redraws) =
+            first_seen_for(&first, grown, arrives_with_surface(false, true), now);
+        for surface_alpha in [0., 0.4, 0.99] {
+            let rect_alpha = surface_alpha * rect_strength(None, first_seen);
+            assert_eq!(rect_alpha, surface_alpha, "the card's alpha governs");
+        }
+        assert!(!needs_redraws);
+    }
+
+    /// A translucent or cross-fading window is not opening: its new rect still fades in.
+    #[test]
+    fn a_rect_added_to_a_surface_not_opening_still_fades() {
+        let card = Rectangle::<f64, Logical>::new((0., 60.).into(), (300., 200.).into());
+        let now = Instant::now();
+        let (first_seen, needs_redraws) =
+            first_seen_for(&[], card, arrives_with_surface(false, false), now);
+        assert!(fade_alpha(first_seen) < 0.01);
+        assert!(needs_redraws);
     }
 
     /// A surface that MOVES keeps its backdrops settled.

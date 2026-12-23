@@ -160,6 +160,23 @@ fn a_game_session_follows_its_desktop_across_a_swap_an_unplug_and_a_replug() {
     });
 }
 
+/// A shortcut or a window opening while every screen is off asks for the kept desktops.
+#[test]
+fn desktops_can_be_counted_with_no_output() {
+    plugged_in(2, 1, |realm, built_in, external, state, activation| {
+        unplug(realm, external, state, activation);
+        let kept = realm.sets[built_in].workspaces[0].handle;
+        unplug(realm, built_in, state, activation);
+        assert!(realm.sets.is_empty());
+        assert!(realm.len(external) >= 1);
+        assert!(realm.idx_for_handle(external, &kept).is_some());
+
+        realm.add_output(external, &mut state.update());
+        assert_eq!(realm.len(built_in), 0, "gone, and nothing kept for it");
+        assert_eq!(realm.idx_for_handle(built_in, &kept), None);
+    });
+}
+
 /// Terminal fullscreen on screen on the external, clicked in the built-in screen's panel (the
 /// external's is under it): it stays there rather than jumping to the built-in.
 #[test]

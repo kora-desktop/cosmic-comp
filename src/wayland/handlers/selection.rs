@@ -99,6 +99,11 @@ impl SelectionHandler for State {
         source: Option<SelectionSource>,
         seat: Seat<State>,
     ) {
+        if target == SelectionTarget::Clipboard && source.is_some() {
+            self.common.clipboard_state.copies += 1;
+            self.awaited_copy_came();
+        }
+
         // Clipboard persistence: snapshot client-set clipboard selections so the
         // contents survive the source client exiting. Runs before the Xwayland
         // bridge below (which early-returns when Xwayland is absent), and only

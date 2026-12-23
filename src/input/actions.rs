@@ -62,6 +62,18 @@ fn allowed_while_locked(action: &Action, lock_screen_missing: bool) -> bool {
     }
 }
 
+/// With no output connected there is no desktop to act on, only the session itself.
+fn allowed_without_outputs(action: &Action) -> bool {
+    use shortcuts::action::System;
+    allowed_while_locked(action, true)
+        || matches!(
+            action,
+            Action::Shortcut(shortcuts::Action::System(
+                System::LogOut | System::Suspend | System::PowerOff
+            ))
+        )
+}
+
 impl State {
     pub fn handle_action(
         &mut self,
@@ -73,6 +85,10 @@ impl State {
         direction: Option<Direction>,
     ) {
         if self.is_locked() && !allowed_while_locked(&action, self.lock_screen_missing()) {
+            return;
+        }
+        let no_outputs = self.common.shell.read().outputs().next().is_none();
+        if no_outputs && !allowed_without_outputs(&action) {
             return;
         }
 
@@ -1235,6 +1251,9 @@ impl State {
                     if program.is_some() && super::capture::holds_input(&action) {
                         self.hold_input_for_capture();
                     }
+                    if program.is_some() && super::capture::copies_later(&action) {
+                        self.await_copy();
+                    }
                     self.spawn_command(command);
                 }
             }
@@ -1467,7 +1486,7 @@ fn to_previous_workspace(
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, allowed_while_locked, shortcuts};
+    use super::{Action, allowed_while_locked, allowed_without_outputs, shortcuts};
     use shortcuts::action::System;
 
     #[test]
@@ -1486,6 +1505,20 @@ mod tests {
             ] {
                 assert!(!allowed_while_locked(&action, missing), "{action:?}");
             }
+        }
+    }
+
+    #[test]
+    fn without_outputs_only_the_session_can_be_acted_on() {
+        let system = |action| Action::Shortcut(shortcuts::Action::System(action));
+        assert!(allowed_without_outputs(&system(System::LockScreen)));
+        assert!(allowed_without_outputs(&system(System::Mute)));
+        for action in [
+            Action::Shortcut(shortcuts::Action::LastWorkspace),
+            Action::Shortcut(shortcuts::Action::NextWorkspace),
+            Action::Shortcut(shortcuts::Action::ToggleStacking),
+        ] {
+            assert!(!allowed_without_outputs(&action), "{action:?}");
         }
     }
 }
