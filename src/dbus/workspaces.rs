@@ -87,6 +87,10 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool, kiosk: b
                 debug!(?registry, "workspace registry changed");
                 state.set_workspace_registry(registry);
             }
+            Event::RegistryLeft => {
+                debug!("the workspace registry left");
+                state.common.shell.write().grounds.registry_left();
+            }
             Event::WallpaperChanged(id) => {
                 debug!(id, "a workspace's wallpaper changed");
                 state.common.shell.write().grounds.wallpaper_changed(&id);
@@ -105,8 +109,11 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool, kiosk: b
     });
 }
 
+#[derive(Debug)]
 enum Event {
     Registry(Registry),
+    /// Another may answer already, and has been asked for no wallpaper yet.
+    RegistryLeft,
     WallpaperChanged(String),
     Ground(Done),
 }
@@ -126,18 +133,24 @@ fn work(job: Job, tx: calloop::channel::Sender<Event>) {
                 epoch,
                 full,
             } => {
-                let picture = futures_executor::block_on(wallpaper(&realm, size))
-                    .map_err(|err| err.to_string())
-                    .and_then(|file| {
-                        ground::fetched(file, size, full).map_err(|err| err.to_string())
-                    })
-                    .inspect_err(|err| debug!(err, realm, "no picture of the wallpaper"))
-                    .ok();
-                Done::Asked {
-                    realm,
-                    size,
-                    epoch,
-                    picture,
+                let file = futures_executor::block_on(wallpaper(&realm, size));
+                if file.as_ref().is_err_and(is_unsupported) {
+                    debug!("the workspace registry has no pictures of wallpapers");
+                    Done::Unsupported { realm, epoch }
+                } else {
+                    let picture = file
+                        .map_err(|err| err.to_string())
+                        .and_then(|file| {
+                            ground::fetched(file, size, full).map_err(|err| err.to_string())
+                        })
+                        .inspect_err(|err| debug!(err, realm, "no picture of the wallpaper"))
+                        .ok();
+                    Done::Asked {
+                        realm,
+                        size,
+                        epoch,
+                        picture,
+                    }
                 }
             }
             Job::Read {
@@ -173,6 +186,20 @@ async fn wallpaper(realm: &str, (width, height): Pixels) -> zbus::Result<std::fs
         .await?;
     let fd = reply.body().deserialize::<zbus::zvariant::OwnedFd>()?;
     Ok(std::os::fd::OwnedFd::from(fd).into())
+}
+
+/// A registry from before it kept pictures, rather than one without this picture.
+fn is_unsupported(err: &zbus::Error) -> bool {
+    matches!(err, zbus::Error::MethodError(name, ..)
+        if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod")
+}
+
+/// Whether `message` says that the registry lost its name. Asking the next one
+/// anything starts it, so it is never seen to be absent.
+fn is_departure(message: &zbus::Message) -> bool {
+    message.header().member().map(|member| member.as_str()) == Some("NameOwnerChanged")
+        && (message.body().deserialize::<(String, String, String)>())
+            .is_ok_and(|(_, before, _)| !before.is_empty())
 }
 
 async fn watch(tx: calloop::channel::Sender<Event>) -> zbus::Result<()> {
@@ -217,6 +244,9 @@ async fn watch(tx: calloop::channel::Sender<Event>) -> zbus::Result<()> {
     // ActiveChanged carries only an id; ListChanged carries accent updates.
     while let Some(event) = events.next().await {
         let Ok(message) = event else { continue };
+        if is_departure(&message) && tx.send(Event::RegistryLeft).is_err() {
+            break;
+        }
         let header = message.header();
         let event = match header.member().map(|member| member.as_str()) {
             Some("WallpaperChanged") => match message.body().deserialize() {
@@ -351,7 +381,39 @@ pub fn cycle(delta: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_accent;
+    use super::{is_departure, is_unsupported, parse_accent};
+
+    #[test]
+    fn every_registry_that_goes_is_noticed_even_if_the_next_is_there_already() {
+        let owner = |before: &str, after: &str| {
+            let bus = "org.freedesktop.DBus";
+            zbus::Message::signal("/org/freedesktop/DBus", bus, "NameOwnerChanged")
+                .unwrap()
+                .build(&(super::DEST, before, after))
+                .unwrap()
+        };
+        assert!(is_departure(&owner(":1.5", "")));
+        assert!(is_departure(&owner(":1.5", ":1.9")));
+        // What the first one is asked meanwhile must not be asked twice.
+        assert!(!is_departure(&owner("", ":1.5")));
+    }
+
+    #[test]
+    fn a_registry_without_pictures_is_told_from_one_without_this_picture() {
+        let call = zbus::Message::method_call(super::PATH, "Wallpaper")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let error = |name: &str| {
+            let reply = zbus::Message::error(&call.header(), name).unwrap();
+            zbus::Error::from(reply.build(&"no").unwrap())
+        };
+        assert!(is_unsupported(&error(
+            "org.freedesktop.DBus.Error.UnknownMethod"
+        )));
+        assert!(!is_unsupported(&error("org.freedesktop.DBus.Error.Failed")));
+        assert!(!is_unsupported(&zbus::Error::InvalidReply));
+    }
 
     #[test]
     fn a_registry_accent_becomes_an_rgb_triple() {

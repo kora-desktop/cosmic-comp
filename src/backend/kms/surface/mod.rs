@@ -1489,11 +1489,13 @@ impl SurfaceThreadState {
         // Idle, or it fires into on_estimated_vblank's unreachable!() and wedges output.
         // A pending shutdown overrides the hold: those frames carry the fade to black,
         // and the black plate is what the exit freeze should latch.
-        let (logout_hold, shutdown_pending) = {
+        // A wallpaper in view that has to be read back holds its output the same way.
+        let (hold, shutdown_pending) = {
             let shell = self.shell.read();
-            (shell.logout_hold, shell.shutdown_fade.is_some())
+            let reading = (shell.grounds.held()).any(|output| *output == self.output);
+            (shell.logout_hold || reading, shell.shutdown_fade.is_some())
         };
-        if logout_hold && !shutdown_pending {
+        if hold && !shutdown_pending {
             if let QueueState::WaitingForEstimatedVBlankAndQueued {
                 estimated_vblank, ..
             } = std::mem::replace(&mut self.state, QueueState::Idle)

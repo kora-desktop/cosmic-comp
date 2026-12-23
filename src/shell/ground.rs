@@ -37,6 +37,9 @@ pub const CROSSFADE: Duration = Duration::from_millis(350);
 pub const SWITCH_WAIT: Duration = Duration::from_millis(120);
 /// The longest a new session stays behind the last one's frame for its picture.
 pub const REVEAL_WAIT: Duration = Duration::from_secs(8);
+/// The longest a screen keeps its last frame while the wallpaper that was on it
+/// is read back.
+const READ_BACK: Duration = Duration::from_millis(500);
 /// How long another workspace's wallpaper stands in for one that has no picture.
 /// By then its own client would have drawn it: the file is gone or damaged.
 const NO_PICTURE: Duration = Duration::from_secs(10);
@@ -250,6 +253,8 @@ pub enum Done {
         /// `None` when the registry has no such picture to give.
         picture: Option<Fetched>,
     },
+    /// The registry is one that has no pictures at all.
+    Unsupported { realm: String, epoch: u64 },
     Read {
         realm: String,
         size: Pixels,
@@ -294,7 +299,20 @@ pub struct Grounds {
     /// The realm a switch waits for.
     expected: Option<String>,
     outputs: HashMap<Output, Ground<Picture>>,
+    /// Outputs whose own wallpaper went, until the picture of it is read.
+    lost: HashMap<Output, Lost>,
+    /// The registry has no pictures: every desktop is left as it is.
+    unsupported: bool,
+    /// Outputs to redraw for something outside [`Self::tend`].
+    stale: Vec<Output>,
     next_id: u64,
+}
+
+/// The picture an output waits for with its last frame up.
+struct Lost {
+    key: Key,
+    id: u64,
+    since: Instant,
 }
 
 impl std::fmt::Debug for Grounds {
@@ -332,6 +350,18 @@ impl Grounds {
     pub fn registry_left(&mut self) {
         self.asked.clear();
         self.registries += 1;
+        self.unsupported = false;
+    }
+
+    /// Drop everything: with an older registry nothing stands in for anything.
+    fn stand_down(&mut self) {
+        self.unsupported = true;
+        self.asked.clear();
+        self.kept.clear();
+        self.loaded.clear();
+        self.lost.clear();
+        self.stale
+            .extend(self.outputs.drain().map(|(output, _)| output));
     }
 
     pub fn wallpaper_changed(&mut self, realm: &str) {
@@ -384,6 +414,11 @@ impl Grounds {
                     self.loaded.insert(key, Picture { realm, id, buffer });
                 }
             }
+            Done::Unsupported { realm, epoch } => {
+                if epoch == self.epoch(&realm) {
+                    self.stand_down();
+                }
+            }
             Done::Read {
                 realm,
                 size,
@@ -392,6 +427,7 @@ impl Grounds {
             } => {
                 let key = (realm, size);
                 self.reading.remove(&(key.clone(), id));
+                self.found(&key, id, buffer.as_ref());
                 let current = self.kept.get(&key).is_some_and(|kept| kept.id == id);
                 match buffer {
                     Some(buffer) if current => {
@@ -438,47 +474,87 @@ impl Grounds {
     }
 
     pub fn leave(&mut self, output: &Output, realm: &str, own: bool) {
-        if self.jobs.is_some() {
+        if self.jobs.is_some() && !self.unsupported {
+            self.lost.remove(output);
             let ground = self.outputs.entry(output.clone()).or_default();
             ground.leave(realm, own, Instant::now());
         }
     }
 
     /// `realm`'s own wallpaper went from `output` while it was in view: a new
-    /// one is coming, and the one it replaces stays until then.
+    /// one is coming, and the one it replaces stays until then. Its picture has
+    /// to be read first, and the output keeps its last frame for that long.
     pub fn surface_lost(&mut self, output: &Output, realm: &str, size: Pixels) {
         let key = (realm.to_string(), size);
-        let Some(kept) = self.kept.get(&key) else {
+        let (Some(jobs), Some(kept)) = (&self.jobs, self.kept.get(&key)) else {
             return;
         };
         let (id, file) = match &kept.replaced {
             Some((id, file, since)) if since.elapsed() < REPLACED => (*id, file),
             _ => (kept.id, &kept.file),
         };
-        // Here rather than in a job: the next frame has nothing else to show.
-        match read(file, size) {
-            Ok(buffer) => {
-                let ground = self.outputs.entry(output.clone()).or_default();
+        if !(self.lost.values()).any(|lost| lost.id == id && lost.key == key) {
+            jobs(Job::Read {
+                realm: realm.to_string(),
+                size,
+                id,
+                file: file.clone(),
+            });
+        }
+        let since = Instant::now();
+        self.lost.insert(output.clone(), Lost { key, id, since });
+    }
+
+    /// Picture `id` was read, or could not be: the outputs it was lost on go on.
+    fn found(&mut self, key: &Key, id: u64, buffer: Option<&Painting>) {
+        let Self {
+            lost,
+            outputs,
+            stale,
+            ..
+        } = self;
+        lost.retain(|output, lost| {
+            if lost.id != id || lost.key != *key {
+                return true;
+            }
+            if let Some(buffer) = buffer {
+                let ground = outputs.entry(output.clone()).or_default();
                 ground.under = Some(Under::Picture(Picture {
-                    realm: realm.to_string(),
+                    realm: key.0.clone(),
                     id,
-                    buffer,
+                    buffer: buffer.clone(),
                 }));
                 ground.over = None;
             }
-            Err(error) => tracing::warn!(%error, "could not keep the last wallpaper"),
-        }
+            stale.push(output.clone());
+            false
+        });
+    }
+
+    /// The outputs that keep their last frame for now.
+    pub fn held(&self) -> impl Iterator<Item = &Output> {
+        self.lost.keys()
     }
 
     /// Bring every output up to date. `cut` shows a picture at once instead of
     /// fading it in. The outputs whose picture changed.
     pub fn tend(&mut self, screens: &[Screen], cut: bool, now: Instant) -> Vec<Output> {
+        let mut changed = std::mem::take(&mut self.stale);
         let Some(known) = self.jobs.as_ref().and(self.known.clone()) else {
-            return Vec::new();
+            return changed;
         };
+        if self.unsupported {
+            return changed;
+        }
+        self.lost.retain(|output, lost| {
+            let wait = now.saturating_duration_since(lost.since) < READ_BACK;
+            if !wait {
+                changed.push(output.clone());
+            }
+            wait
+        });
         // The switch it waited for is over.
         (self.expected).take_if(|realm| screens.iter().any(|screen| screen.realm == *realm));
-        let mut changed = Vec::new();
         let mut wanted: HashSet<Key> = HashSet::new();
         for screen in screens {
             let key = (screen.realm.clone(), screen.size);
@@ -590,15 +666,16 @@ impl Grounds {
             .is_some_and(|ground| ground.shows(|under| under.realm == realm))
     }
 
-    /// Whether some picture fills `output`.
+    /// Whether some picture fills `output`, or is about to.
     pub fn covers(&self, output: &Output) -> bool {
-        (self.outputs.get(output)).is_some_and(|ground| ground.shows(|_| true))
+        self.lost.contains_key(output)
+            || (self.outputs.get(output)).is_some_and(|ground| ground.shows(|_| true))
     }
 
     /// Whether `realm`'s picture may still come. Before the registry answers
     /// nobody knows whose it will be.
     pub fn may_come(&self, realm: &str, size: Pixels) -> bool {
-        if self.jobs.is_none() {
+        if self.jobs.is_none() || self.unsupported {
             return false;
         }
         self.known.as_ref().is_none_or(|known| {
@@ -952,9 +1029,17 @@ mod tests {
 
         // The client drops its surface for the change: the old picture stays
         // whole, and the new one comes in over it.
+        // Reading that is not the event loop's to do: the last frame stays.
         grounds.surface_lost(&output, "home", (8, 4));
+        assert!(grounds.held().eq([&output]));
+        assert!(grounds.covers(&output), "nothing to freeze the screen for");
         let bare = [screen(&output, "home", false)];
         grounds.tend(&bare, false, now);
+        let old = asked.try_recv().unwrap();
+        assert!(matches!(&old, Job::Read { id, .. } if *id == before));
+        answer(&mut grounds, old);
+        assert_eq!(grounds.held().count(), 0);
+        assert!(grounds.tend(&bare, false, now).contains(&output));
         answer(&mut grounds, asked.try_recv().unwrap());
         grounds.tend(&bare, false, now);
         let ground = &grounds.outputs[&output];
@@ -992,6 +1077,91 @@ mod tests {
         // A new registry may know better.
         grounds.registry_left();
         grounds.tend(&bare, false, Instant::now());
+        assert!(asked.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_wallpaper_that_cannot_be_read_back_does_not_hold_the_screen() {
+        let mut grounds = Grounds::default();
+        let asked = jobs(&mut grounds);
+        let output = output("a");
+        let now = Instant::now();
+        grounds.set_known(vec!["home".into()]);
+        grounds.tend(&[screen(&output, "home", true)], false, now);
+        answer(&mut grounds, asked.try_recv().unwrap());
+        grounds.surface_lost(&output, "home", (8, 4));
+        let bare = [screen(&output, "home", false)];
+        grounds.tend(&bare, false, now);
+        assert_eq!(grounds.held().count(), 1);
+        let late = Instant::now() + READ_BACK;
+        assert!(grounds.tend(&bare, false, late).contains(&output));
+        assert_eq!(grounds.held().count(), 0);
+    }
+
+    #[test]
+    fn another_registry_is_asked_for_every_wallpaper_again() {
+        let mut grounds = Grounds::default();
+        let asked = jobs(&mut grounds);
+        let output = output("a");
+        let now = Instant::now();
+        grounds.set_known(vec!["home".into(), "work".into()]);
+        let up = [screen(&output, "home", true)];
+        for _ in 0..2 {
+            grounds.tend(&up, false, now);
+            answer(&mut grounds, asked.try_recv().unwrap());
+        }
+        grounds.tend(&up, false, now);
+        assert!(asked.try_recv().is_err(), "it has them all");
+
+        // It tells of no change to a wallpaper it was never asked for.
+        grounds.registry_left();
+        assert_eq!(grounds.kept.len(), 2, "what the last one gave still stands");
+        let mut again = Vec::new();
+        for _ in 0..2 {
+            grounds.tend(&up, false, now);
+            let job = asked.try_recv().unwrap();
+            if let Job::Ask { realm, .. } = &job {
+                again.push(realm.clone());
+            }
+            answer(&mut grounds, job);
+        }
+        again.sort();
+        assert_eq!(again, ["home", "work"]);
+    }
+
+    #[test]
+    fn with_a_registry_that_has_no_pictures_a_switch_is_as_it_was() {
+        let mut grounds = Grounds::default();
+        let asked = jobs(&mut grounds);
+        let output = output("a");
+        let now = Instant::now();
+        grounds.set_known(vec!["home".into(), "work".into()]);
+        grounds.tend(&[screen(&output, "home", true)], false, now);
+        let Job::Ask { realm, epoch, .. } = asked.try_recv().unwrap() else {
+            panic!()
+        };
+        // Left before it said so: what stood in goes.
+        grounds.leave(&output, "home", true);
+        let work = [screen(&output, "work", false)];
+        grounds.tend(&work, true, now);
+        assert!(grounds.view(&work[0], "work", now).behind.is_some());
+        let unsupported = Done::Unsupported { realm, epoch };
+        grounds.done(unsupported);
+        assert_eq!(grounds.tend(&work, false, now), vec![output.clone()]);
+        assert_eq!(grounds.view(&work[0], "work", now), View::default());
+
+        // And from then on nothing does, nor is anything waited or asked for.
+        assert!(!grounds.expect("home", &[(8, 4)]));
+        grounds.leave(&output, "work", true);
+        let home = [screen(&output, "home", false)];
+        assert!(grounds.tend(&home, true, now).is_empty());
+        assert_eq!(grounds.view(&home[0], "home", now), View::default());
+        assert!(!grounds.may_come("home", (8, 4)));
+        assert!(asked.try_recv().is_err());
+
+        // A newer one that takes its place is asked.
+        grounds.registry_left();
+        grounds.tend(&home, false, now);
         assert!(asked.try_recv().is_ok());
     }
 
