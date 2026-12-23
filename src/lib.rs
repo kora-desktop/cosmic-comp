@@ -263,12 +263,7 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
     // init event loop
     let mut event_loop = EventLoop::try_new().with_context(|| "Failed to initialize event loop")?;
     utils::iced::set_loop_signal(event_loop.get_signal());
-    let (loaded, fonts) = calloop::ping::make_ping().with_context(|| "Failed to create a ping")?;
-    event_loop
-        .handle()
-        .insert_source(fonts, |(), _, state| theme::apply_theme(state))
-        .map_err(|_| anyhow::anyhow!("Failed to wait for the fonts"))?;
-    utils::iced::load_system_fonts(move || loaded.ping());
+    utils::iced::load_bundled_fonts();
     // init wayland
     let (display, socket) = init_wayland_display(&mut event_loop)?;
     // init state
@@ -283,6 +278,14 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
     // init backend
     backend::init_backend_auto(&display, &mut event_loop, &mut state)?;
     utils::timing::mark("backend-ready");
+
+    // Only now: a cold disk reads what the first frame needs before the machine's fonts.
+    let (loaded, fonts) = calloop::ping::make_ping().with_context(|| "Failed to create a ping")?;
+    event_loop
+        .handle()
+        .insert_source(fonts, |(), _, state| theme::apply_theme(state))
+        .map_err(|_| anyhow::anyhow!("Failed to wait for the fonts"))?;
+    utils::iced::load_system_fonts(move || loaded.ping());
 
     if let Err(err) = theme::watch_theme(event_loop.handle()) {
         warn!(?err, "Failed to watch theme");
