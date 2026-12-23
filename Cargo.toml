@@ -105,12 +105,12 @@ xdg = "^3.0"
 xkbcommon = "0.9"
 zbus = "5.14.0"
 # Kora's D-Bus contracts, from the client crates in kora-sdk (MIT).
-kora-capture-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "e272c61f9633e83d7e3ea08e5dc4da3e365376ad" }
-kora-notifications-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "e272c61f9633e83d7e3ea08e5dc4da3e365376ad" }
+kora-capture-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
+kora-notifications-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
 kora-stt-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "e272c61f9633e83d7e3ea08e5dc4da3e365376ad" }
-kora-game-mode-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "e272c61f9633e83d7e3ea08e5dc4da3e365376ad" }
+kora-game-mode-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
 kora-workspaces-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "302e8df2556353c9b66bb694d4e448985bdf0dca" }
-kora-window-places-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "e272c61f9633e83d7e3ea08e5dc4da3e365376ad" }
+kora-window-places-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
 memmap2 = "0.9"
 profiling = { version = "1.0" }
 rustix = { version = "1.1.4", features = ["fs", "process", "thread"] }
