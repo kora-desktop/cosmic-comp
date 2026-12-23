@@ -263,6 +263,12 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
     // init event loop
     let mut event_loop = EventLoop::try_new().with_context(|| "Failed to initialize event loop")?;
     utils::iced::set_loop_signal(event_loop.get_signal());
+    let (loaded, fonts) = calloop::ping::make_ping().with_context(|| "Failed to create a ping")?;
+    event_loop
+        .handle()
+        .insert_source(fonts, |(), _, state| theme::apply_theme(state))
+        .map_err(|_| anyhow::anyhow!("Failed to wait for the fonts"))?;
+    utils::iced::load_system_fonts(move || loaded.ping());
     // init wayland
     let (display, socket) = init_wayland_display(&mut event_loop)?;
     // init state

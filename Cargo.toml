@@ -109,8 +109,9 @@ kora-workspaces-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git"
 kora-window-places-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
 memmap2 = "0.9"
 profiling = { version = "1.0" }
-rustix = { version = "1.1.4", features = ["fs", "process"] }
+rustix = { version = "1.1.4", features = ["fs", "process", "thread"] }
 rand = "0.10"
+sys-locale = "0.3.2"
 # CLI arguments
 clap_lex = "1.0"
 parking_lot = "0.12.5"

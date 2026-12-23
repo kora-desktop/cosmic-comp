@@ -160,11 +160,17 @@ fn reload_theme(state: &mut State) {
     new_theme.workspace_accent = state.common.theme.workspace_accent;
     new_theme.set_reduced_motion(state.common.theme.reduced_motion);
     new_theme.maximized_padding = state.common.theme.maximized_padding;
-    state.common.theme = new_theme.clone();
+    state.common.theme = new_theme;
+    apply_theme(state);
+}
+
+/// Hand the theme to everything on screen, which lays its text out again.
+pub fn apply_theme(state: &mut State) {
+    let theme = state.common.theme.clone();
     let shell = state.common.shell.clone();
     let mut workspace_guard = state.common.workspace_state.update();
     shell.write().set_theme(
-        new_theme,
+        theme,
         &state.common.xdg_activation_state,
         &mut workspace_guard,
     );
