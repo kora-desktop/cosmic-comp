@@ -14711,6 +14711,13 @@ impl Shell {
             indicator.set_theme(theme.clone());
         }
 
+        for output in self.outputs() {
+            overview::set_theme(output, &theme);
+        }
+        for seat in self.seats.iter() {
+            grabs::set_open_menu_theme(seat, &theme);
+        }
+
         // Update zoom UI elements on all outputs
         if self.zoom_state.is_some() {
             for output in self.outputs().cloned().collect::<Vec<_>>() {

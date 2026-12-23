@@ -55,6 +55,20 @@ fn exit_test_grab(
     }
 }
 
+/// An open menu kept the theme and the fonts it was opened with.
+#[test]
+fn a_new_theme_reaches_an_open_menu() {
+    let event_loop = calloop::EventLoop::<State>::try_new().unwrap();
+    let mut seats = smithay::input::SeatState::<State>::new();
+    let seat = seats.new_seat("menu-theme");
+    set_open_menu_theme(&seat, &CompTheme::default());
+    let grab = exit_test_grab(&seat, event_loop.handle(), true, false);
+    let light = CompTheme::new(Arc::new(DEFAULT_THEME_PAIR.load(false)), false);
+    set_open_menu_theme(&seat, &light);
+    let iced = grab.elements.lock().unwrap()[0].iced.clone();
+    assert!(iced.with_theme(|theme| !theme.is_dark));
+}
+
 #[test]
 fn dismissed_menu_releases_input_and_callback_before_releasing_its_image() {
     use std::sync::atomic::AtomicUsize;

@@ -289,11 +289,15 @@ fn load_fonts() {
 /// busy disk that takes seconds, which the first label or title would wait for.
 /// `loaded` is called once other scripts can be drawn too.
 pub fn load_system_fonts(loaded: impl FnOnce() + Send + 'static) {
-    if !iced_graphics::text::set_system_fonts(false) {
+    if !load_bundled_fonts() {
         return;
     }
-    load_fonts();
     let read = move || {
+        // Behind everything a session starts with. Per thread on Linux.
+        let thread = Some(rustix::thread::gettid());
+        if let Err(error) = rustix::process::setpriority_process(thread, 10) {
+            tracing::debug!(%error, "fonts are read at the usual priority");
+        }
         add_system_fonts();
         loaded();
     };
@@ -302,11 +306,17 @@ pub fn load_system_fonts(loaded: impl FnOnce() + Send + 'static) {
     }
 }
 
-fn add_system_fonts() {
-    // Behind everything a session starts with. Per thread on Linux.
-    if let Err(error) = rustix::process::setpriority_process(Some(rustix::thread::gettid()), 10) {
-        tracing::debug!(%error, "fonts are read at the usual priority");
+/// Starts the font system with icetron's fonts alone. False if it already has the machine's.
+pub fn load_bundled_fonts() -> bool {
+    let alone = iced_graphics::text::set_system_fonts(false);
+    if alone {
+        load_fonts();
     }
+    alone
+}
+
+/// Adds the machine's fonts, reading them on this thread.
+pub fn add_system_fonts() {
     let started = Instant::now();
     let fonts = || font_system().write().expect("Write font system");
     // Added to a copy: text laid out by now names its fonts by their number.
