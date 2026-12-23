@@ -15,6 +15,8 @@ export CC_STATE=${CC_STATE:-$(mktemp -d "${TMPDIR:-/tmp}/focus-check.XXXXXX")}
 export CC_OUTPUTS=2 CC_SIZE=${CC_SIZE:-2560x800}
 cargo build --quiet --manifest-path "$here/Cargo.toml"
 bin=$here/target/debug/focus-check
+# shellcheck source=tools/headless/in-workspace.sh
+. "$here/../headless/in-workspace.sh"
 "$hl" up >/dev/null
 trap '"$hl" down' EXIT
 half=$((${CC_SIZE%x*} / 2)) height=${CC_SIZE#*x}

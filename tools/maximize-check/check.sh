@@ -12,16 +12,8 @@ export CC_STATE=${CC_STATE:-$(mktemp -d "${TMPDIR:-/tmp}/maximize-check.XXXXXX")
 cargo build --quiet --manifest-path "$here/Cargo.toml"
 bin=$here/target/debug/maximize-check
 cfg=$CC_STATE/home/.config/cosmic/com.system76.CosmicComp/v1
-# A client lands in its workspace slice's realm, shown only while a registry calls it active.
-ws=$(grep -o 'workspace-[A-Za-z0-9_-]*\.slice' /proc/self/cgroup | tail -n1 | sed 's/^workspace-//; s/\.slice$//' || true)
-if [ -n "$ws" ]; then
-	reg=${GRANTS_CHECK:-}
-	if [ -z "$reg" ]; then
-		cargo build --quiet --manifest-path "$here/../grants-check/Cargo.toml"
-		reg=$here/../grants-check/target/debug/grants-check
-	fi
-	export CC_BUS_SERVICE="exec '$reg' registry allow '$ws' none ''" COSMIC_WORKSPACES=1
-fi
+# shellcheck source=tools/headless/in-workspace.sh
+. "$here/../headless/in-workspace.sh"
 
 # padding RON: written whole, as cosmic-config does, so the watcher never reads half a value.
 padding() { printf '%s' "$1" >"$cfg/.maximized_padding" && mv "$cfg/.maximized_padding" "$cfg/maximized_padding"; }
@@ -75,6 +67,7 @@ expect left-40 "92 40 1788 1000"
 stop
 
 start bottom
+expect before-repeated "40 40 1840 948"
 # Each press cuts off the motion of the one before.
 for _ in 1 2 3 4; do DISPLAY=$(cat "$CC_STATE/display") xdotool key --delay 0 super+m; sleep 0.08; done
 expect repeated "40 40 1840 948"

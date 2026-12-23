@@ -143,8 +143,8 @@ stays up without the keyboard, as a screenshot's flash does, the key is a paste
 and must find that picture, not the text copied before.
 
 Inside a Kora workspace every client lands in that workspace's realm, which
-shows only while a registry calls it active: pass a stand-in
-`inc.kora.Workspaces1` service in `CC_BUS_SERVICE`.
+shows only while a registry calls it active: the check starts a stand-in one
+(`tools/headless/in-workspace.sh`).
 
 ## Input while locked
 
