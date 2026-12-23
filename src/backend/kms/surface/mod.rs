@@ -29,7 +29,6 @@ use smithay::{
     backend::{
         allocator::{
             Fourcc,
-            dmabuf::Dmabuf,
             format::FormatSet,
             gbm::{GbmAllocator, GbmBuffer},
         },
@@ -109,7 +108,7 @@ use std::{
 mod timings;
 pub use self::timings::Timings;
 
-use super::{drm_helpers, night_shift, render::gles::GbmGlowBackend};
+use super::{backdrop::Backdrop, drm_helpers, night_shift, render::gles::GbmGlowBackend};
 use smithay::reexports::drm::control::Device as ControlDevice;
 
 #[cfg(feature = "debug")]
@@ -180,7 +179,7 @@ pub fn handoff_active() -> bool {
 }
 
 struct AdoptFrame {
-    dmabuf: Dmabuf,
+    backdrop: Backdrop,
     texture: Option<GlesTexture>,
     /// Stable: a fresh `Id` per frame would force a full repaint every frame.
     id: smithay::backend::renderer::element::Id,
@@ -190,10 +189,10 @@ struct AdoptFrame {
 }
 
 impl AdoptFrame {
-    fn new(dmabuf: Dmabuf) -> Self {
+    fn new(backdrop: Backdrop) -> Self {
         HANDOFF_OVERLAYS.fetch_add(1, Ordering::Relaxed);
         Self {
-            dmabuf,
+            backdrop,
             texture: None,
             id: smithay::backend::renderer::element::Id::new(),
             started: std::time::Instant::now(),
@@ -354,7 +353,7 @@ pub enum ThreadCommand {
     ScheduleRender,
     AdaptiveSyncAvailable(SyncSender<Result<VrrSupport>>),
     UseAdaptiveSync(AdaptiveSync),
-    AdoptFrozenFrame(Dmabuf),
+    AdoptFrozenFrame(Backdrop),
     AllowFrameFlags(bool, FrameFlags),
     End,
     DpmsOff,
@@ -564,10 +563,10 @@ impl Surface {
     }
 
     /// Hand the frozen frame to the render thread (see [`AdoptFrame`]).
-    pub fn adopt_frozen_frame(&self, dmabuf: Dmabuf) {
+    pub fn adopt_frozen_frame(&self, backdrop: Backdrop) {
         let _ = self
             .thread_command
-            .send(ThreadCommand::AdoptFrozenFrame(dmabuf));
+            .send(ThreadCommand::AdoptFrozenFrame(backdrop));
     }
 
     pub fn set_mirroring(&mut self, output: Option<Output>) {
@@ -901,9 +900,9 @@ fn surface_thread(
             Event::Msg(ThreadCommand::UseAdaptiveSync(vrr)) => {
                 state.vrr_mode = vrr;
             }
-            Event::Msg(ThreadCommand::AdoptFrozenFrame(dmabuf)) => {
+            Event::Msg(ThreadCommand::AdoptFrozenFrame(backdrop)) => {
                 crate::spin::bump(crate::spin::CMD_ADOPT);
-                state.adopt = Some(AdoptFrame::new(dmabuf));
+                state.adopt = Some(AdoptFrame::new(backdrop));
                 // Same guard as ScheduleRender: redraw needs the active seat, which does
                 // not exist until startup completes (panics "No seat?").
                 if startup_done.load(Ordering::SeqCst) {
@@ -1825,11 +1824,10 @@ impl SurfaceThreadState {
                 });
             }
             if adopt.texture.is_none() {
-                let dmabuf = adopt.dmabuf.clone();
-                match renderer.glow_renderer_mut().import_dmabuf(&dmabuf, None) {
+                match adopt.backdrop.import(renderer.glow_renderer_mut()) {
                     Ok(tex) => adopt.texture = Some(tex),
                     Err(err) => {
-                        warn!(?err, "adopt: import_dmabuf failed; dropping backdrop");
+                        warn!(?err, "adopt: import failed; dropping backdrop");
                         self.adopt = None;
                     }
                 }

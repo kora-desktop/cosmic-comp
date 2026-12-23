@@ -38,7 +38,7 @@ pub const SWITCH_WAIT: Duration = Duration::from_millis(120);
 /// The longest a new session stays behind the last one's frame for its picture.
 pub const REVEAL_WAIT: Duration = Duration::from_secs(8);
 /// How much of that a registry that says nothing at all gets.
-const REGISTRY_WAIT: Duration = Duration::from_secs(2);
+pub const REGISTRY_WAIT: Duration = Duration::from_secs(2);
 /// The longest a screen keeps its last frame while the wallpaper that was on it
 /// is read back.
 const READ_BACK: Duration = Duration::from_millis(500);
@@ -780,6 +780,16 @@ fn small(file: &File, size: Pixels) -> io::Result<Painting> {
         }
         Ok(())
     })
+}
+
+/// The whole of a picture of `size` the registry handed over.
+pub fn whole(file: &File, size: Pixels) -> io::Result<Vec<u8>> {
+    if size.0 == 0 || size.1 == 0 || file.metadata()?.len() != length(size) as u64 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut pixels = vec![0; length(size)];
+    file.read_exact_at(&mut pixels, 0)?;
+    Ok(pixels)
 }
 
 /// What the registry handed over, if it is a picture of `size`.

@@ -8,6 +8,8 @@
 //! Two things gate it: `COSMIC_WORKSPACES` decides whether the session runs
 //! workspaces at all, and [`Registry`] says whether one is actually answering.
 
+use std::time::Instant;
+
 use calloop::LoopHandle;
 use futures_executor::ThreadPool;
 use tracing::{debug, warn};
@@ -133,7 +135,10 @@ fn work(job: Job, tx: calloop::channel::Sender<Event>) {
                 epoch,
                 full,
             } => {
-                let file = futures_executor::block_on(wallpaper(&realm, size));
+                let file = futures_executor::block_on(async {
+                    let conn = CONNECTION.get().ok_or(zbus::Error::InvalidReply)?;
+                    wallpaper(conn, &realm, size).await
+                });
                 if file.as_ref().is_err_and(is_unsupported) {
                     debug!("the workspace registry has no pictures of wallpapers");
                     Done::Unsupported { realm, epoch }
@@ -173,8 +178,11 @@ fn work(job: Job, tx: calloop::channel::Sender<Event>) {
 }
 
 /// `realm`'s wallpaper as its own client draws it at `size`.
-async fn wallpaper(realm: &str, (width, height): Pixels) -> zbus::Result<std::fs::File> {
-    let conn = CONNECTION.get().ok_or(zbus::Error::InvalidReply)?;
+async fn wallpaper(
+    conn: &zbus::Connection,
+    realm: &str,
+    (width, height): Pixels,
+) -> zbus::Result<std::fs::File> {
     let reply = conn
         .call_method(
             Some(DEST),
@@ -186,6 +194,41 @@ async fn wallpaper(realm: &str, (width, height): Pixels) -> zbus::Result<std::fs
         .await?;
     let fd = reply.body().deserialize::<zbus::zvariant::OwnedFd>()?;
     Ok(std::os::fd::OwnedFd::from(fd).into())
+}
+
+/// The wallpaper of the workspace this session opens on, before the event loop runs.
+///
+/// The first of these waits up to [`ground::REGISTRY_WAIT`], the next ones only for
+/// what is left of that.
+pub fn opening_wallpaper(size: Pixels) -> Option<Vec<u8>> {
+    static UNTIL: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    if !enabled() {
+        return None;
+    }
+    let until = *UNTIL.get_or_init(|| Instant::now() + ground::REGISTRY_WAIT);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let named = std::thread::Builder::new().name("wallpaper".into());
+    let asked = named.spawn(move || {
+        let file = futures_executor::block_on(async {
+            active_wallpaper(&zbus::Connection::session().await?, size).await
+        });
+        let picture = file
+            .map_err(|err| err.to_string())
+            .and_then(|file| ground::whole(&file, size).map_err(|err| err.to_string()))
+            .inspect_err(|err| debug!(err, "no wallpaper to open on"));
+        let _ = tx.send(picture.ok());
+    });
+    asked.ok()?;
+    rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+        .ok()
+        .flatten()
+}
+
+async fn active_wallpaper(conn: &zbus::Connection, size: Pixels) -> zbus::Result<std::fs::File> {
+    let reply = conn
+        .call_method(Some(DEST), PATH, Some(DEST), "Active", &())
+        .await?;
+    wallpaper(conn, &reply.body().deserialize::<String>()?, size).await
 }
 
 /// A registry from before it kept pictures, rather than one without this picture.
@@ -381,7 +424,53 @@ pub fn cycle(delta: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_departure, is_unsupported, parse_accent};
+    use super::{active_wallpaper, is_departure, is_unsupported, parse_accent};
+
+    struct Desk;
+
+    #[zbus::interface(name = "inc.kora.Workspaces1")]
+    impl Desk {
+        fn active(&self) -> String {
+            "home".into()
+        }
+
+        fn wallpaper(
+            &self,
+            workspace: &str,
+            width: u32,
+            height: u32,
+        ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+            if workspace != "home" {
+                return Err(zbus::fdo::Error::Failed("another workspace".into()));
+            }
+            let path = std::env::temp_dir().join(format!("wallpaper-{}", std::process::id()));
+            std::fs::write(&path, [7u8; 4].repeat((width * height) as usize)).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            Ok(std::os::fd::OwnedFd::from(file).into())
+        }
+    }
+
+    #[test]
+    fn a_session_opens_on_the_active_workspaces_wallpaper() {
+        let Some(bus) = crate::dbus::private_bus::PrivateBus::start() else {
+            eprintln!("no dbus-daemon; skipping");
+            return;
+        };
+        zbus::block_on(async {
+            let session = bus.connect().await;
+            assert!(active_wallpaper(&session, (8, 4)).await.is_err());
+            let registry = bus.connect().await;
+            let server = registry.object_server();
+            server.at(super::PATH, Desk).await.unwrap();
+            registry.request_name(super::DEST).await.unwrap();
+            let file = active_wallpaper(&session, (8, 4)).await.unwrap();
+            let whole = super::ground::whole(&file, (8, 4)).unwrap();
+            assert_eq!(whole, [7; 8 * 4 * 4]);
+            assert!(super::ground::whole(&file, (4, 4)).is_err());
+            assert!(super::ground::whole(&file, (0, 0)).is_err());
+        });
+    }
 
     #[test]
     fn every_registry_that_goes_is_noticed_even_if_the_next_is_there_already() {
