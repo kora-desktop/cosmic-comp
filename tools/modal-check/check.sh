@@ -7,6 +7,8 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 hl=$here/../headless/headless.sh
+# shellcheck source=tools/headless/in-workspace.sh
+. "$here/../headless/in-workspace.sh"
 export CC_STATE=${CC_STATE:-$(mktemp -d "${TMPDIR:-/tmp}/modal-check.XXXXXX")}
 export CC_SIZE=${CC_SIZE:-1920x1080}
 cargo build --quiet --manifest-path "$here/Cargo.toml"

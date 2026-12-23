@@ -2066,10 +2066,11 @@ fn the_integrated_header_sets_its_name_and_lines_as_the_design_does() {
     let [first, second] = lines[..] else {
         panic!("two lines, drew {lines:?}");
     };
-    // The capture button is the 28px square around its 14px glyph.
+    // Every button is a square around its glyph, whatever the glyph's own size.
     let capture = icons[1];
-    let (left, right) = (capture.x - 7.0, capture.x + capture.width + 7.0);
-    let next = icons[2].x - 7.0;
+    let half = super::header_control_metrics(&*theme).control_size / 2.0;
+    let (left, right) = (capture.center_x() - half, capture.center_x() + half);
+    let next = icons[2].center_x() - half;
     for (what, gap) in [
         ("after the first line", left - first),
         ("before the second line", second - right),

@@ -6,6 +6,8 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 hl=$here/../headless/headless.sh
+# shellcheck source=tools/headless/in-workspace.sh
+. "$here/../headless/in-workspace.sh"
 xwd=${XWD:-$(command -v xwd || true)}
 [ -n "$xwd" ] || { echo "check: needs xwd (set XWD) to read the nested screen" >&2; exit 1; }
 export CC_STATE=${CC_STATE:-$(mktemp -d "${TMPDIR:-/tmp}/capture-check.XXXXXX")}

@@ -127,7 +127,8 @@ settings, each one flat colour, and counts them in a full-screen grim capture
 and in the X screen under the compositor. It fails unless the bar and the window
 are captured, a drawer marked with `kora_capture_exclusion_v1` is on screen but
 not captured, and a drawer marked then unmarked, never marked, or from a client
-that never binds the global, is captured. It needs `xwd`.
+that never binds the global, is captured. It needs `xwd`. Inside a Kora workspace it starts a
+stand-in registry, as the focus check does.
 
 ## Focus under an overlay
 
@@ -156,7 +157,7 @@ also opens the overview, an input method and a new window once locked. It then e
 screen without unlocking, starts one that never draws, and plugs in an output (`wlr-randr`): each
 must show one plain colour and pass nothing on. The lock shortcut must then raise a lock screen,
 and only then. Last, a lock screen must get the new size when its output is scaled or turned. Touch and pen are not
-covered: Xvfb has neither. Inside a Kora workspace, pass a stand-in registry in `CC_BUS_SERVICE`.
+covered: Xvfb has neither. Inside a Kora workspace it starts a stand-in registry, as the focus check does.
 
 ## Display grants
 
@@ -174,7 +175,7 @@ picker does over an app, and a third window that takes the keyboard. It fails un
 the parent focuses the dialog, keeps it in front and never reaches the parent, a scroll over the
 parent never reaches it either, both reach the parent again once the dialog is gone, and a
 dialog whose parent app exits is told its parent was destroyed. Touch is not covered: Xvfb has
-no touch device. Inside a Kora workspace, pass a stand-in registry in `CC_BUS_SERVICE`.
+no touch device. Inside a Kora workspace it starts a stand-in registry, as the focus check does.
 
 ## Space around maximized windows
 
