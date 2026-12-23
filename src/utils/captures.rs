@@ -217,6 +217,7 @@ impl Destination {
                 workspace: self.workspace.clone(),
                 poster: poster.map(text),
                 duration_ms,
+                clipboard: None,
             },
         }
     }
