@@ -419,7 +419,7 @@ fn entry_icon(
     resolve_app_icon(app?.icon.as_deref()?)
 }
 
-/// The icon of `window`'s app for its tab in a stack, as its own header shows it. Looked up
+/// The icon of `window`'s app for its tab in a stack, by app id or desktop entry. Looked up
 /// once: the row is built again several times a second.
 pub(super) fn tab_icon(window: &CosmicSurface) -> Option<super::header_bar::AppIcon> {
     #[derive(Default)]
