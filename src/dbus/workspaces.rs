@@ -188,8 +188,9 @@ fn work(job: Job, tx: calloop::channel::Sender<Event>) {
                 size,
             },
             Job::Note { turn, realm, files } => {
-                let noted = last_wallpaper::list()
-                    .map_or(Ok(()), |list| last_wallpaper::note(&list, turn, &realm, &files));
+                let noted = last_wallpaper::list().map_or(Ok(()), |list| {
+                    last_wallpaper::note(&list, turn, &realm, &files)
+                });
                 if let Err(err) = noted {
                     debug!(?err, "no word of this wallpaper for the next session");
                 }

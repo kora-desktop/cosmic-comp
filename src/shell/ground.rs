@@ -665,8 +665,8 @@ impl Grounds {
                 self.read(&key);
                 wanted.insert(key.clone());
                 // Opened on, before it was known whose desktop this is.
-                let mistaken = ground.since.is_none()
-                    && ground.shows(|under| under.realm != screen.realm);
+                let mistaken =
+                    ground.since.is_none() && ground.shows(|under| under.realm != screen.realm);
                 let open = ground.under.is_none() || mistaken;
                 if open {
                     ground.under = Some(if known.contains(&screen.realm) {
@@ -857,9 +857,7 @@ impl Grounds {
                 known.iter().any(|id| id == realm)
                     && self.asked.get(&(realm.to_string(), size)) != Some(&Asked::Refused)
             }
-            None => {
-                self.starting || now.saturating_duration_since(following) < REGISTRY_WAIT
-            }
+            None => self.starting || now.saturating_duration_since(following) < REGISTRY_WAIT,
         }
     }
 
