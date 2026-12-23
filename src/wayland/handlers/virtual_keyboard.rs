@@ -28,6 +28,14 @@ pub fn clear_active_virtual_keyboard_keymap(seat: &Seat<State>) {
     *data.active_virtual_keyboard_keymap.borrow_mut() = None;
 }
 
+/// Whether `device` is a client's virtual keyboard rather than one a person presses.
+pub fn is_virtual_keyboard<B: InputBackend>(device: &B::Device) -> bool
+where
+    <B as InputBackend>::Device: 'static,
+{
+    <dyn Any>::is::<VirtualKeyboardDevice>(device)
+}
+
 pub fn should_bypass_grab<B: InputBackend>(seat: &Seat<State>, device: &B::Device) -> bool
 where
     <B as InputBackend>::Device: 'static,

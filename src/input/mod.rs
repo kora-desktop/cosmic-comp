@@ -33,6 +33,8 @@ use crate::{
     utils::{prelude::*, process::workspaces_enabled, quirks::workspace_overview_is_open},
     wayland::handlers::{
         image_copy_capture::{SessionHolder, cursor_capture_constraints},
+        toplevel_visibility::{keyed_target, report_press},
+        virtual_keyboard::is_virtual_keyboard,
         xwayland_keyboard_grab::XWaylandGrabSeat,
     },
 };
@@ -482,6 +484,14 @@ impl State {
                                 if pastes && matches!(result, FilterResult::Forward) {
                                     let to = current_focus.as_ref().and_then(|f| f.wl_surface());
                                     crate::clipboard::paste_pressed(&seat, to.as_deref());
+                                }
+                                // A virtual keyboard is another client's doing, not a person's.
+                                if state == KeyState::Pressed
+                                    && matches!(result, FilterResult::Forward)
+                                    && !sym.is_modifier_key()
+                                    && !is_virtual_keyboard::<B>(&event.device())
+                                {
+                                    report_press(data, keyed_target(current_focus));
                                 }
 
                                 if (matches!(result, FilterResult::Forward)
@@ -1521,6 +1531,9 @@ impl State {
 
                 let ptr = seat.get_pointer().unwrap();
                 if pass_event {
+                    if event.state() == ButtonState::Pressed {
+                        report_press(self, ptr.current_focus());
+                    }
                     ptr.button(
                         self,
                         &ButtonEvent {
@@ -2028,6 +2041,7 @@ impl State {
                         Shell::set_focus(self, Some(&target), &seat, Some(serial), false);
                     }
 
+                    report_press(self, under.as_ref().map(|(target, _)| target.clone()));
                     fingers::down(
                         &seat,
                         self,
@@ -2331,6 +2345,9 @@ impl State {
                         let serial = SERIAL_COUNTER.next_serial();
                         match event.tip_state() {
                             TabletToolTipState::Down => {
+                                // The pointer follows the pen.
+                                let under = seat.get_pointer().and_then(|p| p.current_focus());
+                                report_press(self, under);
                                 tool.down(
                                     self,
                                     &tool::DownEvent {
