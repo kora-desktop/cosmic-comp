@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Game mode draws only the game and the game's own windows on the game's desktop, so an
+//! ordinary window there can't be seen or typed into. It never stays: it goes to an ordinary
+//! desktop when it is asked for, and as soon as it is found there.
+
+use super::*;
+use crate::dbus::game_mode::{LAUNCHER_APP_ID, app_id_of, is_game_child};
+
+/// How far up a chain of dialogs to look, so a loop of parents ends.
+const PARENTS: usize = 8;
+
+/// Kept on a window the person asked for while game mode hid it: it is an ordinary app, even when
+/// game mode's controller started it.
+struct AskedFor;
+
+pub fn was_asked_for(window: &CosmicSurface) -> bool {
+    window.user_data().get::<AskedFor>().is_some()
+}
+
+/// What decides whether an ordinary window may live on a desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DesktopFacts<H> {
+    handle: H,
+    /// A game's, or another fullscreen window's.
+    taken: bool,
+    empty: bool,
+}
+
+/// The desktop a window leaving a game's goes to: the first of `wanted` that is ordinary, else
+/// one that holds windows, else an empty one. A window that is `fullscreen` itself takes only
+/// an empty one.
+fn ordinary_desktop<H: Copy + PartialEq>(
+    desktops: &[DesktopFacts<H>],
+    wanted: impl IntoIterator<Item = H>,
+    fullscreen: bool,
+) -> Option<H> {
+    let fits = |desktop: &&DesktopFacts<H>| !desktop.taken && (desktop.empty || !fullscreen);
+    wanted
+        .into_iter()
+        .find_map(|wanted| {
+            desktops
+                .iter()
+                .filter(fits)
+                .find(|desktop| desktop.handle == wanted)
+        })
+        .or_else(|| desktops.iter().filter(fits).find(|desktop| !desktop.empty))
+        .or_else(|| desktops.iter().find(fits))
+        .map(|desktop| desktop.handle)
+}
+
+/// Every window on `workspace`, minimized and fullscreen ones too.
+fn windows_on(workspace: &Workspace) -> impl Iterator<Item = CosmicSurface> + '_ {
+    workspace
+        .mapped()
+        .flat_map(|mapped| mapped.windows().map(|(window, _)| window))
+        .chain(
+            workspace
+                .minimized_windows
+                .iter()
+                .flat_map(|minimized| minimized.windows()),
+        )
+        .chain(
+            workspace
+                .get_fullscreen_surfaces()
+                .map(|fullscreen| fullscreen.surface.clone()),
+        )
+}
+
+/// The dialog's parent among `windows`.
+fn parent_among(window: &CosmicSurface, windows: &[CosmicSurface]) -> Option<CosmicSurface> {
+    if let Some(parent) = window.0.toplevel().and_then(|toplevel| toplevel.parent()) {
+        return windows.iter().find(|w| **w == parent).cloned();
+    }
+    let parent = window.transient_for()?;
+    windows
+        .iter()
+        .find(|w| w.x11_key() == Some(parent))
+        .cloned()
+}
+
+/// The window the chain of dialogs `window` belongs to starts from.
+fn root_among(window: &CosmicSurface, windows: &[CosmicSurface]) -> CosmicSurface {
+    let mut root = window.clone();
+    for _ in 0..PARENTS {
+        match parent_among(&root, windows) {
+            Some(parent) => root = parent,
+            None => break,
+        }
+    }
+    root
+}
+
+impl Shell {
+    fn game_modes(&self) -> impl Iterator<Item = &GameMode> {
+        std::iter::once(&self.game_mode)
+            .chain(self.game_sessions.parked.iter().map(|parked| &parked.mode))
+    }
+
+    /// The game session on whose desktop `window` is without being drawn there.
+    fn game_mode_covering(&self, window: &CosmicSurface) -> Option<&GameMode> {
+        self.game_modes().find(|mode| {
+            let (true, Some(app_id), Some(desktop)) = (mode.active, mode.app_id, mode.workspace)
+            else {
+                return false;
+            };
+            // Over the launcher an app draws as soon as it is focused.
+            app_id != LAUNCHER_APP_ID
+                && app_id_of(window) != app_id
+                && !window.is_overlay()
+                && mode.input_grab.as_ref() != Some(window)
+                && !crate::dbus::game_mode::is_session_quick_access(self, window)
+                && mode
+                    .game_surface
+                    .as_ref()
+                    .is_none_or(|base| base != window && !is_game_child(base, app_id, window))
+                && self
+                    .workspaces()
+                    .space_for_handle(&desktop)
+                    .is_some_and(|workspace| windows_on(workspace).any(|w| &w == window))
+        })
+    }
+
+    /// The window of `surface` on any desktop on screen or off, minimized and fullscreen ones too.
+    pub fn window_of_surface(&self, surface: &WlSurface) -> Option<CosmicSurface> {
+        self.workspaces()
+            .spaces()
+            .flat_map(windows_on)
+            .find(|window| window == surface)
+    }
+
+    /// A window the person asks for, on a desktop where game mode draws only the game, goes to
+    /// an ordinary desktop with its dialogs. The game keeps its desktop, size and fullscreen.
+    pub fn bring_off_game_desktop(
+        &mut self,
+        window: &CosmicSurface,
+        state: &mut WorkspaceUpdateGuard<'_, State>,
+        evlh: &LoopHandle<'static, State>,
+    ) -> bool {
+        let Some(mode) = self.game_mode_covering(window) else {
+            return false;
+        };
+        let (Some(desktop), wanted) = (mode.workspace, [mode.home_workspace, mode.came_from])
+        else {
+            return false;
+        };
+        let Some(workspace) = self.workspaces().space_for_handle(&desktop) else {
+            return false;
+        };
+        let here: Vec<_> = windows_on(workspace).collect();
+        let root = root_among(window, &here);
+        let family: Vec<_> = if self.game_mode_covering(&root).is_some() {
+            here.iter()
+                .filter(|w| root_among(w, &here) == root)
+                .cloned()
+                .collect()
+        } else {
+            vec![window.clone()]
+        };
+        for window in &family {
+            window.user_data().insert_if_missing_threadsafe(|| AskedFor);
+        }
+        self.leave_game_desktop(&family, desktop, wanted, state, evlh)
+    }
+
+    /// The ordinary windows on the live session's desktop, however they came there: folded in
+    /// with another desktop, dragged, or there before the game.
+    pub fn strays_on_game_desktop(&self) -> Vec<CosmicSurface> {
+        let mode = &self.game_mode;
+        // A launching game's window can still be untagged.
+        if !self.game_mode_shows_game() || mode.pending_app_id.is_some() {
+            return Vec::new();
+        }
+        let Some(workspace) = mode
+            .workspace
+            .and_then(|desktop| self.workspaces().space_for_handle(&desktop))
+            // The common case: the game alone.
+            .filter(|workspace| workspace.len() > 1)
+        else {
+            return Vec::new();
+        };
+        let here: Vec<_> = windows_on(workspace).collect();
+        here.iter()
+            .filter(|window| self.opened_over_game_mode(&root_among(window, &here)))
+            .cloned()
+            .collect()
+    }
+
+    /// Sends `strays` to an ordinary desktop. The screen stays on the game.
+    pub fn clear_game_desktop(
+        &mut self,
+        strays: &[CosmicSurface],
+        state: &mut WorkspaceUpdateGuard<'_, State>,
+        evlh: &LoopHandle<'static, State>,
+    ) {
+        let mode = &self.game_mode;
+        let (Some(desktop), wanted) = (mode.workspace, [mode.home_workspace, mode.came_from])
+        else {
+            return;
+        };
+        self.leave_game_desktop(strays, desktop, wanted, state, evlh);
+    }
+
+    /// Whether `to` is the game's desktop, where `window`, an ordinary one, could not be seen.
+    pub fn game_desktop_refuses(&self, window: &CosmicSurface, to: &WorkspaceHandle) -> bool {
+        self.game_mode_shows_game()
+            && self.game_mode.workspace == Some(*to)
+            && self.opened_over_game_mode(window)
+    }
+
+    fn leave_game_desktop(
+        &mut self,
+        windows: &[CosmicSurface],
+        from: WorkspaceHandle,
+        wanted: [Option<WorkspaceHandle>; 2],
+        state: &mut WorkspaceUpdateGuard<'_, State>,
+        evlh: &LoopHandle<'static, State>,
+    ) -> bool {
+        let mut moved = false;
+        for window in windows {
+            let Some(workspace) = self.workspaces().space_for_handle(&from) else {
+                return moved;
+            };
+            let output = workspace.output.clone();
+            let fullscreen = workspace
+                .get_fullscreen_surfaces()
+                .any(|f| &f.surface == window);
+            let mapped = workspace
+                .mapped()
+                .find(|m| m.windows().any(|(w, _)| &w == window))
+                .cloned();
+            // Another tab of a stack that has moved already.
+            if !windows_on(workspace).any(|w| &w == window) {
+                continue;
+            }
+            let Some(to) = self.desktop_off_game(&output, wanted, fullscreen, state) else {
+                return moved;
+            };
+            match mapped {
+                Some(mapped) => {
+                    let _ = self.move_element(None, &mapped, &from, &to, false, None, state);
+                }
+                None => {
+                    let _ = self.move_window(None, window, &from, &to, false, None, state, evlh);
+                }
+            }
+            moved = true;
+            tracing::info!(
+                target: crate::logger::GAMING_TARGET,
+                app = %window.app_id(),
+                desktop = self.workspaces().idx_for_handle(&output, &to).map(|idx| idx + 1),
+                "a window game mode does not draw leaves the game's desktop"
+            );
+        }
+        moved
+    }
+
+    /// An ordinary desktop of `output`, made when there is none.
+    fn desktop_off_game(
+        &mut self,
+        output: &Output,
+        wanted: [Option<WorkspaceHandle>; 2],
+        fullscreen: bool,
+        state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> Option<WorkspaceHandle> {
+        let games: Vec<_> = self
+            .game_modes()
+            .filter(|mode| mode.active)
+            .filter_map(|mode| mode.workspace)
+            .collect();
+        let desktops: Vec<_> = self
+            .workspaces()
+            .spaces_for_output(output)
+            .map(|workspace| DesktopFacts {
+                handle: workspace.handle,
+                taken: games.contains(&workspace.handle)
+                    || workspace.get_fullscreen_surfaces().next().is_some(),
+                empty: workspace.is_empty(),
+            })
+            .collect();
+        ordinary_desktop(&desktops, wanted.into_iter().flatten(), fullscreen)
+            .or_else(|| self.add_desktop(output, state))
+    }
+
+    /// A new, empty desktop at the end of `output`'s.
+    pub fn add_desktop(
+        &mut self,
+        output: &Output,
+        state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> Option<WorkspaceHandle> {
+        // Desktops that span outputs stay index-aligned.
+        let global = self.workspaces().mode == WorkspaceMode::Global;
+        for set in self.workspaces_mut().sets.values_mut() {
+            if global || &set.output == output {
+                set.add_empty_workspace(state);
+            }
+        }
+        self.workspaces()
+            .sets
+            .get(output)?
+            .workspaces
+            .last()
+            .map(|workspace| workspace.handle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DesktopFacts, ordinary_desktop};
+
+    const MAIN: u32 = 1;
+    const SECOND: u32 = 2;
+    const GAME: u32 = 3;
+    const SPARE: u32 = 4;
+
+    fn desktop(handle: u32, taken: bool, empty: bool) -> DesktopFacts<u32> {
+        DesktopFacts {
+            handle,
+            taken,
+            empty,
+        }
+    }
+
+    #[test]
+    fn a_window_goes_to_the_desktop_the_game_was_started_from() {
+        let desktops = [
+            desktop(MAIN, false, false),
+            desktop(SECOND, false, false),
+            desktop(GAME, true, false),
+            desktop(SPARE, false, true),
+        ];
+        assert_eq!(ordinary_desktop(&desktops, [SECOND], false), Some(SECOND));
+    }
+
+    #[test]
+    fn without_that_desktop_it_joins_other_windows_before_an_empty_one() {
+        let desktops = [
+            desktop(SPARE, false, true),
+            desktop(GAME, true, false),
+            desktop(MAIN, false, false),
+        ];
+        assert_eq!(ordinary_desktop(&desktops, [], false), Some(MAIN));
+        assert_eq!(ordinary_desktop(&desktops, [GAME], false), Some(MAIN));
+        assert_eq!(ordinary_desktop(&desktops[..2], [], false), Some(SPARE));
+    }
+
+    #[test]
+    fn a_fullscreen_window_takes_an_empty_desktop_only() {
+        let desktops = [
+            desktop(MAIN, false, false),
+            desktop(GAME, true, false),
+            desktop(SPARE, false, true),
+        ];
+        assert_eq!(ordinary_desktop(&desktops, [MAIN], true), Some(SPARE));
+        assert_eq!(ordinary_desktop(&desktops[..2], [MAIN], true), None);
+    }
+
+    #[test]
+    fn another_window_s_own_desktop_is_never_taken() {
+        let desktops = [desktop(MAIN, true, false), desktop(GAME, true, false)];
+        assert_eq!(ordinary_desktop(&desktops, [MAIN], false), None);
+    }
+}
