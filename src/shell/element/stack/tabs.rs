@@ -174,6 +174,24 @@ where
         self
     }
 
+    /// Lays out the previous and next buttons at `size`. Their own layout gives nodes as deep
+    /// as the widget needs; a node made by hand panics once the button's inside changes.
+    fn scroll_button_nodes(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced_tiny_skia::Renderer,
+        size: Size,
+    ) -> [Node; 2] {
+        let limits = Limits::new(size, size);
+        [1, self.elements.len() - 2].map(|index| {
+            self.elements[index].as_widget_mut().layout(
+                &mut tree.children[index],
+                renderer,
+                &limits,
+            )
+        })
+    }
+
     pub fn width(mut self, width: impl Into<Length>) -> Self {
         self.width = width.into();
         self
@@ -233,7 +251,7 @@ impl State {
 
 impl<Message> Widget<Message, iced_core::Theme, iced_tiny_skia::Renderer> for Tabs<'_, Message>
 where
-    Message: TabMessage,
+    Message: TabMessage + 'static,
 {
     fn size(&self) -> Size<Length> {
         Size::new(self.width, self.height)
@@ -361,20 +379,15 @@ where
                     .collect()
             };
 
-            // Placeholder nodes for hidden scroll buttons
+            // The scroll buttons are hidden, but still visited: they take no room.
+            let [prev, next] = self.scroll_button_nodes(tree, renderer, Size::ZERO);
             Node::with_children(
                 size,
-                vec![
-                    Node::new(Size::new(0., 0.)),
-                    Node::with_children(Size::new(0., 0.), vec![Node::new(Size::new(0., 0.))]),
-                ]
-                .into_iter()
-                .chain(children)
-                .chain(vec![
-                    Node::with_children(Size::new(0., 0.), vec![Node::new(Size::new(0., 0.))]),
-                    Node::new(Size::new(0., 0.)),
-                ])
-                .collect(),
+                vec![Node::new(Size::ZERO), prev]
+                    .into_iter()
+                    .chain(children)
+                    .chain(vec![next, Node::new(Size::ZERO)])
+                    .collect(),
             )
         } else {
             // Scrolling mode: layout tabs at natural width, add scroll buttons
@@ -387,34 +400,21 @@ where
             }
 
             let last_position = Point::new(size.width - scroll_btn_area - 4., 0.);
+            let button_offset = Vector::new(9., (size.height - 16.) / 2.);
+            let [prev, next] = self.scroll_button_nodes(tree, renderer, Size::new(16., 16.));
 
             Node::with_children(
                 size,
-                vec![Node::new(Size::new(4., size.height)), {
-                    let mut node = Node::with_children(
-                        Size::new(16., 16.),
-                        vec![Node::new(Size::new(16., 16.))],
-                    );
-                    node = node.move_to(Point::new(9., (size.height - 16.) / 2.));
-                    node
-                }]
+                vec![
+                    Node::new(Size::new(4., size.height)),
+                    prev.move_to(Point::ORIGIN + button_offset),
+                ]
                 .into_iter()
                 .chain(tab_nodes)
                 .chain(vec![
-                    {
-                        let mut node = Node::with_children(
-                            Size::new(16., 16.),
-                            vec![Node::new(Size::new(16., 16.))],
-                        );
-                        node =
-                            node.move_to(last_position + Vector::new(9., (size.height - 16.) / 2.));
-                        node
-                    },
-                    {
-                        let mut node = Node::new(Size::new(4., size.height));
-                        node = node.move_to(last_position + Vector::new(30., 0.));
-                        node
-                    },
+                    next.move_to(last_position + button_offset),
+                    Node::new(Size::new(4., size.height))
+                        .move_to(last_position + Vector::new(30., 0.)),
                 ])
                 .collect(),
             )
@@ -764,5 +764,51 @@ where
             _viewport,
             translation,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::element::stack::Message;
+    use iced_core::{Event, Font, Pixels, window};
+    use iced_runtime::user_interface::{Cache, UserInterface};
+
+    /// Runs one frame of a strip as a stack does, with the pointer at `x`.
+    fn frame(tabs: usize, width: f32, x: f32) {
+        let theme = CompTheme::default();
+        let mut renderer = iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let tabs = (0..tabs).map(|i| Tab::new(format!("Tab {i}"), "app", Id::unique()));
+        let strip: CompElement<'_, Message> = Element::new(Tabs::new(tabs, 0, true, true, &theme));
+        let cursor = mouse::Cursor::Available(Point::new(x, 20.0));
+        let mut ui =
+            UserInterface::build(strip, Size::new(width, 40.0), Cache::new(), &mut renderer);
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Window(window::Event::RedrawRequested(Instant::now())),
+            ],
+            cursor,
+            &mut renderer,
+            &mut Vec::new(),
+        );
+        let style = renderer::Style {
+            text_color: theme.on_bg_color(),
+        };
+        ui.draw(&mut renderer, &iced_core::Theme::Dark, &style, cursor);
+    }
+
+    /// The hidden scroll buttons had a layout one level too shallow, which left the row blank.
+    #[test]
+    fn a_strip_with_room_for_its_tabs_draws() {
+        frame(2, 1000.0, 200.0);
+        frame(4, 500.0, 200.0);
+    }
+
+    #[test]
+    fn a_strip_that_scrolls_draws_and_takes_its_buttons() {
+        for x in [15.0, 100.0, 185.0] {
+            frame(12, 200.0, x);
+        }
     }
 }
