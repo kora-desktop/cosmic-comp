@@ -65,7 +65,10 @@ pub fn recall(list: &Path, size: Pixels) -> Option<(String, File)> {
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(last.path)
         .ok()?;
-    file.metadata().ok()?.is_file().then_some((last.workspace, file))
+    file.metadata()
+        .ok()?
+        .is_file()
+        .then_some((last.workspace, file))
 }
 
 #[cfg(test)]
