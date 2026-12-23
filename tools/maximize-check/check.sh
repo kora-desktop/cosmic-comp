@@ -74,6 +74,12 @@ padding '(enabled: true, size: Some(40))'
 expect left-40 "92 40 1788 1000"
 stop
 
+start bottom
+# Each press cuts off the motion of the one before.
+for _ in 1 2 3 4; do DISPLAY=$(cat "$CC_STATE/display") xdotool key --delay 0 super+m; sleep 0.08; done
+expect repeated "40 40 1840 948"
+stop
+
 start left --fullscreen
 expect fullscreen "0 0 1920 1080"
 stop

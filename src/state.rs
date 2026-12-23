@@ -97,7 +97,7 @@ use smithay::{
         wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode,
         wayland_server::{
             Client, DisplayHandle, Resource,
-            backend::{ClientData, ClientId, DisconnectReason},
+            backend::{ClientData, ClientId, DisconnectReason, ObjectId},
             protocol::{wl_shm, wl_surface::WlSurface},
         },
     },
@@ -325,6 +325,12 @@ pub struct State {
         crate::dbus::workspaces::Registry,
         smithay::reexports::calloop::RegistrationToken,
     )>,
+    pub key_hold: Option<crate::input::key_hold::KeyHold>,
+    pub under_capture: Option<crate::input::key_hold::Under>,
+    /// The whole screen's picture a paste must wait for.
+    pub awaited_copy: Option<crate::input::key_hold::AwaitedCopy>,
+    /// The overlay that keeps the keys, and since when.
+    pub kept_since: Option<(ObjectId, Instant)>,
     pub kiosk_command: Option<Command>,
 }
 smithay::delegate_dispatch2!(State);
@@ -775,7 +781,11 @@ impl LockedBackend<'_> {
                 .borrow();
 
             match final_config.enabled {
-                OutputState::Enabled => shell_ref.add_output(output, workspace_state),
+                OutputState::Enabled => {
+                    // Before it is shown: its render thread draws it as soon as it can.
+                    shell_ref.prepare_zoom(output, loop_handle);
+                    shell_ref.add_output(output, workspace_state)
+                }
                 _ => {
                     let shell = &mut *shell_ref;
                     shell.remove_output(output, workspace_state, xdg_activation_state)
@@ -1173,6 +1183,10 @@ impl State {
             live_refresh_scheduled: false,
             capture_hold: None,
             held_switch: None,
+            key_hold: None,
+            under_capture: None,
+            awaited_copy: None,
+            kept_since: None,
             kiosk_command,
         }
     }

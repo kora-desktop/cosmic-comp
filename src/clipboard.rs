@@ -74,6 +74,8 @@ const READ_CHUNK: usize = 64 * 1024;
 /// Per-compositor clipboard-persistence state, stored on [`crate::state::Common`].
 #[derive(Debug, Default)]
 pub struct ClipboardState {
+    /// How many times a client has copied something.
+    pub copies: u64,
     /// Bumped on every clipboard change; lets in-flight snapshots detect that
     /// they have been superseded and bail out.
     generation: u64,

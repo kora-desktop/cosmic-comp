@@ -33,6 +33,8 @@ use crate::{
     utils::{prelude::*, process::workspaces_enabled, quirks::workspace_overview_is_open},
     wayland::handlers::{
         image_copy_capture::{SessionHolder, cursor_capture_constraints},
+        toplevel_visibility::{keyed_target, report_press},
+        virtual_keyboard::is_virtual_keyboard,
         xwayland_keyboard_grab::XWaylandGrabSeat,
     },
 };
@@ -101,6 +103,7 @@ mod escape;
 mod fingers;
 pub mod gamepad_activity;
 pub mod gestures;
+pub mod key_hold;
 mod output_bounds;
 pub mod session_lock;
 
@@ -167,6 +170,11 @@ impl SupressedKeys {
 
     fn add(&self, keysym: &KeysymHandle, token: impl Into<Option<RegistrationToken>>) {
         self.0.borrow_mut().push((keysym.raw_code(), token.into()));
+    }
+
+    /// Withholds the release of `code`, whose press no surface got.
+    fn withhold(&self, code: Keycode) {
+        self.0.borrow_mut().push((code, None));
     }
 
     fn filter(&self, keysym: &KeysymHandle) -> Option<Vec<RegistrationToken>> {
@@ -350,6 +358,10 @@ impl State {
             self.keep_input_on_lock();
         }
 
+        if key_hold::ends_pick(&event) {
+            self.capture_picked();
+        }
+
         // Dismissing never consumes: the press still reaches its target below.
         if dismisses_arrival_cue(&event) && self.common.shell.write().dismiss_arrival_cue() {
             let outputs = self
@@ -479,12 +491,44 @@ impl State {
                                 let result = Self::filter_keyboard_input(
                                     data, &event, &seat, modifiers, handle, serial,
                                 );
-                                if pastes && matches!(result, FilterResult::Forward) {
+                                let forwarded = matches!(result, FilterResult::Forward);
+                                let device = event.device();
+                                let keymap_seat = seat.clone();
+                                let kept = data.keep_key(
+                                    &seat,
+                                    key_hold::Pressed {
+                                        code: keycode,
+                                        state,
+                                        time,
+                                        pastes,
+                                        before: previous_modifiers,
+                                        after: *modifiers,
+                                        forwarded,
+                                    },
+                                    Box::new(move |state| {
+                                        crate::wayland::handlers::virtual_keyboard::update_virtual_keyboard_keymap::<B>(
+                                            state,
+                                            &keymap_seat,
+                                            &device,
+                                        )
+                                    }),
+                                );
+                                if pastes && forwarded && !kept {
                                     let to = current_focus.as_ref().and_then(|f| f.wl_surface());
                                     crate::clipboard::paste_pressed(&seat, to.as_deref());
                                 }
+                                // A virtual keyboard is another client's doing, not a person's.
+                                if state == KeyState::Pressed
+                                    && matches!(result, FilterResult::Forward)
+                                    && !sym.is_modifier_key()
+                                    && !is_virtual_keyboard::<B>(&event.device())
+                                {
+                                    report_press(data, keyed_target(current_focus));
+                                }
 
-                                if (matches!(result, FilterResult::Forward)
+                                let kept_for_x11 = kept && data.keys_kept_for_x11();
+                                if (forwarded
+                                    && !kept_for_x11
                                     && !seat.get_keyboard().unwrap().is_grabbed()
                                     && !shortcuts_inhibited
                                     && !data.is_locked())
@@ -498,6 +542,9 @@ impl State {
                                     );
                                 }
 
+                                if kept && forwarded {
+                                    return FilterResult::Intercept(None);
+                                }
                                 result
                             },
                         )
@@ -1521,6 +1568,9 @@ impl State {
 
                 let ptr = seat.get_pointer().unwrap();
                 if pass_event {
+                    if event.state() == ButtonState::Pressed {
+                        report_press(self, ptr.current_focus());
+                    }
                     ptr.button(
                         self,
                         &ButtonEvent {
@@ -2028,6 +2078,7 @@ impl State {
                         Shell::set_focus(self, Some(&target), &seat, Some(serial), false);
                     }
 
+                    report_press(self, under.as_ref().map(|(target, _)| target.clone()));
                     fingers::down(
                         &seat,
                         self,
@@ -2331,6 +2382,9 @@ impl State {
                         let serial = SERIAL_COUNTER.next_serial();
                         match event.tip_state() {
                             TabletToolTipState::Down => {
+                                // The pointer follows the pen.
+                                let under = seat.get_pointer().and_then(|p| p.current_focus());
+                                report_press(self, under);
                                 tool.down(
                                     self,
                                     &tool::DownEvent {
@@ -3409,9 +3463,25 @@ impl State {
                             return ControlFlow::Break(Ok(None));
                         }
                     }
-                    Stage::OverrideRedirect { .. } => {
-                        // Override redirect windows take a grab on their own via
-                        // the Xwayland keyboard grab protocol. Don't focus them via click.
+                    Stage::OverrideRedirect {
+                        surface,
+                        location,
+                        scaled,
+                    } => {
+                        // They take the keyboard through Xwayland's grab, never by a click, and
+                        // a click on one, such as a menu, isn't for the window under it.
+                        let (point, location) = match scaled {
+                            Some(ScaledPopup { placement, .. }) => {
+                                (placement.window_point(global_pos), Point::from((0, 0)))
+                            }
+                            None => (global_pos.as_logical(), location.as_logical()),
+                        };
+                        if surface
+                            .surface_under(point, location, WindowSurfaceType::ALL)
+                            .is_some()
+                        {
+                            return ControlFlow::Break(Ok(None));
+                        }
                     }
                     Stage::OverlaySurface { surface } => {
                         // A blocking overlay gets the pointer, so a click on it keeps keyboard

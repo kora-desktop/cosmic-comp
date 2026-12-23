@@ -5,7 +5,7 @@ use crate::wayland::protocols::toplevel_visibility::{
 };
 use crate::wayland::protocols::workspace::{Request, delegate_workspace};
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -25,6 +25,8 @@ impl IsAlive for TestWindow {
 }
 
 impl Window for TestWindow {
+    type Weak = Weak<UserDataMap>;
+
     fn title(&self) -> String {
         "Test".into()
     }
@@ -59,6 +61,26 @@ impl Window for TestWindow {
     fn user_data(&self) -> &UserDataMap {
         &self.0
     }
+    fn downgrade(&self) -> Self::Weak {
+        Arc::downgrade(&self.0)
+    }
+    fn upgrade(weak: &Self::Weak) -> Option<Self> {
+        weak.upgrade().map(TestWindow)
+    }
+}
+
+/// A client that kept its handle kept a closed window's buffers with it.
+#[test]
+fn a_handle_does_not_keep_its_window() {
+    let window = TestWindow::default();
+    let handle = ToplevelHandleStateInner::from_window(&window);
+    let held = || {
+        let handle = handle.lock().unwrap();
+        handle.window.as_ref().and_then(TestWindow::upgrade)
+    };
+    assert!(held().is_some_and(|held| held == window));
+    drop(window);
+    assert!(held().is_none());
 }
 
 /// Where the shell last put a test window.
@@ -306,6 +328,11 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_visibility(2)
+    }
+
+    /// A client that binds the visibility protocol at `version`.
+    fn with_visibility(version: u32) -> Self {
         use smithay::{
             output::{Mode, PhysicalProperties, Scale, Subpixel},
             reexports::{
@@ -358,7 +385,7 @@ impl Rig {
             (3, "wl_output", 4),
             (4, "ext_foreign_toplevel_list_v1", 1),
             (5, "zcosmic_toplevel_info_v1", 3),
-            (6, "kora_toplevel_visibility_manager_v1", 1),
+            (6, "kora_toplevel_visibility_manager_v1", version),
         ] {
             let name = globals
                 .iter()
@@ -631,4 +658,48 @@ fn a_fullscreen_cover_flips_visible() {
 
     see(&rig.window, shown);
     assert_eq!(states(&mut rig), vec![active | visible]);
+}
+
+/// Follow the rig's window, press it at each of `at` seconds, and count the events sent.
+fn presses_told(version: u32, at: &[f32], pressed: bool) -> usize {
+    use std::time::{Duration, Instant};
+    let mut rig = Rig::with_visibility(version);
+    let mut args = word(8);
+    args.extend(word(rig.foreign));
+    rig.wire.send(
+        6,
+        kora_toplevel_visibility_manager_v1::REQ_GET_VISIBILITY_OPCODE,
+        &args,
+    );
+    rig.roundtrip();
+    assert_eq!(rig.model.visibility.follows_presses(), version >= 2);
+    let start = Instant::now();
+    for seconds in at {
+        let now = start + Duration::from_secs_f32(*seconds);
+        VisibilityState::pressed(&mut rig.model, now, |_, _| pressed);
+    }
+    rig.roundtrip()
+        .into_iter()
+        .filter(|(object, opcode, args)| {
+            let told = *object == 8 && *opcode == kora_toplevel_visibility_v1::EVT_PRESSED_OPCODE;
+            assert!(!told || args.is_empty(), "nothing but that it was pressed");
+            told
+        })
+        .count()
+}
+
+#[test]
+fn a_press_in_a_followed_window_is_told() {
+    assert_eq!(presses_told(2, &[0.0], true), 1);
+    assert_eq!(presses_told(2, &[0.0], false), 0, "another window's press");
+}
+
+#[test]
+fn fast_typing_is_told_once_a_second() {
+    assert_eq!(presses_told(2, &[0.0, 0.1, 0.4, 0.9, 1.0, 1.5], true), 2);
+}
+
+#[test]
+fn a_client_of_the_first_version_hears_of_no_press() {
+    assert_eq!(presses_told(1, &[0.0, 5.0], true), 0);
 }

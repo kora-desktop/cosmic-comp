@@ -175,6 +175,13 @@ pub enum Trigger {
     Touch(TouchSlot),
 }
 
+/// When the opposite fade has to have begun to carry on from where the one begun at `since`,
+/// `run` long, is `now`.
+fn turned_around(since: Instant, run: Duration, now: Instant) -> Instant {
+    let left = run.saturating_sub(now.saturating_duration_since(since));
+    now.checked_sub(left).unwrap_or(now)
+}
+
 #[derive(Debug, Clone)]
 pub enum OverviewMode {
     None,
@@ -870,6 +877,9 @@ pub struct Shell {
     /// focus in the commit handler.  Cleared when interactivity drops
     /// below Exclusive or the surface is hidden/destroyed.
     pub exclusive_focus_granted: std::collections::HashSet<ObjectId>,
+
+    /// Capture overlays that kept the keyboard too long and take it no more.
+    pub given_up_overlays: std::collections::HashSet<ObjectId>,
 
     /// Surfaces registered for compositor-driven auto-hide.
     pub auto_hide_surfaces: Vec<auto_hide::AutoHideSurface>,
@@ -3512,21 +3522,21 @@ impl Workspaces {
     }
 
     pub fn active_num(&self, output: &Output) -> (Option<usize>, usize) {
-        let set = self.sets.get(output).or(self.backup_set.as_ref()).unwrap();
-        (set.previously_active.map(|(idx, _)| idx), set.active)
+        self.set_for(output).map_or((None, 0), |set| {
+            (set.previously_active.map(|(idx, _)| idx), set.active)
+        })
     }
 
     pub fn idx_for_handle(&self, output: &Output, handle: &WorkspaceHandle) -> Option<usize> {
-        let set = self.sets.get(output).unwrap();
-        set.workspaces
+        self.set_for(output)?
+            .workspaces
             .iter()
             .enumerate()
             .find_map(|(i, w)| (&w.handle == handle).then_some(i))
     }
 
     pub fn len(&self, output: &Output) -> usize {
-        let set = self.sets.get(output).unwrap();
-        set.workspaces.len()
+        self.set_for(output).map_or(0, |set| set.workspaces.len())
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Output, &WorkspaceSet)> {
@@ -3753,19 +3763,7 @@ impl Common {
             .user_data()
             .insert_if_missing_threadsafe(|| OutputId(next_output_id()));
 
-        if let Some(state) = shell.zoom_state.as_ref() {
-            output.user_data().insert_if_missing_threadsafe(|| {
-                Mutex::new(OutputZoomState::new(
-                    &state.seat,
-                    output,
-                    1.0,
-                    state.increment,
-                    state.movement,
-                    self.event_loop_handle.clone(),
-                    shell.theme.clone(),
-                ))
-            });
-        }
+        shell.prepare_zoom(output, &self.event_loop_handle);
 
         std::mem::drop(shell);
         self.refresh(); // fixes indicies of any moved workspaces
@@ -4689,6 +4687,13 @@ impl Shell {
         }
         self.follow_game_desktops();
         if added {
+            // The first output after none may not be the one the seats were left on.
+            for seat in self.seats.iter() {
+                if !self.outputs().any(|o| *o == seat.active_output()) {
+                    seat.set_active_output(output);
+                    seat.set_focused_output(None);
+                }
+            }
             self.follow_focus_to_outputs();
         }
     }
@@ -5257,6 +5262,7 @@ impl Shell {
 
             // Exclusive keyboard focus already granted (avoid re-granting every frame)
             exclusive_focus_granted: std::collections::HashSet::new(),
+            given_up_overlays: std::collections::HashSet::new(),
 
             // Compositor-driven auto-hide surfaces
             auto_hide_surfaces: Vec::new(),
@@ -8160,6 +8166,19 @@ impl Shell {
     // Fade+rise open/close-animation methods (the default layer transition)
     // -----------------------------------------------------------------------
 
+    /// Moves the opens of `output`'s layer surfaces on to a frame of it drawn at `now`, before
+    /// the frame reads their poses. Another output's frames say nothing of whether this one drew.
+    pub fn tick_layer_opens(&self, output: &Output, now: Instant) {
+        if self.layer_opens.is_empty() {
+            return;
+        }
+        let map = layer_map_for_output(output);
+        layer_open::tick_drawn(&self.layer_opens, now, |surface_id| {
+            map.layers()
+                .any(|layer| layer.wl_surface().id() == *surface_id)
+        });
+    }
+
     /// True if this surface currently has an active open animation. Used to gate
     /// the translate/scale render path so settled layers are untouched.
     pub fn is_layer_opening(&self, surface_id: &ObjectId) -> bool {
@@ -8975,25 +8994,28 @@ impl Shell {
                 if matches!(trigger, Trigger::KeyboardSwap(_, _)) {
                     self.swap_indicator = Some(SwapIndicator::new(evlh, self.theme.clone()));
                 }
-                self.overview_mode = OverviewMode::Started(trigger, Instant::now());
+                let now = Instant::now();
+                let start = match self.overview_mode {
+                    OverviewMode::Ended(_, end) => {
+                        turned_around(end, self.theme.motion.animation, now)
+                    }
+                    _ => now,
+                };
+                self.overview_mode = OverviewMode::Started(trigger, start);
             }
         } else if matches!(
             self.overview_mode,
             OverviewMode::Started(_, _) | OverviewMode::Active(_)
         ) {
-            let (reverse_duration, trigger) =
-                if let OverviewMode::Started(trigger, start) = self.overview_mode.clone() {
-                    (
-                        self.theme.motion.animation
-                            - Instant::now()
-                                .duration_since(start)
-                                .min(self.theme.motion.animation),
-                        Some(trigger),
-                    )
-                } else {
-                    (Duration::ZERO, self.overview_mode.active_trigger().cloned())
-                };
-            self.overview_mode = OverviewMode::Ended(trigger, Instant::now() - reverse_duration);
+            let now = Instant::now();
+            let end = match self.overview_mode {
+                OverviewMode::Started(_, start) => {
+                    turned_around(start, self.theme.motion.animation, now)
+                }
+                _ => now,
+            };
+            let trigger = self.overview_mode.active_trigger().cloned();
+            self.overview_mode = OverviewMode::Ended(trigger, end);
         }
     }
 
@@ -9046,7 +9068,6 @@ impl Shell {
         // A client names its role once its first buffer is up, so the entrance that buffer
         // started is restarted in the role's motion, on the same clock.
         let style = self.layer_style(&surface_id);
-        let motion = self.theme.motion;
         if let Some(open) = self
             .layer_opens
             .iter_mut()
@@ -9054,9 +9075,7 @@ impl Shell {
             && open.start.elapsed() < Duration::from_millis(100)
             && open.style() != style
         {
-            let start = open.start;
-            *open = layer_open::LayerOpen::styled(surface_id, motion, style);
-            open.start = start;
+            open.restyle(style);
         }
     }
 
@@ -9145,7 +9164,7 @@ impl Shell {
         let close_backdate_ms: u64 = if hidden {
             let backdate =
                 if let Some(o) = self.layer_opens.iter().find(|o| o.surface_id == surface_id) {
-                    let p = (o.start.elapsed().as_secs_f32() / motion.layer_open.as_secs_f32())
+                    let p = (o.elapsed().as_secs_f32() / motion.layer_open.as_secs_f32())
                         .clamp(0.0, 1.0);
                     ((1.0 - p) * motion.layer_open.as_millis() as f32) as u64
                 } else if self.pending_layer_opens.contains_key(&surface_id) {
@@ -9589,7 +9608,9 @@ impl Shell {
 
     /// Whether a layer surface may hold the keyboard: shown and not on its way out.
     pub fn is_layer_focusable(&self, surface_id: &ObjectId) -> bool {
-        self.is_layer_shown(surface_id) && !self.is_layer_hiding(surface_id)
+        self.is_layer_shown(surface_id)
+            && !self.is_layer_hiding(surface_id)
+            && !self.given_up_overlays.contains(surface_id)
     }
 
     /// Check if a layer surface was created without a specific output
@@ -10221,13 +10242,10 @@ impl Shell {
         // would otherwise sit in `pending_*` forever, and those keep
         // `animations_going()` true — pinning the compositor to a permanent
         // redraw loop. After the timeout it animates regardless.
-        let waited_long_enough = |since: Instant| {
-            since.elapsed() >= self.theme.motion.layer_open * PENDING_CONTENT_TIMEOUT_FACTOR
-        };
+        let window = self.theme.motion.layer_open * PENDING_CONTENT_TIMEOUT_FACTOR;
+        let now = Instant::now();
         let ready = |pending: &std::collections::HashMap<ObjectId, Instant>| {
-            pending
-                .get(surface_id)
-                .is_some_and(|since| has_content || waited_long_enough(*since))
+            entrance_ready(pending.get(surface_id).copied(), has_content, window, now)
         };
 
         if ready(&self.pending_layer_fade_in) {
@@ -10358,7 +10376,14 @@ impl Shell {
                 *old_pattern = pattern;
                 *old_direction = direction;
             } else {
-                self.resize_mode = ResizeMode::Started(pattern, Instant::now(), direction);
+                let now = Instant::now();
+                let start = match self.resize_mode {
+                    ResizeMode::Ended(end, _) => {
+                        turned_around(end, self.theme.motion.animation, now)
+                    }
+                    _ => now,
+                };
+                self.resize_mode = ResizeMode::Started(pattern, start, direction);
             }
             self.resize_indicator = Some(ResizeIndicator::new(
                 direction,
@@ -10367,7 +10392,14 @@ impl Shell {
                 self.theme.clone(),
             ));
         } else if let Some(direction) = self.resize_mode.active_direction() {
-            self.resize_mode = ResizeMode::Ended(Instant::now(), direction);
+            let now = Instant::now();
+            let end = match self.resize_mode {
+                ResizeMode::Started(_, start, _) => {
+                    turned_around(start, self.theme.motion.animation, now)
+                }
+                _ => now,
+            };
+            self.resize_mode = ResizeMode::Ended(end, direction);
             if let Some((_, direction, edge, _, _, _)) = self.resize_state.as_ref() {
                 self.finish_resize(*direction, *edge);
             }
@@ -10414,6 +10446,24 @@ impl Shell {
 
     pub fn appearance_config(&self) -> AppearanceConfig {
         self.appearance_conf
+    }
+
+    /// While the magnifier is on, drawing an output expects it to have a zoom state.
+    pub fn prepare_zoom(&self, output: &Output, loop_handle: &LoopHandle<'static, State>) {
+        let Some(state) = self.zoom_state.as_ref() else {
+            return;
+        };
+        output.user_data().insert_if_missing_threadsafe(|| {
+            Mutex::new(OutputZoomState::new(
+                &state.seat,
+                output,
+                1.0,
+                state.increment,
+                state.movement,
+                loop_handle.clone(),
+                self.theme.clone(),
+            ))
+        });
     }
 
     pub fn trigger_zoom(
@@ -10675,6 +10725,10 @@ impl Shell {
                 && home.is_none_or(|home| self.space_for(mapped).map(|w| w.handle) == Some(home))
             {
                 let idx = stack_state.idx.min(stack.len());
+                if let Some(workspace) = self.space_for(mapped) {
+                    toplevel_enter_output(&surface, &workspace.output);
+                    toplevel_enter_workspace(&surface, &workspace.handle);
+                }
                 stack.add_window(surface, Some(idx), None);
                 return mapped.clone();
             } else {
@@ -13221,7 +13275,9 @@ impl Shell {
             return FocusResult::None;
         }
 
-        let set = self.workspaces().sets.get(&output).unwrap();
+        let Some(set) = self.workspaces().sets.get(&output) else {
+            return FocusResult::None;
+        };
         let sticky_layer = &set.sticky_layer;
         let workspace = &set.workspaces[set.active];
 
@@ -13716,7 +13772,10 @@ impl Shell {
         // If the window has a pending size (e.g., it was created with a specific size
         // but immediately maximized), use that as the original geometry size.
         // This ensures windows that start maximized remember their intended windowed size.
-        if let Some(pending_size) = mapped.pending_size() {
+        // A restore cut off half way was still on its way to the size to keep.
+        if let Some(restoring_to) = floating_layer.restoring_to(mapped) {
+            original_geometry = restoring_to;
+        } else if let Some(pending_size) = mapped.pending_size() {
             original_geometry.size = pending_size.as_local();
         }
 
@@ -13997,7 +14056,7 @@ impl Shell {
         loop_handle: &LoopHandle<'static, State>,
     ) -> Option<KeyboardFocusTarget> {
         let focused_output = seat.focused_output()?;
-        let set = self.workspaces_mut().sets.get_mut(&focused_output).unwrap();
+        let set = self.workspaces_mut().sets.get_mut(&focused_output)?;
         let workspace = &mut set.workspaces[set.active];
 
         if matches!(
@@ -14227,7 +14286,7 @@ impl Shell {
                 // Must be set before `map_internal`/`unmap` below, as both may call
                 // intermediate `configure()`, which would send a configure event without the
                 // fullscreen state, causing clients like Chromium to cancel the transition.
-                mapped.set_fullscreen(true);
+                mapped.set_fullscreen(surface, true);
 
                 if let Some(state) = mapped.maximized_state.lock().unwrap().take() {
                     mapped.set_maximized(false);
@@ -14282,7 +14341,7 @@ impl Shell {
             // Must be set before `unmap_surface()`.
             // `Workspace::unmap_surface` may call intermediate `configure()` internally, which would send
             // a configure event without the fullscreen state, causing clients like Chromium to cancel the transition.
-            mapped.set_fullscreen(true);
+            mapped.set_fullscreen(surface, true);
 
             let from = workspace.element_geometry(&mapped).unwrap();
             let (surface, state) = workspace.unmap_surface(surface).unwrap();
@@ -15089,7 +15148,7 @@ fn machine_window_listed(held: bool, dragging: impl FnOnce() -> bool) -> bool {
 
 #[cfg(test)]
 mod overview_dim_tests {
-    use super::{OverviewMode, Trigger};
+    use super::{OverviewMode, Trigger, turned_around};
     use std::time::{Duration, Instant};
 
     // Integer division once held the dim at full brightness, then snapped it.
@@ -15102,6 +15161,18 @@ mod overview_dim_tests {
         assert!((started - 0.8).abs() < 0.05, "{started}");
         assert!((ended - 0.8).abs() < 0.05, "{ended}");
         assert_eq!(OverviewMode::Ended(None, half).dim(Duration::ZERO), 1.0);
+    }
+
+    /// A tap of the shortcut flashed: the fade out began at full strength.
+    #[test]
+    fn a_fade_cut_off_turns_around_where_it_is() {
+        let run = Duration::from_millis(200);
+        let now = Instant::now();
+        let begun = now - Duration::from_millis(50);
+        let back = turned_around(begun, run, now);
+        assert_eq!(now - back, Duration::from_millis(150));
+        assert_eq!(turned_around(back, run, now), begun);
+        assert_eq!(turned_around(now - run * 2, run, now), now, "it was over");
     }
 }
 
@@ -15524,6 +15595,17 @@ mod realm_transition_tests {
     }
 }
 
+/// Whether a waiting entrance starts on this commit: on its first buffer with real content, or
+/// once `window` has run out on a placeholder.
+fn entrance_ready(
+    waiting_since: Option<Instant>,
+    has_content: bool,
+    window: Duration,
+    now: Instant,
+) -> bool {
+    waiting_since.is_some_and(|since| has_content || now.duration_since(since) >= window)
+}
+
 /// The waiting entrances past `window` whose surface has a buffer to show. One without a buffer
 /// keeps waiting for its first commit, which starts it.
 fn expired_pending<K: Eq + std::hash::Hash + Clone>(
@@ -15541,7 +15623,7 @@ fn expired_pending<K: Eq + std::hash::Hash + Clone>(
 
 #[cfg(test)]
 mod pending_entrance_tests {
-    use super::expired_pending;
+    use super::{entrance_ready, expired_pending};
     use std::{
         collections::HashMap,
         time::{Duration, Instant},
@@ -15559,6 +15641,22 @@ mod pending_entrance_tests {
             expired_pending(&pending, &buffered, window, start + window),
             vec!["swaybg"],
             "the surface without a buffer waits for its first commit"
+        );
+    }
+
+    /// A popover's buffer-less and placeholder commits leave its open waiting at alpha 0; its first
+    /// buffer with content starts it, and a placeholder alone starts it only once the wait runs out.
+    #[test]
+    fn an_entrance_starts_on_its_first_buffer_with_content() {
+        let since = Instant::now();
+        let window = Duration::from_millis(800);
+        let soon = since + Duration::from_millis(30);
+        assert!(!entrance_ready(Some(since), false, window, soon));
+        assert!(entrance_ready(Some(since), true, window, soon));
+        assert!(entrance_ready(Some(since), false, window, since + window));
+        assert!(
+            !entrance_ready(None, true, window, soon),
+            "a surface already open is not restarted by its next commit"
         );
     }
 }
