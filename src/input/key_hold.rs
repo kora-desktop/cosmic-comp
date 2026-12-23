@@ -913,7 +913,7 @@ mod tests {
         assert!(keys.keep(down(B)));
         let given = keys.give(true, true);
         assert_eq!(given.keys.len(), MOST);
-        assert!(!given.keys.last().is_some_and(|key| key.code == B));
+        assert!(given.keys.last().is_none_or(|key| key.code != B));
         assert_eq!(given.withheld, [B]);
         let pressed = |state| given.keys.iter().filter(|k| k.state == state).count();
         assert_eq!(pressed(KeyState::Pressed), pressed(KeyState::Released));

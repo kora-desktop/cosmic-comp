@@ -516,8 +516,9 @@ impl State {
                                     crate::clipboard::paste_pressed(&seat, to.as_deref());
                                 }
 
+                                let kept_for_x11 = kept && data.keys_kept_for_x11();
                                 if (forwarded
-                                    && !(kept && data.keys_kept_for_x11())
+                                    && !kept_for_x11
                                     && !seat.get_keyboard().unwrap().is_grabbed()
                                     && !shortcuts_inhibited
                                     && !data.is_locked())
