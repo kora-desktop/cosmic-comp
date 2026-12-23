@@ -359,6 +359,8 @@ pub(crate) fn capture_button_id() -> iced_core::widget::Id {
     iced_core::widget::Id::new("header-capture")
 }
 
+/// `--font-weight-semibold`: the app name of the window in front.
+const FRONT_TITLE_WEIGHT: u16 = 600;
 /// `--font-weight-medium`: a background window's title.
 const BACKGROUND_TITLE_WEIGHT: u16 = 500;
 
@@ -835,7 +837,6 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
         self,
         theme: &'a CompTheme,
     ) -> Element<'a, Message, iced_core::Theme, iced_tiny_skia::Renderer> {
-        let metrics = header_control_metrics(&**theme);
         let tier = integrated_tier(self.window_width.unwrap_or(f32::INFINITY), self.panel);
         let focus = self
             .keyboard_focus
@@ -897,7 +898,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
         // Semibold primary in front, medium tertiary behind.
         let mut name_style = theme.text_styles().role(TextRole::Body);
         let (name_ink, sub_ink) = if self.focused {
-            name_style.font_weight = metrics.title_font_weight;
+            name_style.font_weight = FRONT_TITLE_WEIGHT;
             (theme.text_primary(), theme.text_secondary())
         } else {
             name_style.font_weight = BACKGROUND_TITLE_WEIGHT;
@@ -908,11 +909,15 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
         let mut identity = crate::utils::iced::ElasticRow::new()
             .spacing(theme.spacing_2())
             .floor(name_style.font_size * 6.0)
-            .push_rigid(glyph)
             .push_rigid(
-                styled_text(name.clone(), name_style, name_ink)
-                    .wrapping(iced_widget::text::Wrapping::None)
-                    .ellipsis(iced_widget::text::Ellipsis::End),
+                row![
+                    glyph,
+                    styled_text(name.clone(), name_style, name_ink)
+                        .wrapping(iced_widget::text::Wrapping::None)
+                        .ellipsis(iced_widget::text::Ellipsis::End),
+                ]
+                .spacing(theme.spacing_1())
+                .align_y(Alignment::Center),
             );
         if let Some(selection) = selection.as_deref() {
             identity = identity.push_elastic_droppable(
@@ -1066,10 +1071,26 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             .is_windowed(!self.maximized)
             .top_radius(top_radius)
             .title_content(identity)
-            .halo_divider(any_optional)
-            .action_buttons(actions);
+            .halo_divider(any_optional);
         if any_optional {
-            header = header.tray(optional);
+            // The design's lines stand 6px clear of the controls on both sides.
+            let (gap, margin) = (theme.spacing_0_5(), theme.spacing_1());
+            let line = (tier < 4).then(|| {
+                container(hairline(
+                    theme.divider_thickness(),
+                    theme.spacing_4(),
+                    theme.stroke_subtler(),
+                ))
+                .padding(iced_core::Padding::ZERO.right(margin))
+            });
+            header = header
+                .tray(
+                    container(row![line, optional].spacing(gap).align_y(Alignment::Center))
+                        .padding(iced_core::Padding::ZERO.right(gap)),
+                )
+                .action_buttons(container(actions).padding(iced_core::Padding::ZERO.left(gap)));
+        } else {
+            header = header.action_buttons(actions);
         }
         if let Some(message) = self.on_drag {
             header = header.on_drag(message);

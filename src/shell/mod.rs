@@ -110,6 +110,7 @@ pub mod game_group;
 pub mod game_sessions;
 pub mod grabs;
 pub mod ground;
+pub mod last_wallpaper;
 pub mod layer_cover;
 pub mod layer_open;
 pub mod layer_resize_anim;
@@ -9983,7 +9984,13 @@ impl Shell {
     /// `cut` where the whole desktop changes at once and nothing should fade.
     pub fn tend_grounds(&mut self, cut: bool) -> Vec<Output> {
         let screens = self.screens();
-        self.grounds.tend(&screens, cut, Instant::now())
+        let changed = self.grounds.tend(&screens, cut, Instant::now());
+        let own = (screens.iter())
+            .filter(|screen| self.stream_realm(&screen.output).is_none())
+            .map(|screen| screen.size)
+            .collect::<Vec<_>>();
+        self.grounds.remember(&self.active_realm, own.into_iter());
+        changed
     }
 
     /// Whether a switch to `realm` waits for its wallpaper to be read.
