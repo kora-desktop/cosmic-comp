@@ -73,7 +73,7 @@ mod night_shift;
 pub use night_shift::LOG_TARGET as NIGHT_SHIFT_LOG_TARGET;
 pub mod render;
 mod surface;
-use backdrop::{Backdrop, frozen_dmabuf, machine_wallpaper};
+use backdrop::{Backdrop, Origin, frozen_dmabuf};
 use device::*;
 pub use surface::Timings;
 pub(crate) use surface::{Surface, handoff_active};
@@ -1586,16 +1586,9 @@ impl KmsGuard<'_> {
                                 use crate::backend::render::element::AsGlowRenderer as _;
                                 let size = crate::shell::ground::pixels(&surface.output);
                                 let renderer = renderer.glow_renderer_mut();
-                                // Later, back from another VT, the session has its own
-                                // content, and may be locked.
                                 let starting = !startup_done.load(Ordering::SeqCst);
                                 backdrop = Backdrop::choose(renderer, frame, || {
-                                    if !starting {
-                                        return None;
-                                    }
-                                    let picture = crate::dbus::workspaces::opening_wallpaper(size)
-                                        .or_else(|| machine_wallpaper(size))?;
-                                    Some(Backdrop::Picture(Arc::new(picture), size))
+                                    Backdrop::wallpaper(starting, size)
                                 });
                             }
 
@@ -1657,7 +1650,12 @@ impl KmsGuard<'_> {
 
                             crate::utils::timing::mark(match &backdrop {
                                 Some(Backdrop::Frame(_)) => "first-flip (last frame)",
-                                Some(Backdrop::Picture(..)) => "first-flip (wallpaper)",
+                                Some(Backdrop::Picture(.., Origin::Registry)) => {
+                                    "first-flip (wallpaper from the registry)"
+                                }
+                                Some(Backdrop::Picture(.., Origin::Disk)) => {
+                                    "first-flip (wallpaper from disk)"
+                                }
                                 None => "first-flip (no backdrop)",
                             });
                             compositor

@@ -72,7 +72,7 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool, kiosk: b
     let (tx, rx) = calloop::channel::channel::<Event>();
 
     if !kiosk {
-        let _ = OPENS_ON_WALLPAPER.set(());
+        let _ = OPENS_ON_ONE.set(());
         // Once the state exists, before the first answer can be taken in.
         let done = tx.clone();
         handle.insert_idle(move |state| {
@@ -198,7 +198,12 @@ async fn wallpaper(
 }
 
 /// Set for a session with workspaces: a greeter opens on a picture of its own.
-static OPENS_ON_WALLPAPER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+static OPENS_ON_ONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Whether this session opens on a workspace, and so on its wallpaper.
+pub fn opens_on_one() -> bool {
+    OPENS_ON_ONE.get().is_some()
+}
 
 /// The wallpaper of the workspace this session opens on, before the event loop runs.
 ///
@@ -206,7 +211,6 @@ static OPENS_ON_WALLPAPER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 /// what is left of that.
 pub fn opening_wallpaper(size: Pixels) -> Option<Vec<u8>> {
     static UNTIL: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    OPENS_ON_WALLPAPER.get()?;
     let until = *UNTIL.get_or_init(|| Instant::now() + ground::REGISTRY_WAIT);
     ask_opening_wallpaper(zbus::Connection::session(), size, until)
 }
@@ -227,7 +231,7 @@ fn ask_opening_wallpaper(
 }
 
 /// What `ask` answers by then, on a thread of its own.
-fn in_time<T: Send + 'static>(
+pub fn in_time<T: Send + 'static>(
     until: Instant,
     ask: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> Option<T> {
