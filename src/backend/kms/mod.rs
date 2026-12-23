@@ -59,7 +59,10 @@ use tracing::{debug, error, info, warn};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::{Arc, RwLock, atomic::AtomicBool},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -70,7 +73,7 @@ mod night_shift;
 pub use night_shift::LOG_TARGET as NIGHT_SHIFT_LOG_TARGET;
 pub mod render;
 mod surface;
-use backdrop::{Backdrop, frozen_dmabuf};
+use backdrop::{Backdrop, frozen_dmabuf, machine_wallpaper};
 use device::*;
 pub use surface::Timings;
 pub(crate) use surface::{Surface, handoff_active};
@@ -1583,8 +1586,15 @@ impl KmsGuard<'_> {
                                 use crate::backend::render::element::AsGlowRenderer as _;
                                 let size = crate::shell::ground::pixels(&surface.output);
                                 let renderer = renderer.glow_renderer_mut();
+                                // Later, back from another VT, the session has its own
+                                // content, and may be locked.
+                                let starting = !startup_done.load(Ordering::SeqCst);
                                 backdrop = Backdrop::choose(renderer, frame, || {
-                                    let picture = crate::dbus::workspaces::opening_wallpaper(size)?;
+                                    if !starting {
+                                        return None;
+                                    }
+                                    let picture = crate::dbus::workspaces::opening_wallpaper(size)
+                                        .or_else(|| machine_wallpaper(size))?;
                                     Some(Backdrop::Picture(Arc::new(picture), size))
                                 });
                             }
@@ -1645,7 +1655,11 @@ impl KmsGuard<'_> {
 
                             let _ = renderer;
 
-                            crate::utils::timing::mark("first-flip");
+                            crate::utils::timing::mark(match &backdrop {
+                                Some(Backdrop::Frame(_)) => "first-flip (last frame)",
+                                Some(Backdrop::Picture(..)) => "first-flip (wallpaper)",
+                                None => "first-flip (no backdrop)",
+                            });
                             compositor
                         };
 

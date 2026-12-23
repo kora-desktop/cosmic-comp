@@ -50,7 +50,11 @@ icetron-p = { git = "ssh://git@github.com/playtron-os/icetron-p.git", features =
 freedesktop-desktop-entry = { version = "0.8", default-features = false }
 shlex = "2"
 icetron-paths = { git = "https://github.com/playtron-os/icetron-paths.git" }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "webp",
+] }
 indexmap = "2.13"
 keyframe = "1.1.1"
 palette = "0.7"

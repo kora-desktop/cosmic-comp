@@ -3,8 +3,11 @@
 //! What covers a starting session until its own content is ready to be seen.
 
 use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cosmic_config::ConfigGet as _;
+use image::imageops::FilterType;
 use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
 use smithay::backend::allocator::{Fourcc, Modifier};
 use smithay::backend::renderer::{ImportDma, ImportMem};
@@ -55,6 +58,58 @@ impl Backdrop {
     }
 }
 
+/// What the wallpaper client is set to show on every screen, as far as it matters here.
+#[derive(Debug, serde::Deserialize)]
+struct Entry {
+    source: Source,
+}
+
+#[derive(Debug, serde::Deserialize)]
+enum Source {
+    Path(PathBuf),
+    Color(Color),
+}
+
+#[derive(Debug, serde::Deserialize)]
+enum Color {
+    Single([f32; 3]),
+    Gradient(serde::de::IgnoredAny),
+}
+
+impl Source {
+    fn pixels(&self, size: Pixels) -> Option<Vec<u8>> {
+        match self {
+            Self::Path(path) => picture(path, size)
+                .inspect_err(|err| warn!(?err, ?path, "handoff: no wallpaper to open on"))
+                .ok(),
+            Self::Color(Color::Single(color)) => {
+                let [r, g, b] =
+                    color.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
+                Some([b, g, r, 255].repeat(size.0 as usize * size.1 as usize))
+            }
+            Self::Color(Color::Gradient(_)) => None,
+        }
+    }
+}
+
+fn picture(path: &Path, (w, h): Pixels) -> image::ImageResult<Vec<u8>> {
+    let whole = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .decode()?;
+    let fitted = whole.resize_to_fill(w, h, FilterType::Triangle).into_rgb8();
+    let pixels = fitted.pixels();
+    Ok(pixels.flat_map(|p| [p[2], p[1], p[0], 255]).collect())
+}
+
+/// The machine's wallpaper, read here: for a session no registry gives a picture.
+pub fn machine_wallpaper(size: Pixels) -> Option<Vec<u8>> {
+    if size.0 == 0 || size.1 == 0 {
+        return None;
+    }
+    let config = cosmic_config::Config::new("com.system76.CosmicBackground", 1).ok()?;
+    config.get::<Entry>("all").ok()?.source.pixels(size)
+}
+
 /// Every plane goes in: a compressed buffer keeps its compression state in planes of
 /// their own, and EGL refuses it without them.
 pub fn frozen_dmabuf(
@@ -101,6 +156,29 @@ mod tests {
             let pitches = [10240, 2560, 2560];
             assert_eq!(frame.strides().collect::<Vec<_>>(), pitches[..count]);
         }
+    }
+
+    #[test]
+    fn the_machines_wallpaper_fills_the_screen() {
+        let path = std::env::temp_dir().join(format!("machine-{}.png", std::process::id()));
+        let blue = image::RgbImage::from_pixel(30, 10, image::Rgb([1, 2, 250]));
+        blue.save(&path).unwrap();
+        let entry = |source: &str| {
+            let text = format!(
+                "(output: \"all\", source: {source}, filter_by_theme: true, \
+                 rotation_frequency: 300, filter_method: Lanczos, scaling_mode: Zoom, \
+                 sampling_method: Alphanumeric)"
+            );
+            ron::from_str::<Entry>(&text).unwrap().source
+        };
+        let picture = entry(&format!("Path({path:?})"));
+        assert_eq!(picture.pixels((8, 4)).unwrap(), [250, 2, 1, 255].repeat(32));
+        std::fs::remove_file(&path).unwrap();
+        assert!(picture.pixels((8, 4)).is_none());
+        let red = entry("Color(Single((1.0, 0.0, 0.0)))");
+        assert_eq!(red.pixels((8, 4)).unwrap(), [0, 0, 255, 255].repeat(32));
+        let gradient = entry("Color(Gradient((colors: [(1.0, 0.0, 0.0)], radius: 90.0)))");
+        assert!(gradient.pixels((8, 4)).is_none());
     }
 
     #[test]

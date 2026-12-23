@@ -72,6 +72,7 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool, kiosk: b
     let (tx, rx) = calloop::channel::channel::<Event>();
 
     if !kiosk {
+        let _ = OPENS_ON_WALLPAPER.set(());
         // Once the state exists, before the first answer can be taken in.
         let done = tx.clone();
         handle.insert_idle(move |state| {
@@ -196,27 +197,44 @@ async fn wallpaper(
     Ok(std::os::fd::OwnedFd::from(fd).into())
 }
 
+/// Set for a session with workspaces: a greeter opens on a picture of its own.
+static OPENS_ON_WALLPAPER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
 /// The wallpaper of the workspace this session opens on, before the event loop runs.
 ///
 /// The first of these waits up to [`ground::REGISTRY_WAIT`], the next ones only for
 /// what is left of that.
 pub fn opening_wallpaper(size: Pixels) -> Option<Vec<u8>> {
     static UNTIL: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    if !enabled() {
-        return None;
-    }
+    OPENS_ON_WALLPAPER.get()?;
     let until = *UNTIL.get_or_init(|| Instant::now() + ground::REGISTRY_WAIT);
+    ask_opening_wallpaper(zbus::Connection::session(), size, until)
+}
+
+fn ask_opening_wallpaper(
+    connection: impl Future<Output = zbus::Result<zbus::Connection>> + Send + 'static,
+    size: Pixels,
+    until: Instant,
+) -> Option<Vec<u8>> {
+    in_time(until, move || {
+        let file =
+            futures_executor::block_on(async { active_wallpaper(&connection.await?, size).await });
+        file.map_err(|err| err.to_string())
+            .and_then(|file| ground::whole(&file, size).map_err(|err| err.to_string()))
+            .inspect_err(|err| debug!(err, "no wallpaper to open on"))
+            .ok()
+    })
+}
+
+/// What `ask` answers by then, on a thread of its own.
+fn in_time<T: Send + 'static>(
+    until: Instant,
+    ask: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::channel();
     let named = std::thread::Builder::new().name("wallpaper".into());
     let asked = named.spawn(move || {
-        let file = futures_executor::block_on(async {
-            active_wallpaper(&zbus::Connection::session().await?, size).await
-        });
-        let picture = file
-            .map_err(|err| err.to_string())
-            .and_then(|file| ground::whole(&file, size).map_err(|err| err.to_string()))
-            .inspect_err(|err| debug!(err, "no wallpaper to open on"));
-        let _ = tx.send(picture.ok());
+        let _ = tx.send(ask());
     });
     asked.ok()?;
     rx.recv_timeout(until.saturating_duration_since(Instant::now()))
@@ -424,9 +442,11 @@ pub fn cycle(delta: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{active_wallpaper, is_departure, is_unsupported, parse_accent};
+    use super::{ask_opening_wallpaper, is_departure, is_unsupported, parse_accent};
+    use std::time::{Duration, Instant};
 
-    struct Desk;
+    /// How long it takes to answer.
+    struct Desk(Duration);
 
     #[zbus::interface(name = "inc.kora.Workspaces1")]
     impl Desk {
@@ -440,6 +460,7 @@ mod tests {
             width: u32,
             height: u32,
         ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+            std::thread::sleep(self.0);
             if workspace != "home" {
                 return Err(zbus::fdo::Error::Failed("another workspace".into()));
             }
@@ -452,24 +473,44 @@ mod tests {
     }
 
     #[test]
-    fn a_session_opens_on_the_active_workspaces_wallpaper() {
+    fn a_session_opens_on_its_wallpaper_or_goes_on_without_a_late_registry() {
         let Some(bus) = crate::dbus::private_bus::PrivateBus::start() else {
             eprintln!("no dbus-daemon; skipping");
             return;
         };
-        zbus::block_on(async {
-            let session = bus.connect().await;
-            assert!(active_wallpaper(&session, (8, 4)).await.is_err());
-            let registry = bus.connect().await;
-            let server = registry.object_server();
-            server.at(super::PATH, Desk).await.unwrap();
-            registry.request_name(super::DEST).await.unwrap();
-            let file = active_wallpaper(&session, (8, 4)).await.unwrap();
-            let whole = super::ground::whole(&file, (8, 4)).unwrap();
-            assert_eq!(whole, [7; 8 * 4 * 4]);
-            assert!(super::ground::whole(&file, (4, 4)).is_err());
-            assert!(super::ground::whole(&file, (0, 0)).is_err());
-        });
+        let ask = |size, wait: Duration| {
+            let address = bus.address.clone();
+            let connection = async move {
+                let bus = zbus::connection::Builder::address(address.as_str())?;
+                bus.build().await
+            };
+            let begun = Instant::now();
+            let picture = ask_opening_wallpaper(connection, size, begun + wait);
+            (picture, begun.elapsed())
+        };
+        let long = Duration::from_secs(20);
+        // None there: known at once, not waited for.
+        let (picture, took) = ask((8, 4), long);
+        assert!(picture.is_none() && took < long / 2);
+
+        let registry = zbus::block_on(bus.connect());
+        let serve = |desk| {
+            zbus::block_on(async {
+                let server = registry.object_server();
+                let _ = server.remove::<Desk, _>(super::PATH).await;
+                server.at(super::PATH, desk).await.unwrap();
+                registry.request_name(super::DEST).await.unwrap();
+            });
+        };
+        serve(Desk(Duration::ZERO));
+        assert_eq!(ask((8, 4), long).0.unwrap(), [7; 8 * 4 * 4]);
+        assert!(ask((0, 0), long).0.is_none());
+        // Late: the first frame waits for its time and no more, and the next one not at all.
+        serve(Desk(Duration::from_secs(5)));
+        let (picture, took) = ask((8, 4), Duration::from_millis(100));
+        assert!(picture.is_none() && took >= Duration::from_millis(100));
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        assert!(ask((8, 4), Duration::ZERO).0.is_none());
     }
 
     #[test]
