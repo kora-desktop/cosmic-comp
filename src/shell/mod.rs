@@ -86,7 +86,8 @@ use crate::{
     utils::{prelude::*, process::workspaces_enabled, quirks::WORKSPACE_OVERVIEW_NAMESPACE},
     wayland::{
         handlers::{
-            toplevel_management::minimize_rectangle, xdg_activation::ActivationContext,
+            toplevel_management::minimize_rectangle,
+            xdg_activation::{ActivationContext, asked_from_shell},
             xdg_shell::popup::get_popup_toplevel,
         },
         protocols::{
@@ -557,6 +558,8 @@ pub struct GameMode {
     /// workspace and switching between apps is a workspace switch, so nothing is
     /// minimized; this only records where "normal desktop" was.
     pub home_workspace: Option<WorkspaceHandle>,
+    /// The desktop its screen showed when the game last came on it.
+    pub came_from: Option<WorkspaceHandle>,
     /// Set when entry was requested but no window carrying that app id was mapped
     /// yet; resolved by `try_resolve_pending_game_mode` (the refresh tick and the
     /// `STEAM_GAME` property hook) once a matching window appears.
@@ -3982,6 +3985,11 @@ impl Shell {
         }
     }
 
+    /// Every desktop, those of workspaces off screen included.
+    pub fn every_space(&self) -> impl Iterator<Item = &Workspace> {
+        self.realms.values().flat_map(|realm| realm.spaces())
+    }
+
     pub fn workspaces(&self) -> &Workspaces {
         self.realms
             .get(&self.active_realm)
@@ -5278,6 +5286,7 @@ impl Shell {
         workspace_delta: WorkspaceDelta,
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
     ) -> Result<Point<i32, Global>, InvalidWorkspaceIndex> {
+        let left = self.active_space(output).map(|ws| ws.handle);
         let result = match &mut Shell::realm_mut(&mut self.realms, &self.active_realm).mode {
             WorkspaceMode::OutputBound => {
                 if let Some(set) = Shell::realm_mut(&mut self.realms, &self.active_realm)
@@ -5309,6 +5318,16 @@ impl Shell {
                 Ok(output_geo.loc + Point::from((output_geo.size.w / 2, output_geo.size.h / 2)))
             }
         };
+
+        let shown = self.active_space(output).map(|ws| ws.handle);
+        if left != shown {
+            let parked = self.game_sessions.parked.iter_mut();
+            for game in std::iter::once(&mut self.game_mode).chain(parked.map(|p| &mut p.mode)) {
+                if game.active && game.workspace.is_some() && game.workspace == shown {
+                    game.came_from = left;
+                }
+            }
+        }
 
         // Re-evaluate auto-hide state after workspace switch — the new
         // workspace may or may not have maximized/fullscreen windows.
@@ -7288,6 +7307,9 @@ impl Shell {
         // `output` resolves only once the surface is MAPPED. An unmapped
         // (startup) registration can't read desktop state.
         let mapped = output.is_some();
+        let holder = output
+            .as_ref()
+            .and_then(|output| self.fullscreen_screen_holder(output));
         let should_hide = match output {
             Some(output) => mode.should_hide(
                 self.output_has_maximized_or_fullscreen(&output),
@@ -7313,6 +7335,7 @@ impl Shell {
                 self.auto_hide_surface_margin_rect(surface, edge),
             )
         });
+        entry.screen_holder = auto_hide::ScreenHolder::new(holder);
         if entry
             .visibility
             .arm(should_hide, mapped, entry.cursor_over, self.theme.motion)
@@ -7537,6 +7560,18 @@ impl Shell {
         fullscreen_holds_screen(workspace, seat, output, game_mode_exclusive)
     }
 
+    /// The fullscreen window holding the screen on `output`, by its surface.
+    fn fullscreen_screen_holder(&self, output: &Output) -> Option<Option<ObjectId>> {
+        if !self.output_has_focused_fullscreen(output) {
+            return None;
+        }
+        let fullscreen = self
+            .active_space(output)
+            .zip(self.seats.last_active_checked())
+            .and_then(|(workspace, seat)| workspace.get_fullscreen(seat));
+        Some(fullscreen.and_then(|f| f.surface.wl_surface().map(|surface| surface.id())))
+    }
+
     /// Check whether any toplevel on an output is maximized or fullscreen.
     pub fn output_has_maximized_or_fullscreen(&self, output: &Output) -> bool {
         if let Some(workspace) = self.active_space(output) {
@@ -7666,6 +7701,9 @@ impl Shell {
         let has_fullscreen = self.output_has_focused_fullscreen(output);
         let has_windows = self.output_has_visible_windows(output);
         let output_id = output.name();
+        let holder = self.fullscreen_screen_holder(output);
+        let dragging =
+            (self.seats.last_active_checked()).is_some_and(|seat| get_dnd_icon(seat).is_some());
 
         // Find which auto-hide surfaces belong to this output.
         // Use ObjectId for comparison (globally unique across clients).
@@ -7699,6 +7737,19 @@ impl Shell {
 
         for surface in &mut self.auto_hide_surfaces {
             if !matching_object_ids.contains(&surface.surface.id()) {
+                continue;
+            }
+
+            if surface.screen_holder.taken_by(holder.clone(), dragging)
+                && surface.mode.should_hide(has_max, has_fullscreen)
+            {
+                surface.touch_held = false;
+                surface.visibility.make_way(self.theme.motion);
+                tracing::debug!(
+                    surface_id = surface.surface_id,
+                    output = %output_id,
+                    "auto_hide: made way for a fullscreen window"
+                );
                 continue;
             }
 
@@ -10938,11 +10989,35 @@ impl Shell {
             })
             .flatten();
         // The launcher coming back while a game is up maps beside it.
-        let launcher_beside_game = self
-            .game_mode
-            .output
-            .as_ref()
-            .and_then(|output| self.launcher_desktop_beside_game(&window, output));
+        let beside_game = self.game_mode.output.clone().and_then(|output| {
+            Some((self.launcher_desktop_beside_game(&window, &output)?, output))
+        });
+        // Only the person brings it over a game: a game or a background start does not.
+        let asked_on = match pending_activation {
+            Some(ActivationContext::Workspace(handle))
+                if window
+                    .wl_surface()
+                    .is_some_and(|surface| asked_from_shell(&surface)) =>
+            {
+                self.workspaces().output_holding(&handle).cloned()
+            }
+            _ => None,
+        };
+        let launcher_place = beside_game
+            .map(|(desktop, output)| launcher_place(asked_on.as_ref(), &output, desktop));
+        if let Some(LauncherPlace::InFront(desktop)) = launcher_place
+            && let Some(output) = self.game_mode.output.clone()
+            && let Some(idx) = self.workspaces().idx_for_handle(&output, &desktop)
+            && let Err(err) = self.activate(
+                &output,
+                idx,
+                WorkspaceDelta::new_shortcut(),
+                &mut workspace_state.update(),
+            )
+        {
+            tracing::warn!(?err, "failed to show the launcher's desktop");
+        }
+        let launcher_beside_game = launcher_place.and_then(LauncherPlace::desktop);
         let workspace_handle = launcher_desktop
             .or(launcher_beside_game)
             .or(workspace_handle);
@@ -15008,6 +15083,66 @@ fn launcher_key_is_game_modes<'a>(
         running = true;
     }
     running && launcher_shown
+}
+
+/// Where a launcher opening while a game has a desktop goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LauncherPlace {
+    /// Beside the game, brought on screen: the person asked for it there.
+    InFront(WorkspaceHandle),
+    /// Beside the game, off screen until asked for.
+    Waiting(WorkspaceHandle),
+    /// On the other screen it was asked for on, as any window; the game stays.
+    OtherScreen,
+}
+
+impl LauncherPlace {
+    /// The desktop beside the game it takes.
+    fn desktop(self) -> Option<WorkspaceHandle> {
+        match self {
+            Self::InFront(desktop) | Self::Waiting(desktop) => Some(desktop),
+            Self::OtherScreen => None,
+        }
+    }
+}
+
+/// `asked_on` is the screen a click asked for the launcher on, `beside` the free desktop next
+/// to the game on `game_output`.
+fn launcher_place(
+    asked_on: Option<&Output>,
+    game_output: &Output,
+    beside: WorkspaceHandle,
+) -> LauncherPlace {
+    match asked_on {
+        Some(output) if output == game_output => LauncherPlace::InFront(beside),
+        Some(_) => LauncherPlace::OtherScreen,
+        None => LauncherPlace::Waiting(beside),
+    }
+}
+
+/// Which of its screen's `desktops`, each with whether it is empty, comes after a game that
+/// ended: none when the screen no longer showed the game, else the one the game was started
+/// from, the one the person last came to it from, or the first. Another screen's desktop is
+/// never picked, so that screen stays as it is.
+pub fn desktop_after_game(
+    game_shown: bool,
+    desktops: &[(WorkspaceHandle, bool)],
+    started_from: Option<WorkspaceHandle>,
+    came_from: Option<WorkspaceHandle>,
+) -> Option<usize> {
+    if !game_shown || desktops.is_empty() {
+        return None;
+    }
+    let candidates = [started_from, came_from];
+    // One left empty has nothing to go back to while the other still holds windows.
+    let find = |empty_too: bool| {
+        candidates.iter().flatten().find_map(|wanted| {
+            desktops
+                .iter()
+                .position(|(desktop, empty)| desktop == wanted && (empty_too || !empty))
+        })
+    };
+    Some(find(false).or_else(|| find(true)).unwrap_or(0))
 }
 
 #[cfg(test)]
