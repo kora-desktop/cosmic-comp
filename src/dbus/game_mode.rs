@@ -1574,6 +1574,12 @@ impl GameModeInterface {
         true
     }
 
+    /// Whether the launcher's layer surfaces show over its game with its window closed.
+    #[zbus(property)]
+    async fn launcher_without_window(&self) -> bool {
+        true
+    }
+
     #[zbus(property)]
     async fn overlay_visible(&self) -> bool {
         self.io.with_shared(|s| s.overlay_visible)
@@ -2015,10 +2021,7 @@ impl State {
                 debug!(target: GAMING_TARGET, on, "cmd: set overlay keyboard");
             }
             GameModeCommand::Launcher { pid, cmd } => {
-                let launcher_pid = launcher_client(&self.common.shell.read())
-                    .and_then(|client| client.get_credentials(&self.common.display_handle).ok())
-                    .map(|credentials| credentials.pid);
-                if launcher_pid.and_then(|pid| u32::try_from(pid).ok()) == Some(pid) {
+                if self.is_launcher_process(pid) {
                     self.handle_game_mode_command(*cmd);
                 } else {
                     // Dropping a request answers it as refused.
@@ -3347,9 +3350,9 @@ impl State {
             let change = shell.game_mode.screen_changed(shown);
             match (change, output) {
                 (Some(true), Some(output)) => {
-                    let launcher = launcher_client(&shell);
+                    let launcher = Launcher::of(&shell, &shell.game_mode);
                     drop(shell);
-                    self.dismiss_desktop_layers(&output, launcher.as_ref());
+                    self.dismiss_desktop_layers(&output, &launcher);
                     return;
                 }
                 (Some(false), _) => session_quick_access(&shell),
@@ -3371,13 +3374,32 @@ impl State {
         self.refresh_overlay_visible();
     }
 
+    /// Whether process `pid` draws the launcher of the live game session, asked of the
+    /// clients connected now.
+    fn is_launcher_process(&self, pid: u32) -> bool {
+        let launcher = {
+            let shell = self.common.shell.read();
+            Launcher::of(&shell, &shell.game_mode)
+        };
+        if let Some(client) = &launcher.window {
+            return client
+                .get_credentials(&self.common.display_handle)
+                .is_ok_and(|credentials| u32::try_from(credentials.pid) == Ok(pid));
+        }
+        let handle = self.common.display_handle.backend_handle();
+        let mut clients = Vec::new();
+        handle.with_all_clients(|id| clients.push(id));
+        clients.into_iter().any(|id| {
+            handle.get_client_data(id).is_ok_and(|data| {
+                data.downcast_ref::<crate::state::ClientState>()
+                    .is_some_and(|state| state.pid == Some(pid) && launcher.without_window(state))
+            })
+        })
+    }
+
     /// Dismisses the layers on `output` armed to go on a click elsewhere, as the desktop
     /// launcher is: holding the keyboard, it stayed drawn over the game. Play's own stay.
-    fn dismiss_desktop_layers(
-        &mut self,
-        output: &Output,
-        launcher: Option<&smithay::reexports::wayland_server::Client>,
-    ) {
+    fn dismiss_desktop_layers(&mut self, output: &Output, launcher: &Launcher) {
         use crate::wayland::protocols::layer_surface_dismiss::LayerSurfaceDismissControllerData;
         let to_dismiss: Vec<_> = (self.common.dismiss_controller_registry.get_all())
             .into_iter()
@@ -3391,7 +3413,7 @@ impl State {
                 let on_output = smithay::desktop::layer_map_for_output(output)
                     .layer_for_surface(&surface, smithay::desktop::WindowSurfaceType::TOPLEVEL)
                     .is_some();
-                let from_launcher = launcher.is_some() && surface.client().as_ref() == launcher;
+                let from_launcher = (surface.client()).is_some_and(|client| launcher.is(&client));
                 dismissed_when_game_returns(*data.armed.lock().unwrap(), on_output, from_launcher)
             })
             .collect();
@@ -3895,10 +3917,82 @@ pub fn shows_game(surface: &CosmicSurface) -> bool {
     app_id != LAUNCHER_APP_ID && shown.iter().any(|(_, shown)| *shown == app_id)
 }
 
-/// The client of the launcher's window. Its overlay-layer surface, quick
-/// settings, is the one layer surface drawn over a game.
+/// The launcher of one game session: the client of its window or, with that window closed, one
+/// the workspace registry tagged as the launcher in the session's own workspace. Of a boxed
+/// app's surfaces, only its overlay-layer ones are drawn over a game.
+#[derive(Debug, Clone, Default)]
+pub struct Launcher {
+    window: Option<smithay::reexports::wayland_server::Client>,
+    /// The workspace of the session's game, while it runs one.
+    workspace: Option<String>,
+}
+
+impl Launcher {
+    pub fn of(shell: &Shell, session: &crate::shell::GameMode) -> Self {
+        let workspace = (session.active && session.app_id != Some(LAUNCHER_APP_ID))
+            .then(|| session.controller_workspace.clone())
+            .flatten();
+        let window = launcher_client(shell).filter(|client| {
+            let own = client.get_data::<crate::state::ClientState>();
+            may_be_launcher_of(
+                own.and_then(|state| state.workspace.as_deref()),
+                workspace.as_deref(),
+            )
+        });
+        Self { window, workspace }
+    }
+
+    pub fn is(&self, client: &smithay::reexports::wayland_server::Client) -> bool {
+        match &self.window {
+            Some(launcher) => launcher == client,
+            None => client
+                .get_data::<crate::state::ClientState>()
+                .is_some_and(|state| self.without_window(state)),
+        }
+    }
+
+    /// Whether `client`, a connected one, is the launcher with its window closed.
+    fn without_window(&self, client: &crate::state::ClientState) -> bool {
+        self.window.is_none()
+            && client.security_context.as_ref().is_some_and(|context| {
+                launcher_by_tag(
+                    Some((context.sandbox_engine.as_deref(), context.app_id.as_deref())),
+                    context.instance_id.as_deref(),
+                    client.workspace.as_deref(),
+                    self.workspace.as_deref(),
+                )
+            })
+            && (client.peer.as_ref()).is_some_and(crate::workspace_tag::still_runs)
+    }
+}
+
+/// Whether a launcher window's client in `workspace` can be the launcher of the game in
+/// `session_workspace`: each workspace runs its own. Unknown on either side, it can.
+fn may_be_launcher_of(workspace: Option<&str>, session_workspace: Option<&str>) -> bool {
+    workspace.is_none() || session_workspace.is_none() || workspace == session_workspace
+}
+
+/// The rule behind [`Launcher::without_window`]. With no window to go by, an untagged client
+/// is not the launcher, and a side in no workspace matches nothing. `instance`, the unit the
+/// client was started in, has to be the scope of that app's own start.
+fn launcher_by_tag(
+    sandbox: Option<(Option<&str>, Option<&str>)>,
+    instance: Option<&str>,
+    workspace: Option<&str>,
+    session_workspace: Option<&str>,
+) -> bool {
+    let tag = sandbox.and_then(|(_, tag)| tag);
+    let started_as = instance.and_then(crate::launch_scope::of_app_scope);
+    tag.is_some()
+        && launcher_sandbox_allowed(sandbox)
+        && started_as.as_deref() == tag
+        && workspace.is_some()
+        && workspace == session_workspace
+}
+
+/// The client of the launcher's window.
 /// A boxed app that names a window after the launcher's is not it.
-pub fn launcher_client(shell: &Shell) -> Option<smithay::reexports::wayland_server::Client> {
+fn launcher_client(shell: &Shell) -> Option<smithay::reexports::wayland_server::Client> {
     let (launcher, ..) = find_game_surface(shell, LAUNCHER_APP_ID)?;
     launcher
         .wl_surface()?
@@ -3910,14 +4004,14 @@ pub fn launcher_client(shell: &Shell) -> Option<smithay::reexports::wayland_serv
 /// hidden or sliding included. The layer stage draws that over the game, so
 /// there is no window of the launcher's to stack there.
 fn launcher_has_overlay_layer(shell: &Shell) -> bool {
-    let (Some(client), Some(output)) = (launcher_client(shell), shell.game_mode.output.as_ref())
-    else {
+    let Some(output) = shell.game_mode.output.as_ref() else {
         return false;
     };
+    let launcher = Launcher::of(shell, &shell.game_mode);
     smithay::desktop::layer_map_for_output(output)
         .layers_on(smithay::wayland::shell::wlr_layer::Layer::Overlay)
         .any(|layer| {
-            layer.wl_surface().client().as_ref() == Some(&client)
+            (layer.wl_surface().client()).is_some_and(|client| launcher.is(&client))
                 // Quick settings take the keyboard; a recording indicator never does.
                 && layer.cached_state().keyboard_interactivity != KeyboardInteractivity::None
         })
@@ -4247,6 +4341,15 @@ fn reported_focus(focused: u32, on_screen: bool, shown: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::ClientState;
+    use smithay::{
+        reexports::{
+            calloop::EventLoop,
+            wayland_server::{Client, Display},
+        },
+        wayland::security_context::SecurityContext,
+    };
+    use std::os::unix::net::UnixStream;
 
     // Play on the external screen launched it while the pointer rested on the internal one.
     #[test]
@@ -4297,6 +4400,147 @@ mod tests {
             Some("inc.kora.grid")
         ))));
         assert!(!launcher_sandbox_allowed(Some((Some(APP_ENGINE), None))));
+    }
+
+    /// Clients connected to a display, for as long as it lives.
+    struct Clients {
+        display: Display<State>,
+        event_loop: EventLoop<'static, State>,
+        sockets: Vec<UnixStream>,
+    }
+
+    impl Clients {
+        fn connect(&mut self, context: Option<SecurityContext>, workspace: &str) -> Client {
+            let (server, socket) = UnixStream::pair().unwrap();
+            self.sockets.push(socket);
+            let state = ClientState {
+                pid: None,
+                peer: crate::workspace_tag::peer_pidfd(&server),
+                compositor_client_state: Default::default(),
+                advertised_drm_node: None,
+                evlh: self.event_loop.handle(),
+                evls: self.event_loop.get_signal(),
+                security_context: context,
+                workspace: Some(workspace.into()),
+                on_machine: false,
+                launched_app: None,
+                socket: Default::default(),
+            };
+            (self.display.handle())
+                .insert_client(server, Arc::new(state))
+                .unwrap()
+        }
+
+        /// A client boxed as `app_id`, started in the unit `instance`.
+        fn boxed(
+            &mut self,
+            creator: &Client,
+            app_id: &str,
+            instance: Option<&str>,
+            workspace: &str,
+        ) -> Client {
+            let context = SecurityContext {
+                sandbox_engine: Some(crate::display_grants::APP_ENGINE.into()),
+                app_id: Some(app_id.into()),
+                instance_id: instance.map(Into::into),
+                creator_client_id: creator.id(),
+            };
+            self.connect(Some(context), workspace)
+        }
+    }
+
+    /// Its window closed while the game went on, and its menu stayed behind the game.
+    #[test]
+    fn the_launcher_shows_over_its_game_with_its_window_closed() {
+        let mut clients = Clients {
+            display: Display::new().unwrap(),
+            event_loop: EventLoop::try_new().unwrap(),
+            sockets: Vec::new(),
+        };
+        let untagged = clients.connect(None, "work");
+        let start = Some("app-kora-inc.kora.grid-1a2b.scope");
+        let launcher = clients.boxed(&untagged, "inc.kora.grid", start, "work");
+        let restarted = clients.boxed(&untagged, "inc.kora.grid", start, "work");
+        let elsewhere = clients.boxed(&untagged, "inc.kora.grid", start, "home");
+        let notes = Some("app-kora-org.example.Notes-1a2b.scope");
+        let other_app = clients.boxed(&untagged, "org.example.Notes", notes, "work");
+        let mut game = |unit| clients.boxed(&untagged, "inc.kora.grid", unit, "work");
+        let games = [
+            game(Some("play-game-3.scope")),
+            game(Some("play-game-install-3.scope")),
+            game(Some("play-game-stream-0a1b.scope")),
+            game(None),
+        ];
+
+        let closed = Launcher {
+            window: None,
+            workspace: Some("work".into()),
+        };
+        assert!(closed.is(&launcher));
+        assert!(closed.is(&restarted), "two of them are both the launcher");
+        for client in [&elsewhere, &other_app, &untagged]
+            .into_iter()
+            .chain(&games)
+        {
+            assert!(!closed.is(client));
+        }
+
+        // With its window open, only that window's client is.
+        let open = Launcher {
+            window: Some(launcher.clone()),
+            ..closed
+        };
+        assert!(open.is(&launcher));
+        assert!(!open.is(&restarted));
+
+        // No game is up.
+        assert!(!Launcher::default().is(&launcher));
+    }
+
+    #[test]
+    fn another_workspace_s_launcher_window_is_not_this_game_s() {
+        assert!(may_be_launcher_of(Some("work"), Some("work")));
+        assert!(!may_be_launcher_of(Some("home"), Some("work")));
+        // Outside workspaces there is one launcher.
+        assert!(may_be_launcher_of(None, Some("work")));
+        assert!(may_be_launcher_of(Some("home"), None));
+    }
+
+    #[test]
+    fn a_closed_launcher_is_told_by_the_registry_s_tag_in_the_game_s_workspace() {
+        use crate::display_grants::{AGENT_ENGINE, APP_ENGINE};
+        let tag = Some((Some(APP_ENGINE), Some("inc.kora.grid")));
+        let start = Some("app-kora-inc.kora.grid-1a2b.scope");
+        assert!(launcher_by_tag(tag, start, Some("work"), Some("work")));
+        assert!(!launcher_by_tag(tag, start, Some("home"), Some("work")));
+        assert!(!launcher_by_tag(tag, start, None, Some("work")));
+        assert!(!launcher_by_tag(tag, start, Some("work"), None));
+        assert!(!launcher_by_tag(tag, start, None, None));
+        for unit in [
+            None,
+            Some(""),
+            Some("play-game-3.scope"),
+            Some("kora-launch-42"),
+            Some("app-kora-org.example.Notes-1a2b.scope"),
+        ] {
+            assert!(
+                !launcher_by_tag(tag, unit, Some("work"), Some("work")),
+                "{unit:?}"
+            );
+        }
+        for other in [
+            None,
+            Some((None, None)),
+            Some((Some(APP_ENGINE), None)),
+            Some((Some(APP_ENGINE), Some("org.example.Notes"))),
+            Some((Some(AGENT_ENGINE), Some("inc.kora.grid"))),
+            Some((Some("org.example.Sandbox"), Some("inc.kora.grid"))),
+        ] {
+            assert!(
+                !launcher_by_tag(other, start, Some("work"), Some("work")),
+                "{other:?}"
+            );
+        }
     }
 
     #[test]
