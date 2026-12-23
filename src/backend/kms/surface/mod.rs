@@ -170,6 +170,33 @@ fn handoff_revealable(
     resumed || (!hold && (background_ready || (has_content && !still_fading_in)))
 }
 
+/// Whether this session has had anything to show on any output yet.
+///
+/// Not per output: one that stays empty by design must not keep its frame, and
+/// with it the input, while another already shows the session.
+static SESSION_DRAWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether an element puts something in view. The pointer alone is a black
+/// screen, and a layer surface still pending sits in the list at alpha 0.
+fn draws_session(element: &CosmicElement<GlMultiRenderer<'_>>) -> bool {
+    !matches!(
+        element,
+        CosmicElement::Cursor(_) | CosmicElement::Dnd(_) | CosmicElement::Damage(_)
+    ) && element.alpha() > 0.0
+}
+
+/// How long the handoff frame may stay up when nothing reveals the session.
+///
+/// Past `cap` there is still nothing but black behind it until the session has
+/// `drawn`, so an empty one gets [`HANDOFF_EMPTY_CAP`](crate::HANDOFF_EMPTY_CAP).
+fn handoff_limit(cap: std::time::Duration, drawn: bool) -> std::time::Duration {
+    if drawn {
+        cap
+    } else {
+        cap.max(crate::HANDOFF_EMPTY_CAP)
+    }
+}
+
 /// Whether a handoff frame is still covering any output.
 ///
 /// The overlay is opaque until the cross-fade ends, so the desktop beneath it is
@@ -1735,6 +1762,10 @@ impl SurfaceThreadState {
         // reveal the real content.
         const ADOPT_FADE: std::time::Duration = std::time::Duration::from_millis(400);
 
+        if !SESSION_DRAWN.load(Ordering::Relaxed) && elements.iter().any(draws_session) {
+            SESSION_DRAWN.store(true, Ordering::Relaxed);
+        }
+
         if let Some(adopt) = self.adopt.as_mut() {
             // Every signal below says whether a session still starting is ready to be
             // seen. Back from another VT, ours has been on screen all along; waiting on
@@ -1788,13 +1819,15 @@ impl SurfaceThreadState {
             } else {
                 crate::handoff_hold_cap()
             };
-            let timed_out = adopt.started.elapsed() > cap;
+            let drawn = SESSION_DRAWN.load(Ordering::Relaxed);
+            let timed_out = adopt.started.elapsed() > handoff_limit(cap, drawn);
             if adopt.fade_start.is_none() && (content_visible || timed_out) {
                 let (pending_fade, pending_open, fading, opening) =
                     self.shell.read().layer_fade_in_blockers();
                 debug!(
                     held_ms = adopt.started.elapsed().as_millis(),
                     has_content,
+                    drawn,
                     still_fading_in,
                     pending_fade,
                     pending_open,
@@ -3138,7 +3171,20 @@ fn postprocess_elements<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::handoff_revealable;
+    use std::time::Duration;
+
+    use super::{handoff_limit, handoff_revealable};
+
+    /// The frame used to go at the cap with only the pointer behind it, so a slow
+    /// start went black until the first client drew.
+    #[test]
+    fn an_empty_session_stays_covered_past_the_cap_but_not_for_ever() {
+        let cap = Duration::from_secs(3);
+        assert_eq!(handoff_limit(cap, true), cap);
+        assert_eq!(handoff_limit(cap, false), crate::HANDOFF_EMPTY_CAP);
+        let longer = crate::HANDOFF_EMPTY_CAP * 2;
+        assert_eq!(handoff_limit(longer, false), longer);
+    }
 
     /// Back on its VT, a session reveals at once: a hold a client never released,
     /// or a layer surface still pending, used to keep the other VT's frame up for
