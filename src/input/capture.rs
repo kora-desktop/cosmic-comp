@@ -36,6 +36,16 @@ pub fn holds_input(action: &shortcuts::Action) -> bool {
     )
 }
 
+/// Whether the shortcut takes its picture at once and copies it a moment later, with no overlay
+/// up meanwhile.
+pub fn copies_later(action: &shortcuts::Action) -> bool {
+    use shortcuts::Action;
+    matches!(
+        action,
+        Action::CaptureScreen | Action::CaptureScreenClipboard
+    )
+}
+
 /// Whether capture shortcuts still reach the compositor while the focused surface holds
 /// the keys. An X11 keyboard grab (`protocol` false) is how games take keys, not a request
 /// to inhibit; over a game a capture is always the person's, but elsewhere an inhibitor,
@@ -134,6 +144,23 @@ mod tests {
                     | Action::PickColor
             );
             assert_eq!(holds_input(&action), want, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_whole_screen_captures_copy_without_an_overlay() {
+        use shortcuts::Action;
+        for action in [Action::CaptureScreen, Action::CaptureScreenClipboard] {
+            assert!(copies_later(&action) && !holds_input(&action), "{action:?}");
+        }
+        for action in [
+            Action::CaptureSelection,
+            Action::CaptureSelectionClipboard,
+            Action::CaptureToolbar,
+            Action::StopRecording,
+            Action::PickColor,
+        ] {
+            assert!(!copies_later(&action), "{action:?}");
         }
     }
 

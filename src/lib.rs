@@ -784,6 +784,7 @@ fn refresh_throttled(state: &mut State) {
     }
     state::Common::refresh_focus(state);
     state.end_capture_hold_if_ready(false);
+    state.give_kept_keys_to_input_method();
     state.refresh_game_mode_state();
     OverlapNotifyState::refresh(state);
     UsableAreaState::refresh(state);

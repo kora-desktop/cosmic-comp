@@ -226,7 +226,7 @@ impl std::fmt::Debug for Active {
     }
 }
 
-fn is_capture_layer(layer: &LayerSurface) -> bool {
+pub(super) fn is_capture_layer(layer: &LayerSurface) -> bool {
     is_capture_overlay(layer.layer(), layer.cached_state().keyboard_interactivity)
 }
 

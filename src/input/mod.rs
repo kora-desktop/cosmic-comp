@@ -103,6 +103,7 @@ mod escape;
 mod fingers;
 pub mod gamepad_activity;
 pub mod gestures;
+pub mod key_hold;
 mod output_bounds;
 pub mod session_lock;
 
@@ -169,6 +170,11 @@ impl SupressedKeys {
 
     fn add(&self, keysym: &KeysymHandle, token: impl Into<Option<RegistrationToken>>) {
         self.0.borrow_mut().push((keysym.raw_code(), token.into()));
+    }
+
+    /// Withholds the release of `code`, whose press no surface got.
+    fn withhold(&self, code: Keycode) {
+        self.0.borrow_mut().push((code, None));
     }
 
     fn filter(&self, keysym: &KeysymHandle) -> Option<Vec<RegistrationToken>> {
@@ -352,6 +358,10 @@ impl State {
             self.keep_input_on_lock();
         }
 
+        if key_hold::ends_pick(&event) {
+            self.capture_picked();
+        }
+
         // Dismissing never consumes: the press still reaches its target below.
         if dismisses_arrival_cue(&event) && self.common.shell.write().dismiss_arrival_cue() {
             let outputs = self
@@ -481,7 +491,29 @@ impl State {
                                 let result = Self::filter_keyboard_input(
                                     data, &event, &seat, modifiers, handle, serial,
                                 );
-                                if pastes && matches!(result, FilterResult::Forward) {
+                                let forwarded = matches!(result, FilterResult::Forward);
+                                let device = event.device();
+                                let keymap_seat = seat.clone();
+                                let kept = data.keep_key(
+                                    &seat,
+                                    key_hold::Pressed {
+                                        code: keycode,
+                                        state,
+                                        time,
+                                        pastes,
+                                        before: previous_modifiers,
+                                        after: *modifiers,
+                                        forwarded,
+                                    },
+                                    Box::new(move |state| {
+                                        crate::wayland::handlers::virtual_keyboard::update_virtual_keyboard_keymap::<B>(
+                                            state,
+                                            &keymap_seat,
+                                            &device,
+                                        )
+                                    }),
+                                );
+                                if pastes && forwarded && !kept {
                                     let to = current_focus.as_ref().and_then(|f| f.wl_surface());
                                     crate::clipboard::paste_pressed(&seat, to.as_deref());
                                 }
@@ -494,7 +526,9 @@ impl State {
                                     report_press(data, keyed_target(current_focus));
                                 }
 
-                                if (matches!(result, FilterResult::Forward)
+                                let kept_for_x11 = kept && data.keys_kept_for_x11();
+                                if (forwarded
+                                    && !kept_for_x11
                                     && !seat.get_keyboard().unwrap().is_grabbed()
                                     && !shortcuts_inhibited
                                     && !data.is_locked())
@@ -508,6 +542,9 @@ impl State {
                                     );
                                 }
 
+                                if kept && forwarded {
+                                    return FilterResult::Intercept(None);
+                                }
                                 result
                             },
                         )

@@ -1,7 +1,13 @@
 //! `focus-check window`: a flat-colour window that prints `activated true|false` when its
 //! state changes, and `keyboard enter|leave` and `key CODE` as its keyboard focus does. It copies
 //! some text when it first gets the keyboard, and on V prints `paste MIME`, what it was offered.
-//! `offered MIME` is what had come with the keyboard, before any key could.
+//! `offered MIME` is what had come with the keyboard, before any key could. On R it reads the
+//! first picture it was ever offered, though it was offered others since, and prints
+//! `read BYTES`.
+//!
+//! `focus-check window late`: the same window, but it copies nothing and asks for its clipboard
+//! devices only on L, when it already has the keyboard, then prints `late clipboard MIME` and
+//! `late primary MIME` as they are offered.
 //!
 //! `focus-check overlay [unmap|hide|flash]`: a clear overlay-layer surface on every output that takes
 //! the keyboard, as a capture overlay does; prints the same keyboard lines plus `keyboard on N`
@@ -34,6 +40,14 @@ use wayland_client::{
         wl_data_offer, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat,
         wl_shm, wl_shm_pool, wl_surface,
     },
+};
+use wayland_protocols::wp::primary_selection::zv1::client::{
+    zwp_primary_selection_device_manager_v1::{
+        self as primary_manager, ZwpPrimarySelectionDeviceManagerV1,
+    },
+    zwp_primary_selection_device_v1::{self as primary_device, ZwpPrimarySelectionDeviceV1},
+    zwp_primary_selection_offer_v1::{self as primary_offer, ZwpPrimarySelectionOfferV1},
+    zwp_primary_selection_source_v1::{self as primary_source, ZwpPrimarySelectionSourceV1},
 };
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
@@ -71,10 +85,13 @@ const BAR_HEIGHT: u32 = 40;
 const MENU_SIZE: (u32, u32) = (200, 120);
 const ESC: u32 = 1;
 const V: u32 = 47;
+const R: u32 = 19;
+const L: u32 = 38;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Window,
+    LateWindow,
     Overlay(Close),
     Bar,
 }
@@ -119,9 +136,12 @@ struct App {
     close_menu: bool,
     visibility: Option<visibility_manager::ZcosmicLayerSurfaceVisibilityManagerV1>,
     data_devices: wl_data_device_manager::WlDataDeviceManager,
-    data_device: wl_data_device::WlDataDevice,
-    // The mime types of the offer being announced, then what the clipboard has.
-    announced: Vec<String>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    primary_devices: ZwpPrimarySelectionDeviceManagerV1,
+    primary_device: Option<ZwpPrimarySelectionDeviceV1>,
+    // Every clipboard offer yet, oldest first, and what the primary one being announced has.
+    offers: Vec<(wl_data_offer::WlDataOffer, Vec<String>)>,
+    primary: Vec<String>,
     clipboard: Option<Vec<String>>,
     copied: bool,
     // Of the last key or keyboard enter, which a copy names.
@@ -172,8 +192,39 @@ impl App {
     fn copy(&mut self, mime: &str) {
         let source = self.data_devices.create_data_source(&self.qh, ());
         source.offer(mime.into());
-        self.data_device.set_selection(Some(&source), self.serial);
+        if let Some(device) = &self.data_device {
+            device.set_selection(Some(&source), self.serial);
+        }
         self.copied = true;
+    }
+
+    fn select(&self, mime: &str) {
+        let source = self.primary_devices.create_source(&self.qh, ());
+        source.offer(mime.into());
+        if let Some(device) = &self.primary_device {
+            device.set_selection(Some(&source), self.serial);
+        }
+    }
+
+    fn bind_devices(&mut self) {
+        let (seat, qh) = (&self.seat, &self.qh);
+        self.data_device = Some(self.data_devices.get_data_device(seat, qh, ()));
+        self.primary_device = Some(self.primary_devices.get_device(seat, qh, ()));
+    }
+
+    /// Reads the first picture ever offered, as an app that has not heard of a newer one does.
+    fn read_first_picture(&self, conn: &Connection) {
+        let is_picture = |mimes: &[String]| mimes.iter().any(|mime| mime == "image/png");
+        let Some((offer, _)) = self.offers.iter().find(|(_, mimes)| is_picture(mimes)) else {
+            return say("read nothing: no picture was offered");
+        };
+        let (mut from, to) = std::io::pipe().expect("pipe");
+        offer.receive("image/png".into(), to.as_fd());
+        conn.flush().expect("flush");
+        drop(to);
+        let mut bytes = Vec::new();
+        from.read_to_end(&mut bytes).expect("read");
+        say(&format!("read {}", bytes.len()));
     }
 
     /// Opens the bar's popup above it, grabbing the keyboard with the click's serial.
@@ -212,6 +263,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["window"] => show(Mode::Window),
+        ["window", "late"] => show(Mode::LateWindow),
         ["overlay"] => show(Mode::Overlay(Close::Destroy)),
         ["overlay", "unmap"] => show(Mode::Overlay(Close::Unmap)),
         ["overlay", "hide"] => show(Mode::Overlay(Close::Hide)),
@@ -220,7 +272,7 @@ fn main() {
         ["diff", a, b, width] => diff(a, b, width),
         _ => {
             eprintln!(
-                "usage: focus-check window | overlay [unmap|hide|flash] | popup | diff A B WIDTH"
+                "usage: focus-check window [late] | overlay [unmap|hide|flash] | popup | diff A B WIDTH"
             );
             exit(2);
         }
@@ -305,7 +357,7 @@ fn show(mode: Mode) {
             layers.push(layer.clone());
             bar = Some((layer, 0));
         }
-        Mode::Window => {
+        Mode::Window | Mode::LateWindow => {
             let surface = compositor.create_surface(&qh, ());
             let toplevel = wm_base
                 .get_xdg_surface(&surface, &qh, ())
@@ -319,7 +371,7 @@ fn show(mode: Mode) {
 
     let data_devices: wl_data_device_manager::WlDataDeviceManager =
         globals.bind(&qh, 1..=3, ()).expect("data devices");
-    let data_device = data_devices.get_data_device(&seat, &qh, ());
+    let primary_devices = globals.bind(&qh, 1..=1, ()).expect("primary selection");
     let visibility = globals.bind(&qh, 1..=4, ()).ok();
     let mut app = App {
         qh,
@@ -339,13 +391,19 @@ fn show(mode: Mode) {
         close_menu: false,
         visibility,
         data_devices,
-        data_device,
-        announced: Vec::new(),
+        data_device: None,
+        primary_devices,
+        primary_device: None,
+        offers: Vec::new(),
+        primary: Vec::new(),
         clipboard: None,
         copied: false,
         serial: 0,
         files: Vec::new(),
     };
+    if mode != Mode::LateWindow {
+        app.bind_devices();
+    }
     while !app.done {
         queue.blocking_dispatch(&mut app).expect("dispatch");
         if app.close_menu {
@@ -420,7 +478,12 @@ fn show(mode: Mode) {
         _ => "hidden",
     });
     if close == Close::Flash {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        // Answering the compositor's own read of the picture meanwhile.
+        let copied = std::time::Instant::now();
+        while copied.elapsed() < std::time::Duration::from_secs(1) {
+            queue.roundtrip(&mut app).expect("roundtrip");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         exit(0);
     }
     loop {
@@ -505,6 +568,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 app.serial = serial;
                 if app.mode == Mode::Window && !app.copied {
                     app.copy("text/plain");
+                    app.select("text/plain");
                 }
                 if app.mode == Mode::Window {
                     conn.display().sync(&app.qh, ());
@@ -524,6 +588,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 say(&format!("paste {}", clipboard.join(" ")));
             }
             wl_keyboard::Event::Key {
+                key: R,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => app.read_first_picture(conn),
+            wl_keyboard::Event::Key {
+                key: L,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } if app.mode == Mode::LateWindow => app.bind_devices(),
+            wl_keyboard::Event::Key {
                 key,
                 serial,
                 state: WEnum::Value(wl_keyboard::KeyState::Released),
@@ -535,7 +609,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     match app.mode {
                         Mode::Overlay(_) => app.done = true,
                         Mode::Bar => app.close_menu = app.menu.is_some(),
-                        Mode::Window => {}
+                        Mode::Window | Mode::LateWindow => {}
                     }
                 }
             }
@@ -569,9 +643,14 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_data_device::Event::DataOffer { .. } => app.announced.clear(),
+            wl_data_device::Event::DataOffer { id } => app.offers.push((id, Vec::new())),
             wl_data_device::Event::Selection { id } => {
-                app.clipboard = id.map(|_| app.announced.clone());
+                let of = |id| app.offers.iter().find(|(offer, _)| *offer == id);
+                app.clipboard = id.and_then(of).map(|(_, mimes)| mimes.clone());
+                if app.mode == Mode::LateWindow {
+                    let mimes = app.clipboard.as_deref().unwrap_or_default();
+                    say(&format!("late clipboard {}", mimes.join(" ")));
+                }
             }
             _ => {}
         }
@@ -585,14 +664,16 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
 impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
     fn event(
         app: &mut Self,
-        _: &wl_data_offer::WlDataOffer,
+        offer: &wl_data_offer::WlDataOffer,
         event: wl_data_offer::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event {
-            app.announced.push(mime_type);
+        if let wl_data_offer::Event::Offer { mime_type } = event
+            && let Some((_, mimes)) = app.offers.iter_mut().find(|(o, _)| o == offer)
+        {
+            mimes.push(mime_type);
         }
     }
 }
@@ -771,6 +852,71 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, usize> for App {
             zwlr_layer_surface_v1::Event::Closed => app.done = true,
             _ => {}
         }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &ZwpPrimarySelectionDeviceV1,
+        event: primary_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            primary_device::Event::DataOffer { .. } => app.primary.clear(),
+            primary_device::Event::Selection { id: Some(_) } if app.mode == Mode::LateWindow => {
+                say(&format!("late primary {}", app.primary.join(" ")));
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(App, ZwpPrimarySelectionDeviceV1, [
+        primary_device::EVT_DATA_OFFER_OPCODE => (ZwpPrimarySelectionOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwpPrimarySelectionOfferV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &ZwpPrimarySelectionOfferV1,
+        event: primary_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let primary_offer::Event::Offer { mime_type } = event {
+            app.primary.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionSourceV1, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &ZwpPrimarySelectionSourceV1,
+        event: primary_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let primary_source::Event::Send { fd, .. } = event {
+            File::from(fd).write_all(b"selected").ok();
+        }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &ZwpPrimarySelectionDeviceManagerV1,
+        _: primary_manager::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
     }
 }
 

@@ -47,15 +47,17 @@ where
     }
 }
 
+/// Whether the keymap changed; the focus is then sent the modifiers of now again.
 pub fn update_virtual_keyboard_keymap<B: InputBackend>(
     state: &mut State,
     seat: &Seat<State>,
     device: &B::Device,
-) where
+) -> bool
+where
     <B as InputBackend>::Device: 'static,
 {
     let Some(keyboard) = seat.get_keyboard() else {
-        return;
+        return false;
     };
 
     let data = seat
@@ -69,9 +71,9 @@ pub fn update_virtual_keyboard_keymap<B: InputBackend>(
 
     match (virtual_keyboard_keymap, &*active_virtual_keyboard_keymap) {
         // No virtual keyboard keymap is active or required
-        (None, None) => {}
+        (None, None) => false,
         // Same virtual keyboard keymap is already active
-        (Some(keymap), Some(active_keymap)) if keymap.id() == *active_keymap => {}
+        (Some(keymap), Some(active_keymap)) if keymap.id() == *active_keymap => false,
         // Activate new virtual keyboard keymap
         (Some(keymap), _) => {
             let id = keymap.id();
@@ -79,6 +81,7 @@ pub fn update_virtual_keyboard_keymap<B: InputBackend>(
                 error!(?err, "Failed to apply virtual keyboard keymap");
             }
             *active_virtual_keyboard_keymap = Some(id);
+            true
         }
         // Restore system keymap from config
         (None, _) => {
@@ -87,6 +90,7 @@ pub fn update_virtual_keyboard_keymap<B: InputBackend>(
                 error!(?err, "Failed to load provided xkb config");
             }
             *active_virtual_keyboard_keymap = None;
+            true
         }
     }
 }

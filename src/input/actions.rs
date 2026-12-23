@@ -1251,6 +1251,9 @@ impl State {
                     if program.is_some() && super::capture::holds_input(&action) {
                         self.hold_input_for_capture();
                     }
+                    if program.is_some() && super::capture::copies_later(&action) {
+                        self.await_copy();
+                    }
                     self.spawn_command(command);
                 }
             }

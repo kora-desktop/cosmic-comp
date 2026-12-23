@@ -144,6 +144,7 @@ impl WlrLayerShellHandler for State {
         shell.pointer_following_layers.remove(&surface_id);
         shell.focus_following_layers.remove(&surface_id);
         shell.exclusive_focus_granted.remove(&surface_id);
+        shell.given_up_overlays.remove(&surface_id);
 
         // Release this surface's blurred backdrop. It is a full-output-sized GPU
         // texture, and the cache is otherwise only pruned when a whole output

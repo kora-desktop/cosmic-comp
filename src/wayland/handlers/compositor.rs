@@ -614,6 +614,17 @@ impl CompositorHandler for State {
                 .insert_idle(|state| state.end_capture_hold_if_ready(true));
         }
 
+        // One that lets the pointer through keeps the keys for the app under it.
+        let keeps_keys = layer_output.as_ref().and_then(|output| {
+            layer_map_for_output(output)
+                .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                .filter(|layer| crate::input::key_hold::keeps_keys(layer))
+                .cloned()
+        });
+        if let Some(layer) = keeps_keys {
+            self.keep_keys_under(&layer);
+        }
+
         // One that stays up without the keyboard, as a screenshot's flash does, hands it on too.
         if unmapped_layer || gave_up_keyboard {
             Common::refocus_off_closed_surface(self, &surface.id());
