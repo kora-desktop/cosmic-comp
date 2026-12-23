@@ -22,9 +22,11 @@
 //! A surface that names its role (`layer_surface_visibility` v5) moves on the theme's motion
 //! for it instead ([`Style::Kit`]), or FadeRise when the theme gives none.
 
+use super::window_motion::FrameClock;
 use crate::backend::render::animations::motion;
 use icetron_p::animation::{easing, spring::Spring};
 use icetron_p::icetron_themes::{LayerMotion, MotionCurve, MotionPose};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wayland_backend::server::ObjectId;
 
@@ -349,18 +351,29 @@ pub(crate) fn held_open() -> Option<Duration> {
 pub struct LayerOpen {
     /// The surface ObjectId this open animation is for.
     pub surface_id: ObjectId,
-    /// When the animation started (first buffer commit).
+    /// When the animation started (first buffer commit), back-dated with `back`.
     pub start: Instant,
     /// Motion tokens captured from the theme when the animation began.
     motion: motion::Motion,
     /// Which motion this surface asked for.
     style: Style,
     from: Option<Moving>,
+    /// How far in the open begins, for a reversal taking over from a close.
+    back: Duration,
+    /// Time counted on drawn frames: a slow first frame (a big buffer, a first blur) would
+    /// otherwise run the open unseen and show the surface already settled.
+    clock: Arc<FrameClock>,
 }
 
 impl LayerOpen {
     pub fn style(&self) -> Style {
         self.style
+    }
+
+    /// Plays `style` instead, on the same clock.
+    pub fn restyle(&mut self, style: Style) {
+        self.style = style;
+        self.from = None;
     }
 
     pub fn new(surface_id: ObjectId, motion: motion::Motion) -> Self {
@@ -375,7 +388,14 @@ impl LayerOpen {
             motion,
             style,
             from: None,
+            back: Duration::ZERO,
+            clock: Arc::default(),
         }
+    }
+
+    /// Moves the open on to a frame drawn at `now`.
+    pub fn tick(&self, now: Instant) {
+        self.clock.tick(now);
     }
 
     /// A [`Style::Kit`] motion taking over at `from`, as motion retargets from the current value.
@@ -419,20 +439,17 @@ impl LayerOpen {
         style: Style,
     ) -> Self {
         let now = Instant::now();
-        let start = now
-            .checked_sub(Duration::from_millis(back_ms))
-            .unwrap_or(now);
+        let back = Duration::from_millis(back_ms);
         Self {
-            surface_id,
-            start,
-            motion,
-            style,
-            from: None,
+            start: now.checked_sub(back).unwrap_or(now),
+            back,
+            ..Self::styled(surface_id, motion, style)
         }
     }
 
-    fn elapsed(&self) -> Duration {
-        held_open().unwrap_or_else(|| self.start.elapsed())
+    /// Time into the open: nothing until its first frame is drawn.
+    pub fn elapsed(&self) -> Duration {
+        held_open().unwrap_or_else(|| self.back + self.clock.elapsed().unwrap_or_default())
     }
 
     /// Linear progress through the animation, `0.0` at start to `1.0` at rest.
@@ -537,9 +554,25 @@ impl LayerOpen {
 
     /// True while the animation is still running.
     pub fn is_animating(&self) -> bool {
-        self.elapsed() < self.duration()
+        if let Some(held) = held_open() {
+            return held < self.duration();
+        }
+        // One never drawn (its output asleep, its desktop not shown) still ends.
+        let wall = self.start.elapsed();
+        let drawn = self.clock.elapsed().map_or(wall, |drawn| self.back + drawn);
+        drawn < self.duration() && wall < self.duration() * PENDING_DRAW_LIMIT
     }
 }
+
+/// Moves on the opens whose surface `drawn` says this frame drew.
+pub fn tick_drawn(opens: &[LayerOpen], now: Instant, drawn: impl Fn(&ObjectId) -> bool) {
+    for open in opens.iter().filter(|open| drawn(&open.surface_id)) {
+        open.tick(now);
+    }
+}
+
+/// How many durations an open may wait on frames that draw it before it is let go.
+const PENDING_DRAW_LIMIT: u32 = 4;
 
 /// Per-surface close-animation tracking: the EXACT REVERSE of [`LayerOpen`].
 ///
@@ -919,6 +952,66 @@ mod tests {
         // The same curve, reached in two thirds of the time.
         assert!((at(120).0 - at(80).1).abs() < 1e-2);
         assert!(at(140).1 > 0.98, "gone before its surface is taken away");
+    }
+
+    /// The Ask Kora window's first frame took longer than its open, so it appeared settled with no
+    /// rise. The open holds its start pose until drawn, and a stalled frame moves it one step.
+    #[test]
+    fn an_open_runs_on_the_frames_that_draw_it() {
+        let motion = kit_motion();
+        let style = Style::for_role(Role::Popover, &motion);
+        let open = LayerOpen::styled(ObjectId::null(), motion, style);
+        assert_eq!(open.alpha(), 0.0, "nothing drawn yet");
+        assert!(open.is_animating());
+
+        let t0 = Instant::now();
+        open.tick(t0);
+        assert_eq!(open.alpha(), 0.0, "the first frame shows the start");
+        open.tick(t0 + Duration::from_millis(400));
+        let after_stall = open.alpha();
+        assert!(
+            after_stall < 0.5,
+            "a stall jumped the open to {after_stall}"
+        );
+        assert!(open.is_animating());
+        open.tick(t0 + Duration::from_millis(416));
+        assert!(open.alpha() > after_stall, "the next frame moves it on");
+        for ms in (432..1600).step_by(16) {
+            open.tick(t0 + Duration::from_millis(ms));
+        }
+        assert!(open.alpha() > 0.99);
+        assert!(!open.is_animating());
+    }
+
+    /// With two outputs, the other one's 60 Hz frames during this output's slow first frame ran
+    /// the open on unseen. Only frames of the output that holds the surface move it.
+    #[test]
+    fn another_outputs_frames_leave_an_open_alone() {
+        let motion = kit_motion();
+        let style = Style::for_role(Role::Popover, &motion);
+        let opens = [LayerOpen::styled(ObjectId::null(), motion, style)];
+        let on_this_output = |_: &ObjectId| true;
+        let on_the_other = |_: &ObjectId| false;
+
+        let t0 = Instant::now();
+        tick_drawn(&opens, t0, on_this_output);
+        for frame in 1..25 {
+            tick_drawn(&opens, t0 + Duration::from_millis(frame * 16), on_the_other);
+        }
+        assert_eq!(opens[0].elapsed(), Duration::ZERO);
+        tick_drawn(&opens, t0 + Duration::from_millis(400), on_this_output);
+        assert_eq!(opens[0].elapsed(), Duration::from_millis(33));
+        assert!(opens[0].alpha() < 0.5);
+    }
+
+    /// An open whose surface is never drawn still ends, so redraws stop.
+    #[test]
+    fn an_open_never_drawn_still_ends() {
+        let motion = kit_motion();
+        let style = Style::for_role(Role::Popover, &motion);
+        let mut open = LayerOpen::styled(ObjectId::null(), motion, style);
+        open.start -= open.duration() * PENDING_DRAW_LIMIT;
+        assert!(!open.is_animating());
     }
 
     #[test]
