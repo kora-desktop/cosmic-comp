@@ -611,7 +611,14 @@ pub(crate) fn handoff_hold_grace() -> Duration {
     })
 }
 
-/// The longest the previous session's frame is kept up, whatever anyone asks.
+/// The longest the previous session's frame covers one that has drawn nothing.
+///
+/// Showing an empty session is only a black screen, so it waits longer than
+/// [`handoff_hold_cap`]; but the frame swallows input, so a session that never
+/// draws must still end up uncovered.
+pub(crate) const HANDOFF_EMPTY_CAP: Duration = Duration::from_secs(10);
+
+/// The longest the previous session's frame is kept up over one that has drawn.
 ///
 /// A first-boot machine sitting on a stale frame because a client claimed a
 /// hold and never released it is far worse than a brief flash of desktop, so
