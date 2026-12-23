@@ -43,6 +43,11 @@ impl ToplevelManagementHandler for State {
             window,
             &self.common.event_loop_handle,
         );
+        shell.bring_off_game_desktop(
+            window,
+            &mut self.common.workspace_state.update(),
+            &self.common.event_loop_handle,
+        );
         // A click in a panel on another screen brings an app's hidden own fullscreen desktop there.
         let asking_seat = seat.clone().unwrap_or(shell.seats.last_active().clone());
         if let Some(to) = clicked_shell_output(&shell, &asking_seat) {

@@ -410,6 +410,17 @@ impl State {
         let seat = shell.seats.last_active().clone();
         let current_output = seat.active_output();
 
+        // Asked for without a token, as a game does for a window of its own, it stays there.
+        if pending_activation.is_some()
+            && let Some(window) = shell.window_of_surface(surface)
+        {
+            shell.bring_off_game_desktop(
+                &window,
+                &mut self.common.workspace_state.update(),
+                &self.common.event_loop_handle,
+            );
+        }
+
         if let Some(element) = shell.element_for_surface(surface).cloned() {
             if element.is_minimized() {
                 shell.unminimize_request(surface, &seat, &self.common.event_loop_handle);

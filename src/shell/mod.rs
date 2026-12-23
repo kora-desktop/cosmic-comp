@@ -117,6 +117,7 @@ pub mod layer_resize_anim;
 pub mod layer_slide;
 pub mod layout;
 pub mod notification_banners;
+pub mod off_game;
 pub mod overview;
 pub mod pip;
 mod seats;
@@ -5807,7 +5808,6 @@ impl Shell {
             }
             OverGame::Beside => {}
         }
-        let global = self.workspaces().mode == WorkspaceMode::Global;
         let desktops = self
             .workspaces()
             .sets
@@ -5819,20 +5819,7 @@ impl Shell {
         let reused = empty_desktop_beside(&desktops, &game);
         let desktop = match reused {
             Some(desktop) => desktop,
-            None => {
-                // Desktops that span outputs stay index-aligned.
-                for set in self.workspaces_mut().sets.values_mut() {
-                    if global || set.output == game_output {
-                        set.add_empty_workspace(state);
-                    }
-                }
-                self.workspaces()
-                    .sets
-                    .get(&game_output)?
-                    .workspaces
-                    .last()?
-                    .handle
-            }
+            None => self.add_desktop(&game_output, state)?,
         };
         let idx = self.workspaces().idx_for_handle(&game_output, &desktop)?;
         self.activate(&game_output, idx, WorkspaceDelta::new_shortcut(), state)
@@ -6157,6 +6144,9 @@ impl Shell {
             .any(|app_id| app_id != 0 && crate::dbus::game_mode::app_id_of(surface) == app_id)
         {
             return true;
+        }
+        if off_game::was_asked_for(surface) {
+            return false;
         }
         let Some(pid) = surface.pid() else {
             return false;
@@ -12380,6 +12370,9 @@ impl Shell {
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
         evlh: &LoopHandle<'static, State>,
     ) -> Option<(KeyboardFocusTarget, Point<i32, Global>)> {
+        if self.game_desktop_refuses(window, to) {
+            return None;
+        }
         // `from` may be in a realm off screen, see `carry_machine_windows`; `to`
         // is always in the one showing.
         let from_output = self
@@ -12619,6 +12612,9 @@ impl Shell {
         direction: Option<Direction>,
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
     ) -> Option<(KeyboardFocusTarget, Point<i32, Global>)> {
+        if self.game_desktop_refuses(&mapped.active_window(), to) {
+            return None;
+        }
         let from_output = self.workspaces().space_for_handle(from)?.output.clone();
         let to_output = self.workspaces().space_for_handle(to)?.output.clone();
 
@@ -14719,7 +14715,10 @@ impl Shell {
                 (w.handle, w.name.clone(), windows)
             })
             .collect();
-        Some(desktop_choices(&desktops, &current, realm.dynamic))
+        // A game's desktop shows only the game.
+        let mut choices = desktop_choices(&desktops, &current, realm.dynamic);
+        choices.retain(|to| to.current || !self.game_desktop_refuses(surface, &to.handle));
+        Some(choices)
     }
 
     /// Where the chooser says the window is: the workspace and desktop on screen.
