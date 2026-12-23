@@ -360,6 +360,11 @@ pub(crate) fn mouse_interaction_to_cursor_icon(interaction: MouseInteraction) ->
 /// it only needs a clean 2:1 bilinear downscale.
 const ICON_PRESCALE_SIZE: u32 = 36;
 
+/// The id the header finds the app's name and icon by: what window lists call the window too.
+fn header_app_id(window: &CosmicSurface) -> String {
+    crate::dbus::game_mode::registered_desktop_id(window).unwrap_or_else(|| window.app_id())
+}
+
 /// The header's icon for a game with no icon of its own.
 const GAME_ICON: super::header_bar::AppIcon = super::header_bar::AppIcon::Svg {
     bytes: icetron_p::icetron_themes::icons::GAMEPAD_2.bytes,
@@ -959,7 +964,7 @@ impl CosmicWindow {
     ) -> Self {
         let width = window.geometry().size.w;
         let last_title = window.title();
-        let app_id = window.app_id();
+        let app_id = header_app_id(&window);
         let desktop_ovr = find_desktop_override(&app_id);
         let desktop_app = desktop_ovr.as_ref().and_then(|entry| entry.app.clone());
         let forced_icon = desktop_ovr.as_ref().and_then(|o| o.forced_icon.clone());
@@ -1027,13 +1032,13 @@ impl CosmicWindow {
                         .flatten()
                 });
             element.with_program(|p| {
-                if p.window.app_id() == app_id {
-                    let mut cached_app = p.desktop_app.lock().unwrap();
-                    if cached_app.is_none() {
-                        *cached_app = app;
-                    }
-                    *p.cached_icon.lock().unwrap() = (app_id, icon);
+                // Kept even when the window's id changed meanwhile: `refresh` then sees the old one
+                // and looks again.
+                let mut cached_app = p.desktop_app.lock().unwrap();
+                if cached_app.is_none() {
+                    *cached_app = app;
                 }
+                *p.cached_icon.lock().unwrap() = (app_id, icon);
                 p.icon_pending.store(false, Ordering::SeqCst);
             });
             element.force_update();
@@ -2673,7 +2678,7 @@ impl SpaceElement for CosmicWindow {
 
             // Refresh cached icon and desktop override if app_id changed
             let mut needs_redraw = title_changed;
-            let app_id = p.window.app_id();
+            let app_id = header_app_id(&p.window);
             let mut cached = p.cached_icon.lock().unwrap();
             if cached.0 != app_id && !p.icon_pending.swap(true, Ordering::SeqCst) {
                 let new_ovr = find_desktop_override(&app_id);

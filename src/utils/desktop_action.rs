@@ -203,6 +203,22 @@ pub fn for_app(app_id: &str) -> Option<DesktopApp> {
         .or_else(|| steam_game(app_id, icetron_p::utils::steam::name_for_class))
 }
 
+/// Whether `id` is the exact name of an installed desktop entry for a game.
+pub fn is_game_entry(id: &str) -> bool {
+    is_game_entry_in(id, &super::xdg_dirs::data_dirs("applications"))
+}
+
+fn is_game_entry_in(id: &str, dirs: &[std::path::PathBuf]) -> bool {
+    if id.is_empty() || id.contains('/') {
+        return false;
+    }
+    dirs.iter()
+        .map(|dir| dir.join(format!("{id}.desktop")))
+        .find_map(|path| Some((std::fs::read_to_string(&path).ok()?, path)))
+        .and_then(|(content, path)| DesktopApp::from_content(&path, &content))
+        .is_some_and(|app| app.game)
+}
+
 /// A Steam game has no desktop entry, only the class `steam_app_<appid>`; Steam knows its title.
 fn steam_game(app_id: &str, title: impl Fn(&str) -> Option<String>) -> Option<DesktopApp> {
     icetron_p::utils::steam::app_id_of(app_id)?;
@@ -372,6 +388,32 @@ mod tests {
         };
         assert!(app("Game;ActionGame;").game && app("Game;").entry);
         assert!(!app("Network;WebBrowser;").game && !app("GameTool;").game);
+    }
+
+    #[test]
+    fn only_an_installed_games_exact_entry_names_a_game() {
+        let dir = std::env::temp_dir().join(format!("game-entry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (id, categories) in [
+            ("org.example.Game", "Game;"),
+            ("org.example.Mail", "Network;"),
+        ] {
+            let entry = format!(
+                "[Desktop Entry]\nType=Application\nName=App\nExec=app\nCategories={categories}\n"
+            );
+            std::fs::write(dir.join(format!("{id}.desktop")), entry).unwrap();
+        }
+        let dirs = [dir.clone()];
+        assert!(is_game_entry_in("org.example.Game", &dirs));
+        for id in [
+            "",
+            "org.example.Mail",
+            "org.example.Gam",
+            "../org.example.Game",
+        ] {
+            assert!(!is_game_entry_in(id, &dirs), "{id}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
