@@ -88,6 +88,13 @@ pub struct ClipboardState {
     from: Option<Hander>,
 }
 
+impl ClipboardState {
+    /// Whether what a client copied is about to be replaced by the compositor's own copy.
+    pub fn is_being_kept(&self) -> bool {
+        self.active.is_some()
+    }
+}
+
 #[derive(Debug)]
 struct Snapshot {
     generation: u64,
@@ -459,6 +466,7 @@ fn finalize(state: &mut State, generation: u64) {
     }
     state.common.event_loop_handle.remove(snapshot.timeout);
     promote(state, snapshot);
+    state.clipboard_settled();
 }
 
 /// A hard limit was hit (too large): tear down without promoting.
@@ -471,6 +479,7 @@ fn abort(state: &mut State, generation: u64) {
         return;
     }
     snapshot.cancel(&state.common.event_loop_handle);
+    state.clipboard_settled();
 }
 
 /// The timeout fired: promote whatever mime types completed and drop the rest.
@@ -488,6 +497,7 @@ fn snapshot_timed_out(state: &mut State, generation: u64) {
         state.common.event_loop_handle.remove(pending.token);
     }
     promote(state, snapshot);
+    state.clipboard_settled();
 }
 
 /// Replace the current selection with a compositor-owned copy backed by the

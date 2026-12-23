@@ -51,11 +51,24 @@ const LIMIT: Duration = Duration::from_secs(4);
 /// How long after the pick an overlay may take to say it keeps the keys. A busy computer needs it.
 const PICKED: Duration = Duration::from_millis(600);
 
-/// The same after a later click on the overlay, which is most likely an edit it hears keys for.
+/// How long to wait for an overlay that has not drawn anything since the pick: until it has seen
+/// the pick end, a key given to it is lost.
+const UNANSWERED: Duration = Duration::from_secs(2);
+
+/// The first thing an overlay draws after the pick may be from before it, the second is not.
+const ANSWER: u32 = 2;
+
+/// How long after that answer an overlay may take to say it keeps the keys.
+const ANSWERED: Duration = Duration::from_millis(100);
+
+/// The same as `PICKED` after a later click on the overlay, which is most likely an edit it hears keys for.
 const CLICKED: Duration = Duration::from_millis(250);
 
 /// How long an input method has to take the keyboard in the app before it gets the keys.
 const INPUT_METHOD: Duration = Duration::from_millis(100);
+
+/// How long a kept paste waits for the compositor's own copy of a picture just copied.
+const SETTLED: Duration = Duration::from_millis(250);
 
 /// More key events than a person types within `LIMIT`; a program's flood is cut off here.
 const MOST: usize = 512;
@@ -124,6 +137,10 @@ impl<T> Keys<T> {
         }
         self.kept.push(key);
         true
+    }
+
+    fn pastes(&self) -> bool {
+        self.kept.iter().any(|key| key.pastes)
     }
 
     /// What was pressed after the last shortcut, for the capture it opened.
@@ -252,6 +269,62 @@ enum Stage {
     Held,
     /// The app has the keyboard back, and gets them next.
     Returned,
+    /// As `Returned`, once the compositor's own copy of what was copied is on the clipboard.
+    Settling,
+}
+
+impl Stage {
+    /// Whether to wait for that copy: a browser drops a paste when the clipboard changes in it.
+    fn settles(self, pastes: bool, being_kept: bool) -> bool {
+        self == Stage::Returned && pastes && being_kept
+    }
+}
+
+/// The end of a pick, whose overlay has not said yet who the keys are for.
+#[derive(Debug, Clone, Copy)]
+struct Pick {
+    ended: Instant,
+    /// The shortest and longest wait for the overlay.
+    limit: Duration,
+    longest: Duration,
+    commits: u32,
+    answered: Option<Instant>,
+}
+
+impl Pick {
+    fn first(ended: Instant) -> Self {
+        Self {
+            ended,
+            limit: PICKED,
+            longest: UNANSWERED,
+            commits: 0,
+            answered: None,
+        }
+    }
+
+    fn click(ended: Instant) -> Self {
+        Self {
+            limit: CLICKED,
+            longest: CLICKED,
+            ..Self::first(ended)
+        }
+    }
+
+    /// The overlay drew something.
+    fn committed(&mut self, now: Instant) {
+        self.commits = self.commits.saturating_add(1);
+        if self.commits == ANSWER {
+            self.answered = Some(now);
+        }
+    }
+
+    /// When the pick goes on and the keys are the overlay's.
+    fn until(&self) -> Instant {
+        let longest = self.ended + self.longest;
+        self.answered.map_or(longest, |at| {
+            (at + ANSWERED).max(self.ended + self.limit).min(longest)
+        })
+    }
 }
 
 /// Brings back the keymap of the device a key came from; `true` when that changed it.
@@ -263,6 +336,8 @@ pub struct KeyHold {
     copies: u64,
     keys: Keys<(Keymap, InputTime)>,
     stage: Stage,
+    /// The pick it began with.
+    pick: Option<Pick>,
     timer: Option<RegistrationToken>,
 }
 
@@ -404,12 +479,39 @@ impl State {
         }
         let first = (self.under_capture.as_mut())
             .is_some_and(|under| !std::mem::replace(&mut under.picked, true));
-        if first {
-            self.begin_key_hold(&seat);
-            self.time_key_hold(PICKED);
+        let now = Instant::now();
+        let pick = if first {
+            Pick::first(now)
         } else if self.key_hold.is_none() {
-            self.begin_key_hold(&seat);
-            self.time_key_hold(CLICKED);
+            Pick::click(now)
+        } else {
+            return;
+        };
+        self.begin_key_hold(&seat);
+        if let Some(hold) = self.key_hold.as_mut() {
+            hold.pick = Some(pick);
+            self.time_key_hold(pick.until().saturating_duration_since(now));
+        }
+    }
+
+    /// `surface` drew something: an overlay that does so after a pick has seen it end.
+    pub fn capture_committed(&mut self, surface: &WlSurface) {
+        let Some(hold) = (self.key_hold.as_mut()).filter(|hold| hold.stage == Stage::Picked) else {
+            return;
+        };
+        let focus = Self::keyboard_focus(&hold.seat);
+        if overlay(focus.as_ref()).is_none_or(|layer| layer.wl_surface() != surface) {
+            return;
+        }
+        let Some(pick) = hold.pick.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let before = pick.until();
+        pick.committed(now);
+        let until = pick.until();
+        if until != before {
+            self.time_key_hold(until.saturating_duration_since(now));
         }
     }
 
@@ -451,6 +553,7 @@ impl State {
             copies: under.copies,
             keys: Keys::default(),
             stage: Stage::Picked,
+            pick: None,
             timer: None,
         });
     }
@@ -486,6 +589,12 @@ impl State {
         };
         // It has fired: nothing is left to remove.
         hold.timer = None;
+        if self.settle_key_hold() {
+            return;
+        }
+        let Some(hold) = self.key_hold.as_ref() else {
+            return;
+        };
         match hold.stage {
             Stage::Picked => {
                 let Some(hold) = self.key_hold.take() else {
@@ -495,7 +604,7 @@ impl State {
                 let given = hold.keys.give(true, true);
                 self.play_keys(&hold.seat, given);
             }
-            Stage::Returned | Stage::Copying => self.give_kept_keys(),
+            Stage::Returned | Stage::Copying | Stage::Settling => self.give_kept_keys(),
             Stage::Held => {
                 warn!("a capture overlay kept the keyboard too long: giving it to the app");
                 let seat = hold.seat.clone();
@@ -532,8 +641,28 @@ impl State {
         let ready = (self.key_hold.as_ref()).is_some_and(|hold| {
             hold.stage == Stage::Returned && hold.seat.input_method().keyboard_grabbed()
         });
-        if ready {
+        if ready && !self.settle_key_hold() {
             self.give_kept_keys();
+        }
+    }
+
+    /// Has a kept paste wait while the clipboard is about to change once more.
+    fn settle_key_hold(&mut self) -> bool {
+        let being_kept = self.common.clipboard_state.is_being_kept();
+        let Some(hold) = (self.key_hold.as_mut())
+            .filter(|hold| hold.stage.settles(hold.keys.pastes(), being_kept))
+        else {
+            return false;
+        };
+        hold.stage = Stage::Settling;
+        self.time_key_hold(SETTLED);
+        true
+    }
+
+    /// The clipboard has the compositor's own copy, or will not get one.
+    pub fn clipboard_settled(&mut self) {
+        if (self.key_hold.as_ref()).is_some_and(|hold| hold.stage == Stage::Settling) {
+            self.time_key_hold(Duration::ZERO);
         }
     }
 
@@ -679,6 +808,7 @@ impl State {
             copies: awaited.copies,
             keys: Keys::default(),
             stage: Stage::Copying,
+            pick: None,
             timer: None,
         });
         self.time_key_hold(awaited.until.saturating_duration_since(now));
@@ -802,6 +932,52 @@ mod tests {
         assert!(!awaited.holds(false, 3, start), "typing goes on");
         assert!(!awaited.holds(true, 4, start), "copied");
         assert!(!awaited.holds(true, 3, start + LIMIT), "it never came");
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// Given to an overlay that has not seen the pick end yet, the keys would be lost.
+    #[test]
+    fn keys_wait_for_an_overlay_that_is_slow_to_answer() {
+        let start = Instant::now();
+        let mut pick = Pick::first(start);
+        assert_eq!(pick.until(), start + UNANSWERED, "nothing heard yet");
+        pick.committed(start + MS * 20);
+        assert_eq!(pick.until(), start + UNANSWERED, "drawn before the pick");
+        pick.committed(start + MS * 830);
+        assert_eq!(pick.until(), start + MS * 830 + ANSWERED);
+        pick.committed(start + MS * 900);
+        assert_eq!(pick.until(), start + MS * 830 + ANSWERED, "only once");
+    }
+
+    /// The overlay goes on with a card, say, and hears its keys.
+    #[test]
+    fn an_overlay_that_answers_in_time_gets_its_keys_after_the_usual_wait() {
+        let start = Instant::now();
+        let mut pick = Pick::first(start);
+        pick.committed(start + MS * 10);
+        pick.committed(start + MS * 30);
+        assert_eq!(pick.until(), start + PICKED);
+        assert_eq!(Pick::click(start).until(), start + CLICKED);
+    }
+
+    #[test]
+    fn an_overlay_never_waits_longer_than_the_longest() {
+        let start = Instant::now();
+        let mut pick = Pick::first(start);
+        pick.committed(start);
+        pick.committed(start + UNANSWERED - MS);
+        assert_eq!(pick.until(), start + UNANSWERED);
+    }
+
+    #[test]
+    fn only_a_paste_waits_for_the_compositors_own_copy_and_only_once() {
+        assert!(Stage::Returned.settles(true, true));
+        assert!(!Stage::Returned.settles(false, true), "typing goes on");
+        assert!(!Stage::Returned.settles(true, false), "already there");
+        assert!(!Stage::Settling.settles(true, true), "waited long enough");
+        assert!(!Stage::Held.settles(true, true));
+        assert!(paste_then_a().pastes());
     }
 
     /// Ctrl+V, and an `a` after it.

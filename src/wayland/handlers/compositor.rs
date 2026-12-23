@@ -624,6 +624,7 @@ impl CompositorHandler for State {
         if let Some(layer) = keeps_keys {
             self.keep_keys_under(&layer);
         }
+        self.capture_committed(surface);
 
         // One that stays up without the keyboard, as a screenshot's flash does, hands it on too.
         if unmapped_layer || gave_up_keyboard {
