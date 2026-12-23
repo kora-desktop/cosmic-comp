@@ -370,9 +370,11 @@ fn render_input_order_internal<R: 'static>(
 
     // Overlay-level layer shell, above everything else. An exclusive game hides all
     // of it but what `shows_over_game` lets through.
-    let launcher = game_owns_screen
-        .then(|| crate::dbus::game_mode::launcher_client(shell))
-        .flatten();
+    let launcher = if game_owns_screen {
+        crate::dbus::game_mode::Launcher::of(shell, shell.game_mode_for(output))
+    } else {
+        crate::dbus::game_mode::Launcher::default()
+    };
     let summoned = if game_owns_screen {
         keyboard_overlay_clients(shell)
     } else {
@@ -382,7 +384,7 @@ fn render_input_order_internal<R: 'static>(
         let client = layer.wl_surface().client();
         !game_owns_screen
             || shows_over_game(OverGame {
-                from_launcher: launcher.is_some() && client == launcher,
+                from_launcher: client.as_ref().is_some_and(|client| launcher.is(client)),
                 osd_indicator: indicator_namespace(layer.namespace())
                     && layer.cached_state().keyboard_interactivity == KeyboardInteractivity::None,
                 keyboard_client: client
