@@ -74,6 +74,7 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool, kiosk: b
 
     if !kiosk {
         let _ = OPENS_ON_ONE.set(());
+        recall_early(tx.clone());
         // Once the state exists, before the first answer can be taken in.
         let done = tx.clone();
         handle.insert_idle(move |state| {
@@ -132,6 +133,22 @@ enum Event {
     RegistryLeft,
     WallpaperChanged(String),
     Ground(Done),
+}
+
+/// Read the last session's wallpapers while the backend starts, which takes longer: the
+/// event loop then begins with them.
+fn recall_early(tx: calloop::channel::Sender<Event>) {
+    let named = std::thread::Builder::new().name("wallpaper".into());
+    let started = named.spawn(move || {
+        let list = last_wallpaper::list();
+        for size in list.map_or_else(Vec::new, |list| last_wallpaper::sizes(&list)) {
+            let last = ground::recall_job(size);
+            let _ = tx.send(Event::Ground(Done::Recalled { size, last }));
+        }
+    });
+    if let Err(err) = started {
+        warn!(?err, "no thread to read the last wallpaper on");
+    }
 }
 
 /// The connection pictures are asked for on: the one the registry is followed on.

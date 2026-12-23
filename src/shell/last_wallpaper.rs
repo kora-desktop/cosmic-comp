@@ -55,6 +55,13 @@ pub fn note(
     std::fs::rename(new, list)
 }
 
+/// The screens `list` has a wallpaper for.
+pub fn sizes(list: &Path) -> Vec<Pixels> {
+    let text = std::fs::read_to_string(list).unwrap_or_default();
+    let seen: Vec<Seen> = ron::from_str(&text).unwrap_or_default();
+    seen.into_iter().map(|seen| seen.size).collect()
+}
+
 /// The workspace that was on screen last and its wallpaper for a screen of `size`,
 /// unless that was changed since: its file is gone then.
 pub fn recall(list: &Path, size: Pixels) -> Option<(String, File)> {
@@ -87,12 +94,14 @@ mod tests {
             Arc::new(File::open(path).unwrap())
         };
         assert!(recall(&list, (8, 4)).is_none(), "the first session of all");
+        assert!(sizes(&list).is_empty());
 
         let (home, work) = (picture("home", 1), picture("work", 2));
         note(&list, 2, "work", &[((8, 4), work)]).unwrap();
         note(&list, 1, "home", &[((8, 4), home)]).unwrap();
         let (workspace, file) = recall(&list, (8, 4)).unwrap();
         assert_eq!(workspace, "work", "the older one came last");
+        assert_eq!(sizes(&list), [(8, 4)]);
         assert_eq!(whole(&file, (8, 4)).unwrap(), [2; 8 * 4 * 4]);
         assert!(recall(&list, (4, 8)).is_none(), "another screen");
 

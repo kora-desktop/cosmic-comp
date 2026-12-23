@@ -1428,6 +1428,27 @@ mod tests {
     }
 
     #[test]
+    fn a_wallpaper_read_before_the_first_look_is_up_from_it() {
+        let mut grounds = Grounds::default();
+        let left = read(&file((8, 4), |_, _| [1, 2, 3, 0]), (8, 4)).unwrap();
+        grounds.done(Done::Recalled {
+            size: (8, 4),
+            last: Some(("home".into(), left)),
+        });
+        let asked = jobs(&mut grounds);
+        let output = output("a");
+        let now = Instant::now();
+        let screens = [screen(&output, "default", false)];
+        grounds.tend(&screens, true, now);
+        assert!(asked.try_recv().is_err(), "it is there already");
+        let view = grounds.view(&screens[0], "default", now);
+        let mut pictures = view.pictures.into_iter();
+        let (_, picture, _) = pictures.next().unwrap();
+        assert_eq!(look(picture)[..3], [1, 2, 3]);
+        assert!(pictures.next().is_none());
+    }
+
+    #[test]
     fn without_a_registry_a_session_shows_the_machines_wallpaper() {
         let mut grounds = Grounds::default();
         let _asked = jobs(&mut grounds);
