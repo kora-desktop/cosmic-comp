@@ -1574,23 +1574,23 @@ impl KmsGuard<'_> {
                         let frozen = crate::freeze_on_exit_enabled()
                             .then(|| capture_frozen_frame(drm.device(), surface_crtc, &planes))
                             .flatten();
-                        let mut backdrop = None;
 
+                        let backdrop;
                         let compositor: GbmDrmOutput = {
                             let mut renderer = self
                                 .api
                                 .single_renderer(&device.inner.render_node)
                                 .with_context(|| "Failed to create renderer")?;
 
-                            if let Some(frame) = frozen {
+                            backdrop = {
                                 use crate::backend::render::element::AsGlowRenderer as _;
                                 let size = crate::shell::ground::pixels(&surface.output);
                                 let renderer = renderer.glow_renderer_mut();
                                 let starting = !startup_done.load(Ordering::SeqCst);
-                                backdrop = Backdrop::choose(renderer, frame, || {
-                                    Backdrop::wallpaper(starting, size)
-                                });
-                            }
+                                Backdrop::choose(renderer, frozen, |refused| {
+                                    Backdrop::opening(starting, refused, size)
+                                })
+                            };
 
                             let mut elements = DrmOutputRenderElements::default();
                             let mut establishing_crtc_covered = false;
@@ -1656,6 +1656,7 @@ impl KmsGuard<'_> {
                                 Some(Backdrop::Picture(.., Origin::Disk)) => {
                                     "first-flip (wallpaper from disk)"
                                 }
+                                Some(Backdrop::Black) => "first-flip (black)",
                                 None => "first-flip (no backdrop)",
                             });
                             compositor

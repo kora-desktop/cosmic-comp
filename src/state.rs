@@ -1287,6 +1287,7 @@ impl State {
                 shell.set_active_workspace(active.as_ref().map(|a| a.id.clone()));
                 shell.set_active_workspace_name(active.as_ref().map(|a| a.name.clone()));
                 shell.set_active_workspace_icon(active.as_ref().and_then(|a| a.icon.clone()));
+                shell.grounds.set_accents(accents.clone());
                 shell.set_workspace_accents(accents);
                 if active.is_none() {
                     shell.set_workspace_accent(None, false);

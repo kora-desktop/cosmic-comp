@@ -29,6 +29,7 @@ use crate::backend::render::element::AsGlowRenderer;
 use crate::backend::render::wayland::washed_surface::{
     DesktopWashShader, GroundElement, WashedSurfaceRenderElement,
 };
+use crate::shell::last_wallpaper;
 use crate::utils::prelude::OutputExt;
 
 /// How long one wallpaper takes to become another on a desktop in view.
@@ -37,7 +38,7 @@ pub const CROSSFADE: Duration = Duration::from_millis(350);
 pub const SWITCH_WAIT: Duration = Duration::from_millis(120);
 /// The longest a new session stays behind the last one's frame for its picture.
 pub const REVEAL_WAIT: Duration = Duration::from_secs(8);
-/// How much of that a registry that says nothing at all gets.
+/// How much of that a registry gets that is there and says nothing.
 pub const REGISTRY_WAIT: Duration = Duration::from_secs(2);
 /// The longest a screen keeps its last frame while the wallpaper that was on it
 /// is read back.
@@ -47,6 +48,8 @@ const READ_BACK: Duration = Duration::from_millis(500);
 const NO_PICTURE: Duration = Duration::from_secs(10);
 /// How long after a change the wallpaper it replaced may still be on screen.
 const REPLACED: Duration = Duration::from_secs(5);
+/// The id of a plain colour: never a workspace's wallpaper.
+const PLAIN: u64 = 0;
 /// The widest a small copy is.
 const SMALL: u32 = 640;
 
@@ -101,6 +104,34 @@ pub struct Picture {
     pub realm: String,
     id: u64,
     pub buffer: Painting,
+}
+
+impl Picture {
+    /// One colour for the whole of `realm`'s desktop, where there is no picture.
+    fn plain(realm: &str, [r, g, b]: [f32; 3]) -> Self {
+        let byte = |channel: f32| (channel.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let whole: Size<i32, Buffer> = (1, 1).into();
+        let pixels = MemoryRenderBuffer::from_slice(
+            &[byte(b), byte(g), byte(r), 255],
+            Fourcc::Xrgb8888,
+            whole,
+            1,
+            Transform::Normal,
+            Some(vec![Rectangle::from_size(whole)]),
+        );
+        Self {
+            realm: realm.to_string(),
+            id: PLAIN,
+            buffer: Painting {
+                pixels,
+                size: (1, 1).into(),
+            },
+        }
+    }
+
+    fn is_wallpaper_of(&self, realm: &str) -> bool {
+        self.id != PLAIN && self.realm == realm
+    }
 }
 
 impl PartialEq for Picture {
@@ -243,6 +274,14 @@ pub enum Job {
         id: u64,
         file: Arc<File>,
     },
+    /// Read the wallpaper that was on a screen of this size last.
+    Recall { size: Pixels },
+    /// Write down where `realm`'s wallpaper is read from, for the next session.
+    Note {
+        turn: u64,
+        realm: String,
+        files: Vec<(Pixels, Arc<File>)>,
+    },
 }
 
 /// What came of a [`Job`].
@@ -262,6 +301,11 @@ pub enum Done {
         size: Pixels,
         id: u64,
         buffer: Option<Painting>,
+    },
+    Recalled {
+        size: Pixels,
+        /// Of this workspace.
+        last: Option<(String, Painting)>,
     },
 }
 
@@ -287,12 +331,20 @@ enum Asked {
 #[derive(Default)]
 pub struct Grounds {
     jobs: Option<Box<dyn Fn(Job) + Send + Sync>>,
-    /// Since when `jobs` can be done.
+    /// Since when `jobs` can be done, or the registry has been there without a word.
     following: Option<Instant>,
+    /// Nobody is there yet, but the bus is starting the registry.
+    starting: bool,
     /// The registry's workspaces; `None` until it answers.
     known: Option<Vec<String>>,
     /// There is no registry, nor could one be started.
     absent: bool,
+    accents: HashMap<String, [f32; 3]>,
+    /// The sizes the last session's wallpaper was looked for in, and what was found.
+    recalled: HashMap<Pixels, Option<Picture>>,
+    /// Whose pictures, by size and id, the next session was left word of.
+    noted: Option<(String, Vec<(Pixels, u64)>)>,
+    turn: u64,
     /// How many times each one's wallpaper changed.
     epochs: HashMap<String, u64>,
     /// How many registries came before this one: an answer from one of those
@@ -347,8 +399,26 @@ impl Grounds {
         self.following = Some(Instant::now());
     }
 
+    /// The registry has no owner yet, and the bus was asked for it: that starts it, and
+    /// answers for it if it cannot be started.
+    pub fn registry_starting(&mut self) {
+        self.starting = true;
+    }
+
+    /// The registry is there, and has not said anything yet.
+    pub fn registry_there(&mut self, now: Instant) {
+        self.starting = false;
+        self.following = Some(now);
+    }
+
+    pub fn set_accents(&mut self, accents: HashMap<String, [f32; 3]>) {
+        self.accents = accents;
+    }
+
     /// The registry answered with these workspaces.
     pub fn set_known(&mut self, known: Vec<String>) {
+        self.starting = false;
+        self.recalled.clear();
         // What was asked for while there was none came back refused.
         if std::mem::take(&mut self.absent) {
             self.registry_left();
@@ -367,6 +437,7 @@ impl Grounds {
     /// There is no registry to wait for.
     pub fn registry_absent(&mut self) {
         self.registry_left();
+        self.starting = false;
         self.absent = true;
     }
 
@@ -457,6 +528,17 @@ impl Grounds {
                         self.asked.insert(key, Asked::Refused);
                     }
                     _ => {}
+                }
+            }
+            // Of no use once the registry has answered.
+            Done::Recalled { size, last } => {
+                if self.known.is_none()
+                    && let Some((realm, buffer)) = last
+                {
+                    self.next_id += 1;
+                    let id = self.next_id;
+                    let last = Picture { realm, id, buffer };
+                    self.recalled.insert(size, Some(last));
                 }
             }
         }
@@ -557,12 +639,13 @@ impl Grounds {
     /// fading it in. The outputs whose picture changed.
     pub fn tend(&mut self, screens: &[Screen], cut: bool, now: Instant) -> Vec<Output> {
         let mut changed = std::mem::take(&mut self.stale);
-        let Some(known) = self.jobs.as_ref().and(self.known.clone()) else {
-            return changed;
-        };
-        if self.unsupported {
+        if self.jobs.is_none() || self.unsupported {
             return changed;
         }
+        let Some(known) = self.known.clone() else {
+            self.open(screens, now, &mut changed);
+            return changed;
+        };
         self.lost.retain(|output, lost| {
             let wait = now.saturating_duration_since(lost.since) < READ_BACK;
             if !wait {
@@ -581,11 +664,21 @@ impl Grounds {
             } else {
                 self.read(&key);
                 wanted.insert(key.clone());
-                // The machine's wallpaper stands in where there is no other.
-                if ground.under.is_none() && !cut {
-                    ground.under = Some(Under::Surfaces(None));
+                // Opened on, before it was known whose desktop this is.
+                let mistaken = ground.since.is_none()
+                    && ground.shows(|under| under.realm != screen.realm);
+                let open = ground.under.is_none() || mistaken;
+                if open {
+                    ground.under = Some(if known.contains(&screen.realm) {
+                        // Not the machine's wallpaper: it may have chosen another.
+                        let accent = self.accents.get(&screen.realm).copied();
+                        let color = accent.unwrap_or_default().map(|channel| channel / 3.0);
+                        Under::Picture(Picture::plain(&screen.realm, color))
+                    } else {
+                        Under::Surfaces(None)
+                    });
                 }
-                match self.loaded.get(&key) {
+                open | match self.loaded.get(&key) {
                     Some(target) => ground.show(target, cut, now),
                     None if self.asked.get(&key) == Some(&Asked::Refused) => {
                         ground.give_up(&screen.realm, |under| under.realm == screen.realm, now)
@@ -609,6 +702,70 @@ impl Grounds {
             .retain(|(realm, size), _| known.contains(realm) && sizes.contains(size));
         self.ask(&known, &sizes, &wanted);
         changed
+    }
+
+    /// What a session shows until the registry answers: the wallpaper it was left with,
+    /// else plain black, since nobody knows yet whose desktop this is.
+    fn open(&mut self, screens: &[Screen], now: Instant, changed: &mut Vec<Output>) {
+        let (Some(jobs), Some(following)) = (&self.jobs, self.following) else {
+            return;
+        };
+        // There are no workspaces: the machine's wallpaper is the right one.
+        if self.absent {
+            changed.extend(self.outputs.drain().map(|(output, _)| output));
+            return;
+        }
+        let silent = !self.starting && now.saturating_duration_since(following) >= NO_PICTURE;
+        for screen in screens {
+            let last = self.recalled.entry(screen.size).or_insert_with(|| {
+                jobs(Job::Recall { size: screen.size });
+                None
+            });
+            let under = match last {
+                Some(last) => Under::Picture(last.clone()),
+                None if silent => Under::Surfaces(None),
+                None => Under::Picture(Picture::plain("", [0.0; 3])),
+            };
+            let ground = self.outputs.entry(screen.output.clone()).or_default();
+            if ground.under.as_ref() != Some(&under) {
+                ground.under = Some(under);
+                changed.push(screen.output.clone());
+            }
+        }
+        self.outputs
+            .retain(|output, _| screens.iter().any(|screen| screen.output == *output));
+    }
+
+    /// Leave word for the next session of the wallpaper `active` has on screens of `sizes`.
+    pub fn remember(&mut self, active: &str, sizes: impl Iterator<Item = Pixels>) {
+        let Some(jobs) = self.jobs.as_ref().filter(|_| !self.unsupported) else {
+            return;
+        };
+        if !(self.known.iter().flatten()).any(|id| id == active) {
+            return;
+        }
+        let sizes: std::collections::BTreeSet<Pixels> = sizes.collect();
+        let kept: Vec<(Pixels, &Kept)> = (sizes.into_iter())
+            .filter_map(|size| Some((size, self.kept.get(&(active.to_string(), size))?)))
+            .collect();
+        // Until this session has one, what the last one left is the best there is.
+        if kept.is_empty() && self.noted.is_none() {
+            return;
+        }
+        let ids = kept.iter().map(|(size, kept)| (*size, kept.id)).collect();
+        let seen = Some((active.to_string(), ids));
+        if self.noted == seen {
+            return;
+        }
+        self.turn += 1;
+        jobs(Job::Note {
+            turn: self.turn,
+            realm: active.to_string(),
+            files: (kept.iter())
+                .map(|(size, kept)| (*size, kept.file.clone()))
+                .collect(),
+        });
+        self.noted = seen;
     }
 
     /// The desktops in view first; the rest one at a time behind them.
@@ -680,7 +837,7 @@ impl Grounds {
     pub fn stands(&self, output: &Output, realm: &str) -> bool {
         self.outputs
             .get(output)
-            .is_some_and(|ground| ground.shows(|under| under.realm == realm))
+            .is_some_and(|ground| ground.shows(|under| under.is_wallpaper_of(realm)))
     }
 
     /// Whether some picture fills `output`, or is about to.
@@ -700,7 +857,9 @@ impl Grounds {
                 known.iter().any(|id| id == realm)
                     && self.asked.get(&(realm.to_string(), size)) != Some(&Asked::Refused)
             }
-            None => now.saturating_duration_since(following) < REGISTRY_WAIT,
+            None => {
+                self.starting || now.saturating_duration_since(following) < REGISTRY_WAIT
+            }
         }
     }
 
@@ -804,6 +963,12 @@ pub fn fetched(file: File, size: Pixels, full: bool) -> io::Result<Fetched> {
         small: Some(small(&file, size)?),
         file,
     })
+}
+
+/// [`Job::Recall`], off the event loop.
+pub fn recall_job(size: Pixels) -> Option<(String, Painting)> {
+    let (realm, file) = last_wallpaper::recall(&last_wallpaper::list()?, size)?;
+    Some((realm, fetched(file, size, true).ok()?.full?))
 }
 
 /// [`Job::Read`], off the event loop.
@@ -915,6 +1080,15 @@ mod tests {
         rx
     }
 
+    fn look(mut buffer: Painting) -> Vec<u8> {
+        let mut pixels = Vec::new();
+        let _ = buffer.pixels.render().draw(|p| {
+            pixels = p.to_vec();
+            Ok::<_, ()>(Vec::new())
+        });
+        pixels
+    }
+
     fn answer(grounds: &mut Grounds, job: Job) {
         match job {
             Job::Ask {
@@ -945,6 +1119,7 @@ mod tests {
                     buffer,
                 });
             }
+            Job::Recall { .. } | Job::Note { .. } => panic!("{job:?}"),
         }
     }
 
@@ -1174,6 +1349,138 @@ mod tests {
     }
 
     #[test]
+    fn a_registry_that_is_starting_is_waited_for_and_one_that_cannot_start_is_not() {
+        let mut grounds = Grounds::default();
+        let _asked = jobs(&mut grounds);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(7);
+        grounds.registry_starting();
+        assert!(grounds.may_come("home", (8, 4), later));
+        // Its two seconds to say something are from when it could.
+        grounds.registry_there(later);
+        assert!(grounds.may_come("home", (8, 4), later + REGISTRY_WAIT / 2));
+        assert!(!grounds.may_come("home", (8, 4), later + REGISTRY_WAIT));
+        grounds.registry_starting();
+        grounds.registry_absent();
+        assert!(!grounds.may_come("home", (8, 4), now));
+    }
+
+    #[test]
+    fn a_session_opens_on_what_the_last_one_left_or_on_its_colour() {
+        let mut grounds = Grounds::default();
+        let asked = jobs(&mut grounds);
+        let output = output("a");
+        let now = Instant::now();
+        let on = |realm: &str| [screen(&output, realm, false)];
+        let shown = |grounds: &Grounds, realm: &str| {
+            let view = grounds.view(&on(realm)[0], realm, now);
+            let pictures = view.pictures.into_iter();
+            let pictures = pictures.map(|(_, picture, _)| look(picture)[..3].to_vec());
+            (view.behind, pictures.collect::<Vec<_>>())
+        };
+
+        // Nobody knows whose desktop it is: black, not the machine's wallpaper.
+        grounds.tend(&on("default"), true, now);
+        let recall = asked.try_recv().unwrap();
+        assert!(matches!(recall, Job::Recall { size: (8, 4) }));
+        assert_eq!(shown(&grounds, "default"), (None, vec![vec![0, 0, 0]]));
+        assert!(!grounds.stands(&output, "default"));
+        let left = read(&file((8, 4), |_, _| [1, 2, 3, 0]), (8, 4)).unwrap();
+        grounds.done(Done::Recalled {
+            size: (8, 4),
+            last: Some(("home".into(), left)),
+        });
+        grounds.tend(&on("default"), true, now);
+        assert!(asked.try_recv().is_err(), "looked for once");
+        assert_eq!(shown(&grounds, "default"), (None, vec![vec![1, 2, 3]]));
+
+        // It was this one's: there it stays, even if the registry has none to give.
+        grounds.set_known(vec!["home".into(), "work".into()]);
+        let red = [0.6, 0.0, 0.0];
+        grounds.set_accents([("work".to_string(), red)].into());
+        grounds.tend(&on("home"), false, now);
+        assert!(grounds.stands(&output, "home"));
+
+        // It was another's: the colour of the one it is, until there is a picture.
+        grounds.tend(&on("work"), false, now);
+        assert_eq!(shown(&grounds, "work"), (None, vec![vec![0, 0, 51]]));
+        assert!(!grounds.stands(&output, "work"));
+        let Job::Ask { realm, .. } = asked.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(realm, "home");
+        let Job::Ask {
+            realm, size, epoch, ..
+        } = asked.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        grounds.done(Done::Asked {
+            realm,
+            size,
+            epoch,
+            picture: None,
+        });
+        grounds.tend(&on("work"), false, now + NO_PICTURE * 2);
+        assert_eq!(shown(&grounds, "work").1, [[0, 0, 51]], "none to give");
+
+        // The registry says that there is no such workspace: the machine's own desktop.
+        grounds.tend(&on("default"), false, now);
+        assert_eq!(shown(&grounds, "default"), (Some(None), vec![]));
+    }
+
+    #[test]
+    fn without_a_registry_a_session_shows_the_machines_wallpaper() {
+        let mut grounds = Grounds::default();
+        let _asked = jobs(&mut grounds);
+        let output = output("a");
+        let now = Instant::now();
+        let bare = [screen(&output, "default", false)];
+        grounds.registry_there(now);
+        grounds.tend(&bare, false, now);
+        assert!(grounds.covers(&output));
+        // One that is there and never says a word.
+        grounds.tend(&bare, false, now + NO_PICTURE);
+        let view = grounds.view(&bare[0], "default", now);
+        assert_eq!(view.behind, Some(None));
+        // None at all.
+        grounds.registry_absent();
+        assert_eq!(grounds.tend(&bare, false, now), vec![output.clone()]);
+        assert_eq!(grounds.view(&bare[0], "default", now), View::default());
+    }
+
+    #[test]
+    fn the_wallpaper_on_screen_is_noted_once_for_the_next_session() {
+        let mut grounds = Grounds::default();
+        let asked = jobs(&mut grounds);
+        let output = output("a");
+        let now = Instant::now();
+        let sizes = || [(8, 4), (8, 4)].into_iter();
+        let bare = [screen(&output, "home", false)];
+        grounds.set_known(vec!["home".into()]);
+        grounds.tend(&bare, true, now);
+        grounds.remember("home", sizes());
+        let ask = asked.try_recv().unwrap();
+        assert!(asked.try_recv().is_err(), "what the last one left stays");
+        answer(&mut grounds, ask);
+        grounds.remember("home", sizes());
+        grounds.remember("home", sizes());
+        grounds.remember("gone", sizes());
+        let Job::Note { turn, realm, files } = asked.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((realm.as_str(), files.len()), ("home", 1));
+        assert!(asked.try_recv().is_err(), "once");
+
+        grounds.wallpaper_changed("home");
+        grounds.tend(&bare, true, now);
+        answer(&mut grounds, asked.try_recv().unwrap());
+        grounds.remember("home", sizes());
+        let next = asked.try_recv().unwrap();
+        assert!(matches!(next, Job::Note { turn: next, .. } if next > turn));
+    }
+
+    #[test]
     fn a_registry_that_comes_back_is_asked_for_what_was_refused_without_it() {
         let mut grounds = Grounds::default();
         let asked = jobs(&mut grounds);
@@ -1269,14 +1576,6 @@ mod tests {
                 [200, 100, 50, 0]
             }
         });
-        let look = |mut buffer: Painting| {
-            let mut pixels = Vec::new();
-            let _ = buffer.pixels.render().draw(|p| {
-                pixels = p.to_vec();
-                Ok::<_, ()>(Vec::new())
-            });
-            pixels
-        };
         let got = fetched(picture, size, true).unwrap();
         let small = look(got.small.unwrap());
         assert_eq!(small.len(), 640 * 4 * 4);
