@@ -3,7 +3,7 @@
 //! GPUs that can wait at the start. One without a screen may take a second to wake, and the
 //! built-in panel would stay dark for it.
 
-use super::{BUSY_OPEN_DELAY, BUSY_OPEN_RETRIES, device::init_egl, retry_while_busy, udev_event};
+use super::{device::init_egl, udev_event};
 use crate::state::State;
 
 use anyhow::{Context, Result};
@@ -64,7 +64,11 @@ fn screens(gpu: &Path) -> Screens {
             Some((entry.file_name().into_string().ok()?, status))
         })
         .collect::<Vec<_>>();
-    let built_in = |name: &str| ["-eDP-", "-LVDS-", "-DSI-"].iter().any(|i| name.contains(i));
+    let built_in = |name: &str| {
+        ["-eDP-", "-LVDS-", "-DSI-"]
+            .iter()
+            .any(|i| name.contains(i))
+    };
     if (connectors.iter()).any(|(name, status)| status.trim() == "connected" && built_in(name)) {
         Screens::BuiltIn
     } else if !connectors.is_empty() && connectors.iter().all(|(_, s)| s.trim() == "disconnected") {
@@ -89,7 +93,10 @@ pub fn add(gpus: Vec<Gpu>, evlh: &LoopHandle<'static, State>) -> Result<()> {
         let known = DrmNode::from_dev_id(dev)
             .is_ok_and(|node| state.backend.kms().drm_devices.contains_key(&node));
         if !known {
-            debug!("Adding {}, which had no screen at the start", path.display());
+            debug!(
+                "Adding {}, which had no screen at the start",
+                path.display()
+            );
             udev_event(
                 state,
                 UdevEvent::Added {
@@ -148,11 +155,23 @@ mod tests {
 
     #[test]
     fn only_a_gpu_without_a_screen_waits_and_only_for_the_built_in_panel() {
-        let panel = gpu("panel", &[("card1-eDP-1", "connected"), ("card1-DP-1", "disconnected")]);
+        let panel = gpu(
+            "panel",
+            &[("card1-eDP-1", "connected"), ("card1-DP-1", "disconnected")],
+        );
         let closed = gpu("closed", &[("card1-eDP-1", "disconnected")]);
         let monitor = gpu("monitor", &[("card2-HDMI-A-1", "connected")]);
-        let bare = gpu("bare", &[("card2-DP-1", "disconnected"), ("card2-DP-2", "disconnected")]);
-        let unread = gpu("unread", &[("card2-DP-1", "disconnected"), ("card2-DP-2", "unknown")]);
+        let bare = gpu(
+            "bare",
+            &[
+                ("card2-DP-1", "disconnected"),
+                ("card2-DP-2", "disconnected"),
+            ],
+        );
+        let unread = gpu(
+            "unread",
+            &[("card2-DP-1", "disconnected"), ("card2-DP-2", "unknown")],
+        );
         let render_only = gpu("render-only", &[]);
 
         assert_eq!(can_wait(&[bare, panel]), [true, false]);
