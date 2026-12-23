@@ -770,7 +770,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::element::stack::Message;
+    use crate::shell::element::{header_bar::AppIcon, stack::Message};
     use iced_core::{Event, Font, Pixels, window};
     use iced_runtime::user_interface::{Cache, UserInterface};
 
@@ -778,7 +778,9 @@ mod tests {
     fn frame(tabs: usize, width: f32, x: f32) {
         let theme = CompTheme::default();
         let mut renderer = iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(16.0));
-        let tabs = (0..tabs).map(|i| Tab::new(format!("Tab {i}"), "app", Id::unique()));
+        let dot = iced_core::image::Handle::from_rgba(1, 1, vec![255; 4]);
+        let icon = |i| (i % 2 == 0).then(|| AppIcon::Image(dot.clone()));
+        let tabs = (0..tabs).map(|i| Tab::new(format!("Tab {i}"), icon(i), Id::unique()));
         let strip: CompElement<'_, Message> = Element::new(Tabs::new(tabs, 0, true, true, &theme));
         let cursor = mouse::Cursor::Available(Point::new(x, 20.0));
         let mut ui =
