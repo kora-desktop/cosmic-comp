@@ -11,16 +11,8 @@ out=${OUT:-$CC_STATE}
 mkdir -p "$out"
 cargo build --quiet --manifest-path "$here/Cargo.toml"
 bin=$here/target/debug/palette-check
-# A client lands in its workspace slice's realm, shown only while a registry calls it active.
-ws=$(grep -o 'workspace-[A-Za-z0-9_-]*\.slice' /proc/self/cgroup | tail -n1 | sed 's/^workspace-//; s/\.slice$//' || true)
-if [ -n "$ws" ]; then
-	reg=${GRANTS_CHECK:-}
-	if [ -z "$reg" ]; then
-		cargo build --quiet --manifest-path "$here/../grants-check/Cargo.toml"
-		reg=$here/../grants-check/target/debug/grants-check
-	fi
-	export CC_BUS_SERVICE="exec '$reg' registry allow '$ws' none ''" COSMIC_WORKSPACES=1
-fi
+# shellcheck source=tools/headless/in-workspace.sh
+. "$here/../headless/in-workspace.sh"
 "$hl" up >/dev/null
 trap '"$hl" down' EXIT
 
