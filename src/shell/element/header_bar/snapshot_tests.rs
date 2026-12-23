@@ -2003,7 +2003,6 @@ fn the_integrated_header_keeps_what_each_tier_keeps() {
     );
 }
 
-/// Tab walks exactly the controls each integrated tier draws, from each breakpoint's low edge.
 /// The app name stands 4px from the mark's square, and a line stands 6px clear of the
 /// controls on each side of the capture button.
 #[test]
@@ -2083,6 +2082,7 @@ fn the_integrated_header_sets_its_name_and_lines_as_the_design_does() {
     assert_eq!(lines.len(), 1, "the narrowest header has no room for it");
 }
 
+/// Tab walks exactly the controls each integrated tier draws, from each breakpoint's low edge.
 #[test]
 fn integrated_keyboard_focus_walks_what_each_tier_draws() {
     use HaloControl::*;
