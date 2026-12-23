@@ -923,12 +923,25 @@ mod tests {
         }
     }
 
+    /// What `read` says when it was not interrupted: a pose moves on with the clock, and a busy
+    /// computer may stop the test between two of them.
+    fn undisturbed<T>(mut read: impl FnMut() -> T) -> T {
+        loop {
+            let begun = Instant::now();
+            let said = read();
+            if begun.elapsed() < Duration::from_micros(500) {
+                return said;
+            }
+        }
+    }
+
     #[test]
     fn an_exit_leaves_toward_the_exit_pose() {
         let motion = kit_motion();
         let style = Style::for_role(Role::Popover, &motion);
-        let close = LayerClose::styled_backdated(ObjectId::null(), 0, motion, style);
-        assert!((close.pose().alpha - 1.0).abs() < 1e-2);
+        let start =
+            undisturbed(|| LayerClose::styled_backdated(ObjectId::null(), 0, motion, style).pose());
+        assert!((start.alpha - 1.0).abs() < 1e-2);
         let gone = LayerClose::styled_backdated(ObjectId::null(), 2000, motion, style);
         assert!(!gone.is_animating());
         let at_rest = gone.pose();
@@ -945,9 +958,11 @@ mod tests {
         let motion = kit_motion();
         let style = Style::for_role(Role::Panel, &motion);
         let at = |ms| {
-            let open = LayerOpen::styled_backdated(ObjectId::null(), ms, motion, style);
-            let close = LayerClose::styled_backdated(ObjectId::null(), ms, motion, style);
-            (open.pose().alpha, 1.0 - close.pose().alpha)
+            undisturbed(|| {
+                let open = LayerOpen::styled_backdated(ObjectId::null(), ms, motion, style);
+                let close = LayerClose::styled_backdated(ObjectId::null(), ms, motion, style);
+                (open.pose().alpha, 1.0 - close.pose().alpha)
+            })
         };
         // The same curve, reached in two thirds of the time.
         assert!((at(120).0 - at(80).1).abs() < 1e-2);
@@ -1018,16 +1033,19 @@ mod tests {
     fn a_reversal_starts_from_the_current_pose() {
         let motion = kit_motion();
         let style = Style::for_role(Role::Launcher, &motion);
-        let open = LayerOpen::styled_backdated(ObjectId::null(), 40, motion, style);
-        let reached = open.moving();
-        let close = LayerClose::styled_from(ObjectId::null(), motion, style, reached);
-        let start = close.pose();
+        let (reached, start, reopened) = undisturbed(|| {
+            let open = LayerOpen::styled_backdated(ObjectId::null(), 40, motion, style);
+            let reached = open.moving();
+            let close = LayerClose::styled_from(ObjectId::null(), motion, style, reached);
+            let start = close.pose();
+            let reopen = LayerOpen::styled_from(ObjectId::null(), motion, style, close.moving());
+            (reached, start, reopen.pose())
+        });
         assert!(
             (start.y - reached.pose.y).abs() < 0.05
                 && (start.alpha - reached.pose.alpha).abs() < 1e-2
         );
-        let reopen = LayerOpen::styled_from(ObjectId::null(), motion, style, close.moving());
-        assert!((reopen.pose().scale - start.scale).abs() < 1e-3);
+        assert!((reopened.scale - start.scale).abs() < 1e-3);
     }
 
     /// Opened, closed, opened and closed again before any of it is done, 120 frames a second: the

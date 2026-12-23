@@ -1,0 +1,17 @@
+[package]
+name = "game-desktop-check"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]
+
+[dependencies]
+cosmic-protocols = { git = "https://github.com/playtron-os/cosmic-protocols", rev = "d5cf9e55e4fcaab2137dfce28c72269596a9acd5", default-features = false, features = ["client"] }
+rustix = { version = "1", features = ["process"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+x11rb = "0.13"
+zbus = "5"

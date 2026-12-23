@@ -1,0 +1,762 @@
+//! `game-desktop-check play x11|wayland APP_ID [CMD...]`: stands in for a game launcher. It
+//! starts a fullscreen red game with a small green dialog, registers it, asks for game mode,
+//! and then runs CMD, whose window counts as the game's own because the launcher started it. As a
+//! launcher that pauses games does, it asks for the game again each time its desktop is shown, and
+//! when the game opens a window while game mode does not say it shows the game. The game opens one
+//! once a file `$XDG_RUNTIME_DIR/game-window` is there. Prints game mode's `state ACTIVE APP_ID`.
+//!
+//! `game-desktop-check window APP_ID [fullscreen|grey]`: a blue window, red when fullscreen, that prints `keyboard
+//! enter|leave`. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
+//! and activates itself, as an app does when the shell starts it again.
+//!
+//! `game-desktop-check activate APP_ID`: activates the window as a taskbar does.
+//!
+//! `game-desktop-check switcher APP_ID`: the same from an overlay that holds the keyboard and
+//! goes away after it, as a window switcher does.
+//!
+//! `game-desktop-check together APP_ID APP_ID`: whether two windows are on one desktop, `yes` or `no`.
+//!
+//! `game-desktop-check count FILE RRGGBB`: how many pixels of a capture (PPM) have that colour.
+
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::Write,
+    os::fd::AsFd,
+    process::{Command, exit},
+    time::Duration,
+};
+
+use cosmic_protocols::{
+    toplevel_info::v1::client::{zcosmic_toplevel_handle_v1, zcosmic_toplevel_info_v1},
+    toplevel_management::v1::client::zcosmic_toplevel_manager_v1,
+};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    backend::ObjectId,
+    delegate_noop, event_created_child,
+    globals::{GlobalList, GlobalListContents, registry_queue_init},
+    protocol::{
+        wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+        wl_surface,
+    },
+};
+use wayland_protocols::{
+    ext::{
+        foreign_toplevel_list::v1::client::{
+            ext_foreign_toplevel_handle_v1, ext_foreign_toplevel_list_v1,
+        },
+        workspace::v1::client::{
+            ext_workspace_group_handle_v1, ext_workspace_handle_v1, ext_workspace_manager_v1,
+        },
+    },
+    xdg::{
+        activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1},
+        shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+    },
+};
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+use x11rb::{
+    connection::Connection as _,
+    protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass},
+    wrapper::ConnectionExt as _,
+};
+
+const RED: [u8; 3] = [0xe0, 0x20, 0x20];
+const GREEN: [u8; 3] = [0x20, 0xc0, 0x40];
+const BLUE: [u8; 3] = [0x20, 0x50, 0xe0];
+const GREY: [u8; 3] = [0x80, 0x80, 0x80];
+
+fn say(line: &str) {
+    println!("{line}");
+    std::io::stdout().flush().ok();
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["play", kind, app_id, cmd @ ..] => play(kind, app_id.parse().expect("app id"), cmd),
+        ["game", "x11", app_id] => x11_game(app_id.parse().expect("app id")),
+        ["game", "wayland", _] => Client::new().game(),
+        ["window", app_id, how @ ..] => Client::new().window(app_id, how),
+        ["activate", app_id] => Client::new().activate(app_id),
+        ["switcher", app_id] => Client::new().switcher(app_id),
+        ["together", a, b] => Client::new().together(a, b),
+        ["count", file, colour] => count(file, colour),
+        _ => {
+            eprintln!(
+                "usage: game-desktop-check play | window | activate | switcher | together | count"
+            );
+            exit(2);
+        }
+    }
+}
+
+fn play(kind: &str, app_id: u32, cmd: &[&str]) {
+    let me = std::env::current_exe().expect("own path");
+    let mut game = Command::new(me)
+        .args(["game", kind, &app_id.to_string()])
+        .spawn()
+        .expect("the game");
+    let pid = rustix::process::Pid::from_child(&game);
+    let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+        .expect("the game's pidfd");
+    let bus = zbus::blocking::Connection::session().expect("the private bus");
+    let proxy = zbus::blocking::Proxy::new(
+        &bus,
+        "inc.kora.GameMode",
+        "/inc/kora/GameMode",
+        "inc.kora.GameMode",
+    )
+    .expect("game mode");
+    proxy
+        .call_method(
+            "RegisterGameProcess",
+            &(app_id, zbus::zvariant::Fd::from(pidfd.as_fd())),
+        )
+        .expect("register the game");
+    // Give the game's window time to be an ordinary one first, as one that starts slowly is.
+    std::thread::sleep(Duration::from_millis(700));
+    proxy
+        .call_method("EnterGameMode", &(app_id,))
+        .expect("enter game mode");
+    let mut entered = false;
+    for _ in 0..100 {
+        entered = proxy.get_property::<bool>("Active").unwrap_or(false);
+        if entered {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    say(if entered { "game mode" } else { "no game mode" });
+    std::thread::spawn({
+        let proxy = proxy.clone();
+        move || {
+            for signal in proxy.receive_signal("StateChanged").expect("StateChanged") {
+                let (active, app): (bool, u32) = signal.body().deserialize().expect("state");
+                say(&format!("state {active} {app}"));
+            }
+        }
+    });
+    std::thread::spawn(move || pull_up(&proxy, app_id));
+    let mut app = cmd.split_first().map(|(program, args)| {
+        std::thread::sleep(Duration::from_millis(500));
+        Command::new(program).args(args).spawn().expect("the app")
+    });
+    game.wait().ok();
+    if let Some(app) = &mut app {
+        app.wait().ok();
+    }
+}
+
+fn pull_up(proxy: &zbus::blocking::Proxy<'_>, app_id: u32) {
+    let get = |name| proxy.get_property::<bool>(name).unwrap_or(false);
+    let mut shown = true;
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let now = get("OnScreen");
+        let shows_game =
+            get("Active") && proxy.get_property::<u32>("ActiveAppId").ok() == Some(app_id);
+        let new_window = std::fs::remove_file(runtime_file("game-window-open")).is_ok();
+        if (now && !shown) || (new_window && !shows_game) {
+            proxy
+                .call_method("EnterGameMode", &(app_id,))
+                .expect("enter game mode");
+            say("asked for the game");
+        }
+        shown = now;
+    }
+}
+
+fn runtime_file(name: &str) -> String {
+    let dir = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+    format!("{dir}/{name}")
+}
+
+/// Whether the check wants another window of the game; `opened` then tells the launcher.
+fn wants_window() -> bool {
+    std::fs::remove_file(runtime_file("game-window")).is_ok()
+}
+
+fn opened() {
+    File::create(runtime_file("game-window-open")).expect("window file");
+    say("game window");
+}
+
+fn x11_game(app_id: u32) {
+    let (conn, screen) = x11rb::connect(None).expect("no X display");
+    let screen = &conn.setup().roots[screen];
+    let atom = |name: &str| {
+        conn.intern_atom(false, name.as_bytes())
+            .expect("intern")
+            .reply()
+            .expect("atom")
+            .atom
+    };
+    let (state, fullscreen) = (atom("_NET_WM_STATE"), atom("_NET_WM_STATE_FULLSCREEN"));
+    let (steam_game, wm_pid) = (atom("STEAM_GAME"), atom("_NET_WM_PID"));
+    let window = |rgb: [u8; 3], w: u16, h: u16, class: &[u8]| {
+        let id = conn.generate_id().expect("id");
+        let pixel = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
+        conn.create_window(
+            screen.root_depth,
+            id,
+            screen.root,
+            0,
+            0,
+            w,
+            h,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new().background_pixel(pixel),
+        )
+        .expect("create");
+        conn.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            class,
+        )
+        .expect("class");
+        conn.change_property32(
+            PropMode::REPLACE,
+            id,
+            wm_pid,
+            AtomEnum::CARDINAL,
+            &[std::process::id()],
+        )
+        .expect("pid");
+        id
+    };
+    let game = window(
+        RED,
+        screen.width_in_pixels,
+        screen.height_in_pixels,
+        b"game\0game\0",
+    );
+    conn.change_property32(
+        PropMode::REPLACE,
+        game,
+        steam_game,
+        AtomEnum::CARDINAL,
+        &[app_id],
+    )
+    .expect("game id");
+    conn.change_property32(
+        PropMode::REPLACE,
+        game,
+        state,
+        AtomEnum::ATOM,
+        &[fullscreen],
+    )
+    .expect("fullscreen");
+    conn.map_window(game).expect("map");
+    conn.flush().expect("flush");
+    std::thread::sleep(Duration::from_secs(2));
+    let dialog = window(GREEN, 300, 200, b"dialog\0dialog\0");
+    conn.change_property32(
+        PropMode::REPLACE,
+        dialog,
+        AtomEnum::WM_TRANSIENT_FOR,
+        AtomEnum::WINDOW,
+        &[game],
+    )
+    .expect("transient");
+    conn.map_window(dialog).expect("map");
+    conn.flush().expect("flush");
+    say("game mapped");
+    while !wants_window() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let second = window(RED, 640, 400, b"game\0game\0");
+    conn.change_property32(
+        PropMode::REPLACE,
+        second,
+        steam_game,
+        AtomEnum::CARDINAL,
+        &[app_id],
+    )
+    .expect("game id");
+    conn.map_window(second).expect("map");
+    conn.flush().expect("flush");
+    opened();
+    while conn.wait_for_event().is_ok() {}
+}
+
+struct Surface {
+    surface: wl_surface::WlSurface,
+    rgb: [u8; 3],
+    size: (u32, u32),
+    drawn: Option<(u32, u32)>,
+}
+
+struct App {
+    qh: QueueHandle<App>,
+    shm: wl_shm::WlShm,
+    surfaces: HashMap<u32, Surface>,
+    /// Foreign toplevels, with the app id once known.
+    windows: Vec<(
+        ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+        String,
+    )>,
+    /// The desktop each window is on.
+    desktops: HashMap<ObjectId, ObjectId>,
+    token: Option<String>,
+    /// Prints what happens to its windows; a game shares its output with the launcher's app.
+    talks: bool,
+    // The pools' files stay open until the compositor has their fds.
+    files: Vec<File>,
+}
+
+struct Client {
+    globals: GlobalList,
+    queue: EventQueue<App>,
+    qh: QueueHandle<App>,
+    app: App,
+    seat: wl_seat::WlSeat,
+    next: u32,
+}
+
+impl Client {
+    fn new() -> Self {
+        let conn = Connection::connect_to_env().expect("no Wayland display");
+        let (globals, queue) = registry_queue_init::<App>(&conn).expect("registry");
+        let qh = queue.handle();
+        let shm = globals.bind(&qh, 1..=1, ()).expect("wl_shm");
+        let seat: wl_seat::WlSeat = globals.bind(&qh, 5..=9, ()).expect("wl_seat");
+        seat.get_keyboard(&qh, ());
+        let app = App {
+            qh: qh.clone(),
+            shm,
+            surfaces: HashMap::new(),
+            windows: Vec::new(),
+            desktops: HashMap::new(),
+            token: None,
+            talks: false,
+            files: Vec::new(),
+        };
+        Self {
+            globals,
+            queue,
+            qh,
+            app,
+            seat,
+            next: 0,
+        }
+    }
+
+    fn surface(&mut self, rgb: [u8; 3], size: (u32, u32)) -> (u32, wl_surface::WlSurface) {
+        let compositor: wl_compositor::WlCompositor =
+            self.globals.bind(&self.qh, 4..=6, ()).expect("compositor");
+        let surface = compositor.create_surface(&self.qh, ());
+        let id = self.next;
+        self.next += 1;
+        self.app.surfaces.insert(
+            id,
+            Surface {
+                surface: surface.clone(),
+                rgb,
+                size,
+                drawn: None,
+            },
+        );
+        (id, surface)
+    }
+
+    fn toplevel(
+        &mut self,
+        rgb: [u8; 3],
+        size: (u32, u32),
+        app_id: &str,
+        parent: Option<&xdg_toplevel::XdgToplevel>,
+    ) -> (wl_surface::WlSurface, xdg_toplevel::XdgToplevel) {
+        let base: xdg_wm_base::XdgWmBase =
+            self.globals.bind(&self.qh, 2..=6, ()).expect("xdg_wm_base");
+        let (id, surface) = self.surface(rgb, size);
+        let toplevel = base
+            .get_xdg_surface(&surface, &self.qh, id)
+            .get_toplevel(&self.qh, id);
+        toplevel.set_app_id(app_id.into());
+        toplevel.set_title(app_id.into());
+        toplevel.set_parent(parent);
+        (surface, toplevel)
+    }
+
+    fn turn(&mut self) {
+        self.queue.roundtrip(&mut self.app).expect("roundtrip");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    fn game(mut self) {
+        let (surface, game) = self.toplevel(RED, (1280, 720), "game", None);
+        game.set_fullscreen(None);
+        surface.commit();
+        for _ in 0..60 {
+            self.turn();
+        }
+        let (surface, _dialog) = self.toplevel(GREEN, (300, 200), "game-dialog", Some(&game));
+        surface.commit();
+        say("game mapped");
+        while !wants_window() {
+            self.turn();
+        }
+        let (surface, _second) = self.toplevel(RED, (640, 400), "game", None);
+        surface.commit();
+        self.turn();
+        opened();
+        loop {
+            self.turn();
+        }
+    }
+
+    fn window(mut self, app_id: &str, how: &[&str]) {
+        self.app.talks = true;
+        let fullscreen = how.contains(&"fullscreen");
+        let colour = if fullscreen {
+            RED
+        } else if how.contains(&"grey") {
+            GREY
+        } else {
+            BLUE
+        };
+        let (surface, toplevel) = self.toplevel(colour, (700, 500), app_id, None);
+        if fullscreen {
+            toplevel.set_fullscreen(None);
+        }
+        surface.commit();
+        let ask = runtime_file(&format!("ask-{app_id}"));
+        loop {
+            self.turn();
+            if std::fs::remove_file(&ask).is_err() {
+                continue;
+            }
+            let activation: xdg_activation_v1::XdgActivationV1 = self
+                .globals
+                .bind(&self.qh, 1..=1, ())
+                .expect("xdg_activation_v1");
+            let token = activation.get_activation_token(&self.qh, ());
+            token.set_app_id(app_id.into());
+            token.commit();
+            while self.app.token.is_none() {
+                self.queue
+                    .blocking_dispatch(&mut self.app)
+                    .expect("dispatch");
+            }
+            activation.activate(self.app.token.take().unwrap(), &surface);
+            say("asked");
+        }
+    }
+
+    /// The compositor's handle on each open window, in the order of `windows`.
+    fn handles(&mut self) -> Vec<zcosmic_toplevel_handle_v1::ZcosmicToplevelHandleV1> {
+        let _list: ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1 = self
+            .globals
+            .bind(&self.qh, 1..=1, ())
+            .expect("ext_foreign_toplevel_list_v1");
+        let info: zcosmic_toplevel_info_v1::ZcosmicToplevelInfoV1 = self
+            .globals
+            .bind(&self.qh, 2..=3, ())
+            .expect("toplevel info");
+        for _ in 0..3 {
+            self.turn();
+        }
+        let windows = self.app.windows.iter();
+        windows
+            .map(|(window, _)| info.get_cosmic_toplevel(window, &self.qh, ()))
+            .collect()
+    }
+
+    fn position(&self, app_id: &str) -> usize {
+        let mut ids = self.app.windows.iter().map(|(_, id)| id);
+        ids.position(|id| id == app_id).unwrap_or_else(|| {
+            let known: Vec<_> = self.app.windows.iter().map(|(_, id)| id).collect();
+            eprintln!("no window {app_id} among {known:?}");
+            exit(1);
+        })
+    }
+
+    fn together(mut self, a: &str, b: &str) {
+        let _desktops: ext_workspace_manager_v1::ExtWorkspaceManagerV1 = self
+            .globals
+            .bind(&self.qh, 1..=1, ())
+            .expect("ext_workspace_manager_v1");
+        self.turn();
+        let handles = self.handles();
+        self.turn();
+        self.turn();
+        let desktop = |app_id| self.app.desktops.get(&handles[self.position(app_id)].id());
+        let (a, b) = (desktop(a), desktop(b));
+        say(if a.is_some() && a == b { "yes" } else { "no" });
+    }
+
+    fn activate(&mut self, app_id: &str) {
+        let manager: zcosmic_toplevel_manager_v1::ZcosmicToplevelManagerV1 = self
+            .globals
+            .bind(&self.qh, 1..=4, ())
+            .expect("toplevel manager");
+        let handles = self.handles();
+        manager.activate(&handles[self.position(app_id)], &self.seat);
+        self.turn();
+        say("activated");
+    }
+
+    fn switcher(mut self, app_id: &str) {
+        let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 =
+            self.globals.bind(&self.qh, 1..=4, ()).expect("layer shell");
+        let (id, surface) = self.surface(GREY, (400, 120));
+        let layer = shell.get_layer_surface(
+            &surface,
+            None,
+            zwlr_layer_shell_v1::Layer::Overlay,
+            "switcher".into(),
+            &self.qh,
+            id,
+        );
+        layer.set_size(400, 120);
+        layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+        surface.commit();
+        for _ in 0..15 {
+            self.turn();
+        }
+        self.activate(app_id);
+        layer.destroy();
+        surface.destroy();
+        self.turn();
+    }
+}
+
+impl App {
+    fn draw(&mut self, id: u32) {
+        let Some(shown) = self.surfaces.get_mut(&id) else {
+            return;
+        };
+        let (w, h) = shown.size;
+        if shown.drawn == Some((w, h)) {
+            shown.surface.commit();
+            return;
+        }
+        let dir = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+        let path = format!("{dir}/game-desktop-check-{}-{id}", std::process::id());
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("shm file");
+        std::fs::remove_file(&path).expect("unlink shm file");
+        let [r, g, b] = shown.rgb;
+        file.write_all(&[b, g, r, 0xff].repeat((w * h) as usize))
+            .expect("shm write");
+        let pool = self
+            .shm
+            .create_pool(file.as_fd(), (w * h * 4) as i32, &self.qh, ());
+        let (w, h) = (w as i32, h as i32);
+        let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, &self.qh, ());
+        pool.destroy();
+        self.files.push(file);
+        shown.surface.attach(Some(&buffer), 0, 0);
+        shown.surface.damage_buffer(0, 0, w, h);
+        shown.surface.commit();
+        if shown.drawn.replace(shown.size).is_none() && self.talks {
+            say("mapped");
+        }
+    }
+
+    fn resize(&mut self, id: u32, width: u32, height: u32) {
+        if width > 0
+            && height > 0
+            && let Some(shown) = self.surfaces.get_mut(&id)
+        {
+            shown.size = (width, height);
+        }
+    }
+}
+
+fn count(file: &str, colour: &str) {
+    let data = std::fs::read(file).expect("capture");
+    // P6 <width> <height> <max>, each followed by one whitespace byte.
+    let mut at = 0;
+    for _ in 0..4 {
+        while !data[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        at += 1;
+    }
+    let want: Vec<u8> = (0..3)
+        .map(|i| u8::from_str_radix(&colour[i * 2..i * 2 + 2], 16).expect("RRGGBB"))
+        .collect();
+    let n = data[at..]
+        .chunks_exact(3)
+        .filter(|p| *p == want.as_slice())
+        .count();
+    say(&n.to_string());
+}
+
+macro_rules! on {
+    ($proxy:ty, $data:ty, |$app:pat_param, $object:pat_param, $event:pat_param, $id:pat_param| $body:block) => {
+        impl Dispatch<$proxy, $data> for App {
+            fn event(
+                $app: &mut Self,
+                $object: &$proxy,
+                $event: <$proxy as Proxy>::Event,
+                $id: &$data,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) $body
+        }
+    };
+}
+
+on!(wl_registry::WlRegistry, GlobalListContents, |_, _, _, _| {});
+on!(wl_keyboard::WlKeyboard, (), |app, _, event, _| {
+    match event {
+        wl_keyboard::Event::Enter { .. } if app.talks => say("keyboard enter"),
+        wl_keyboard::Event::Leave { .. } if app.talks => say("keyboard leave"),
+        _ => {}
+    }
+});
+on!(xdg_wm_base::XdgWmBase, (), |_, base, event, _| {
+    if let xdg_wm_base::Event::Ping { serial } = event {
+        base.pong(serial);
+    }
+});
+on!(xdg_toplevel::XdgToplevel, u32, |app, _, event, id| {
+    match event {
+        xdg_toplevel::Event::Configure { width, height, .. } => {
+            app.resize(*id, width as u32, height as u32);
+        }
+        xdg_toplevel::Event::Close => exit(0),
+        _ => {}
+    }
+});
+on!(xdg_surface::XdgSurface, u32, |app, xdg, event, id| {
+    if let xdg_surface::Event::Configure { serial } = event {
+        xdg.ack_configure(serial);
+        app.draw(*id);
+    }
+});
+on!(
+    zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    u32,
+    |app, layer, event, id| {
+        if let zwlr_layer_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
+            layer.ack_configure(serial);
+            app.resize(*id, width, height);
+            app.draw(*id);
+        }
+    }
+);
+on!(
+    xdg_activation_token_v1::XdgActivationTokenV1,
+    (),
+    |app, _, event, _| {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            app.token = Some(token);
+        }
+    }
+);
+on!(
+    ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+    (),
+    |app, handle, event, _| {
+        if let ext_foreign_toplevel_handle_v1::Event::AppId { app_id } = event
+            && let Some(window) = app.windows.iter_mut().find(|(h, _)| h == handle)
+        {
+            window.1 = app_id;
+        }
+    }
+);
+
+impl Dispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1,
+        event: ext_foreign_toplevel_list_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = event {
+            app.windows.push((toplevel, String::new()));
+        }
+    }
+
+    event_created_child!(App, ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, [
+        ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE =>
+            (ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<zcosmic_toplevel_info_v1::ZcosmicToplevelInfoV1, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &zcosmic_toplevel_info_v1::ZcosmicToplevelInfoV1,
+        _: zcosmic_toplevel_info_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+
+    event_created_child!(App, zcosmic_toplevel_info_v1::ZcosmicToplevelInfoV1, [
+        zcosmic_toplevel_info_v1::EVT_TOPLEVEL_OPCODE =>
+            (zcosmic_toplevel_handle_v1::ZcosmicToplevelHandleV1, ()),
+    ]);
+}
+
+delegate_noop!(App: wl_compositor::WlCompositor);
+delegate_noop!(App: wl_shm_pool::WlShmPool);
+delegate_noop!(App: xdg_activation_v1::XdgActivationV1);
+delegate_noop!(App: zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(App: ignore wl_buffer::WlBuffer);
+delegate_noop!(App: ignore wl_seat::WlSeat);
+delegate_noop!(App: ignore wl_shm::WlShm);
+delegate_noop!(App: ignore wl_surface::WlSurface);
+delegate_noop!(App: ignore ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1);
+delegate_noop!(App: ignore ext_workspace_handle_v1::ExtWorkspaceHandleV1);
+delegate_noop!(App: ignore zcosmic_toplevel_manager_v1::ZcosmicToplevelManagerV1);
+
+on!(
+    zcosmic_toplevel_handle_v1::ZcosmicToplevelHandleV1,
+    (),
+    |app, handle, event, _| {
+        match event {
+            zcosmic_toplevel_handle_v1::Event::ExtWorkspaceEnter { workspace } => {
+                app.desktops.insert(handle.id(), workspace.id());
+            }
+            zcosmic_toplevel_handle_v1::Event::ExtWorkspaceLeave { workspace }
+                if app.desktops.get(&handle.id()) == Some(&workspace.id()) =>
+            {
+                app.desktops.remove(&handle.id());
+            }
+            _ => {}
+        }
+    }
+);
+
+impl Dispatch<ext_workspace_manager_v1::ExtWorkspaceManagerV1, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &ext_workspace_manager_v1::ExtWorkspaceManagerV1,
+        _: ext_workspace_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+
+    event_created_child!(App, ext_workspace_manager_v1::ExtWorkspaceManagerV1, [
+        ext_workspace_manager_v1::EVT_WORKSPACE_GROUP_OPCODE =>
+            (ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1, ()),
+        ext_workspace_manager_v1::EVT_WORKSPACE_OPCODE =>
+            (ext_workspace_handle_v1::ExtWorkspaceHandleV1, ()),
+    ]);
+}

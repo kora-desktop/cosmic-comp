@@ -198,3 +198,14 @@ wheel notches over it, after Page Down twice and after Down three times (`OUT` n
 directory), and fails unless Enter then runs a command. Run it with `CC_SIZE=1280x720
 CC_SCALE=1.5` to see the card on a short output. Inside a Kora workspace it serves a stand-in
 registry from `tools/grants-check`, as the maximize check does.
+
+## A window on a game's desktop
+
+`tools/game-desktop-check/check.sh` puts a fullscreen game (X11, then Wayland) with a dialog in
+game mode and a window its launcher started behind it, unseen. It asks for the window as a taskbar
+does, with an activation token, and from a window switcher that holds the keyboard. It fails unless
+the window shows with the keyboard each time, and the game, brought back, still fills its desktop
+with its dialog. An ordinary window sent to the game's desktop must stay where it is, and a game
+that starts with no empty desktop left must make one. It sets `CC_XWAYLAND=1`, so the
+compositor's own `Xwayland` must be in `PATH`. Name cases to run only those:
+`check.sh x11-taskbar fullscreen`.

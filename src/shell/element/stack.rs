@@ -1445,7 +1445,7 @@ impl Decorations<CosmicStackInternal, Message> for DefaultDecorations {
                     user_data.insert_if_missing(Id::unique);
                     Tab::new(
                         w.title(),
-                        w.app_id(),
+                        super::window::tab_icon(w),
                         user_data.get::<Id>().unwrap().clone(),
                     )
                     .on_press(Message::PotentialTabDragStart(i))
@@ -1469,6 +1469,7 @@ impl Decorations<CosmicStackInternal, Message> for DefaultDecorations {
         );
 
         // Window control buttons using icetron styling
+        use icetron_p::components::icons::icon_svg_inherit;
         use icetron_p::icetron_themes::icons::{
             COPY as UNMAXIMIZE, MINUS as MINIMIZE, SQUARE as MAXIMIZE, X as CLOSE,
         };
@@ -1477,7 +1478,7 @@ impl Decorations<CosmicStackInternal, Message> for DefaultDecorations {
         let icon_size = theme.ui_size_icon_2xs();
         let btn_size = theme.ui_size_icon_2md();
         let btn_radius = theme.radii_max();
-        let icon_color = theme.fill_skim();
+        let icon_color = theme.text_secondary();
         let error_color = theme.feedback_error_primary();
         let error_bg = theme.feedback_error_tertiary();
 
@@ -1507,7 +1508,7 @@ impl Decorations<CosmicStackInternal, Message> for DefaultDecorations {
         .into();
 
         let close_btn: CompElement<'a, Message> = button(
-            container(icon_svg(CLOSE, icon_size, icon_color))
+            container(icon_svg_inherit(CLOSE, icon_size))
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
         )

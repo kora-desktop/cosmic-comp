@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# A window that is asked for is seen and has the keyboard, also when it sits on the desktop of a
+# fullscreen game: asked for as a taskbar does, with an activation token, and from a window
+# switcher, with an X11 and a Wayland game. The game keeps its desktop, its dialog and its size.
+# An ordinary window does not come to a game's desktop at all: not when the game takes a desktop,
+# and not when it is sent there. Runs CC_BIN in tools/headless; needs Xwayland.
+#   check.sh [CASE...]   only these cases, named as in the output (default: all)
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+hl=$here/../headless/headless.sh
+export CC_STATE=${CC_STATE:-$(mktemp -d "${TMPDIR:-/tmp}/game-desktop-check.XXXXXX")}
+export CC_SIZE=${CC_SIZE:-1280x720} CC_XWAYLAND=1 COSMIC_GAME_MODE_ALLOW='*'
+bin=${GAME_DESKTOP_CHECK:-$here/target/debug/game-desktop-check}
+[ -n "${GAME_DESKTOP_CHECK:-}" ] || cargo build --quiet --manifest-path "$here/Cargo.toml"
+# shellcheck source=../headless/in-workspace.sh
+. "$here/../headless/in-workspace.sh"
+trap '"$hl" down' EXIT
+app=check.app
+fail=0 ran=0
+only=("$@")
+
+wanted() { [ ${#only[@]} = 0 ] || [[ " ${only[*]} " == *" $1 "* ]]; }
+latest() { ls "$CC_STATE"/client-game-desktop-check-*.log | sort | tail -n1; }
+# saw LOG LINE: the client printed LINE within fifteen seconds.
+saw() {
+	for _ in $(seq 150); do grep -qx "$2" "$1" && return 0; sleep 0.1; done
+	return 1
+}
+# start LINE ARGS...: start a client, wait until it prints LINE; its log is $log.
+start() {
+	local line=$1
+	shift
+	"$hl" run "$bin" "$@" >/dev/null
+	sleep 0.2
+	log=$(latest)
+	saw "$log" "$line" || { echo "$name: '$*' never printed '$line'" >&2; tail -n5 "$log" >&2; exit 1; }
+}
+pixels() { "$hl" shot "$CC_STATE/shot.ppm"; "$bin" count "$CC_STATE/shot.ppm" "$1"; }
+# shows RRGGBB MIN: at least MIN pixels of the colour within five seconds.
+shows() {
+	for _ in $(seq 25); do [ "$(pixels "$1")" -ge "$2" ] && return 0; sleep 0.2; done
+	return 1
+}
+hidden() { sleep 1.5; [ "$(pixels "$1")" -lt 100 ]; }
+# FAIL MESSAGE: says so and keeps the last picture as fail-N.ppm.
+FAIL() {
+	echo "FAIL $name: $*"
+	fail=$((fail + 1)) ok=0
+	[ ! -e "$CC_STATE/shot.ppm" ] || cp "$CC_STATE/shot.ppm" "$CC_STATE/fail-$fail.ppm"
+}
+blue=2050e0 red=e02020 green=20c040
+
+# apart: the window and the game are on two desktops.
+apart() {
+	"$hl" run "$bin" together "$app" game >/dev/null
+	sleep 1.5
+	[ "$(tail -n1 "$(latest)")" = no ] || FAIL "the window is on the game's desktop"
+}
+
+begin() {
+	name=$1 ok=1 ran=$((ran + 1))
+	shift
+	env "$@" "$hl" up >/dev/null
+}
+end() { "$hl" down; [ "$ok" = 0 ] || echo "ok   $name"; }
+
+ask() {
+	case $1 in
+	taskbar) start activated activate "$app" ;;
+	switcher) start activated switcher "$app" ;;
+	token) touch "$(cat "$CC_STATE/runtime")/ask-$app"; saw "$applog" asked || FAIL "the window never asked" ;;
+	esac
+}
+# asked_for: the window shows whole, with the keyboard.
+asked_for() {
+	shows $blue 200000 || FAIL "the window that was asked for does not show"
+	[ "$(grep keyboard "$applog" | tail -n1)" = "keyboard enter" ] ||
+		FAIL "the window that was asked for does not have the keyboard"
+}
+# stays: with the game off screen its launcher does not bring it back, not on its own and not when
+# the game opens a window: game mode still says it shows the game.
+stays() {
+	touch "$(cat "$CC_STATE/runtime")/game-window"
+	saw "$gamelog" "game window" || FAIL "the game never opened its window"
+	sleep 2
+	shows $blue 200000 || FAIL "the game came back over the window that was asked for"
+	[ "$(grep keyboard "$applog" | tail -n1)" = "keyboard enter" ] ||
+		FAIL "the window that was asked for lost the keyboard"
+	! grep -q "^state false" "$gamelog" || FAIL "game mode said it had ended"
+}
+# back_to_game: the game is still fullscreen on its desktop, with its dialog and without the app.
+back_to_game() {
+	start activated activate game
+	shows $red 700000 || FAIL "the game no longer fills the screen"
+	# The window the game opened since covers most of the dialog.
+	shows $green 10000 || FAIL "the game's dialog did not stay with it"
+	hidden $blue || FAIL "the window shows over the game"
+}
+
+for kind in x11 wayland; do
+	# An app opened while the game is on screen comes up on a desktop of its own.
+	if wanted "$kind-opened"; then
+		begin "$kind-opened"
+		start "keyboard enter" window start.app grey
+		start "game mode" play "$kind" 4242
+		gamelog=$log
+		saw "$log" "game mapped" || FAIL "the game never started"
+		shows $red 700000 || FAIL "the game does not fill the screen"
+		start mapped window "$app"
+		applog=$log
+		asked_for
+		apart
+		stays
+		back_to_game
+		ask taskbar
+		asked_for
+		end
+	fi
+
+	# A window the launcher starts lands with the game, unseen, until it is asked for.
+	for way in taskbar token switcher elsewhere; do
+		wanted "$kind-$way" || continue
+		begin "$kind-$way"
+		start "keyboard enter" window start.app grey
+		start mapped play "$kind" 4242 "$bin" window "$app"
+		applog=$log gamelog=$log
+		saw "$log" "game mapped" || FAIL "the game never started"
+		shows $red 700000 || FAIL "the game does not fill the screen"
+		hidden $blue || FAIL "the window already shows over the game"
+		if [ "$way" = elsewhere ]; then
+			# Asked for from another desktop, the game never comes on screen on the way.
+			start activated activate start.app
+			sleep 1
+			ask taskbar
+		else
+			ask "$way"
+		fi
+		asked_for
+		stays
+		back_to_game
+		end
+	done
+
+	# Sent to the game's desktop, a window stays where it is.
+	if wanted "$kind-sent"; then
+		begin "$kind-sent"
+		start "keyboard enter" window "$app"
+		applog=$log
+		start "game mode" play "$kind" 4242
+		gamelog=$log
+		saw "$log" "game mapped" || FAIL "the game never started"
+		ask taskbar
+		asked_for
+		"$hl" key super+alt+2
+		sleep 1
+		apart
+		asked_for
+		end
+	fi
+
+	# With no empty desktop to take, the game makes one instead of covering the windows.
+	if wanted "$kind-no-empty-desktop"; then
+		begin "$kind-no-empty-desktop" COSMIC_STATIC_WORKSPACES=1
+		start "keyboard enter" window "$app"
+		applog=$log
+		start "game mode" play "$kind" 4242
+		gamelog=$log
+		saw "$log" "game mapped" || FAIL "the game never started"
+		shows $red 700000 || FAIL "the game does not fill the screen"
+		apart
+		ask taskbar
+		asked_for
+		back_to_game
+		end
+	fi
+done
+
+# Without game mode, a plain fullscreen window.
+if wanted fullscreen; then
+	begin fullscreen
+	start "keyboard enter" window "$app"
+	applog=$log
+	start "keyboard enter" window full.app fullscreen
+	shows $red 700000 || FAIL "the fullscreen window does not fill the screen"
+	ask taskbar
+	asked_for
+	end
+fi
+
+[ "$ran" -gt 0 ] || { echo "no such case: ${only[*]}" >&2; exit 2; }
+[ "$fail" = 0 ]

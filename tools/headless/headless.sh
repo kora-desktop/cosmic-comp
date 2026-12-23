@@ -44,6 +44,7 @@ Environment for `up`:
   CC_THEME    theme to activate from CC_THEMES (default: playtron)
   CC_CLEAR    desktop colour, #RRGGBB (default: #2a2a2e)
   CC_DATA_DIRS extra XDG data dirs (desktop entries, icons) for the compositor and clients
+  CC_XWAYLAND  1 starts Xwayland too, and gives clients its DISPLAY (default: none)
   CC_BUS_SERVICE  shell command started on the private bus before the compositor (e.g. a
               stand-in inc.kora.Workspaces1 registry when run inside a Kora workspace)
   TMPDIR      parent of the short-lived runtime dir (socket paths must stay short)
@@ -106,6 +107,15 @@ wait_for() {
 	local i
 	for i in $(seq 300); do eval "$1" && return 0; sleep 0.05; done
 	die "timed out waiting for: $1"
+}
+
+# The display of the Xwayland our cosmic-comp started, from its command line.
+xwayland_display() {
+	local pid
+	for pid in $(pgrep -P "$(paste -sd, "$STATE/comp.pid")"); do
+		tr "\\0" "\\n" 2>/dev/null <"/proc/$pid/cmdline" | grep -q Xwayland || continue
+		tr "\\0" "\\n" <"/proc/$pid/cmdline" | grep -m1 -x ":[0-9]*" || true
+	done
 }
 
 set_mode() {
@@ -255,12 +265,15 @@ cmd_up() {
 	export COSMIC_WINIT_OUTPUTS=${CC_OUTPUTS:-1}
 	export DISPLAY=:$n COSMIC_BACKEND=winit LIBGL_ALWAYS_SOFTWARE=1 LD_LIBRARY_PATH=$libs \
 		COSMIC_CLEAR_COLOR=${CC_CLEAR:-#2a2a2e} RUST_LOG=${RUST_LOG:-warn}
+	local xwayland=(--no-xwayland)
+	[ -z "${CC_XWAYLAND:-}" ] || xwayland=()
 	clean_env
-	setsid "${SANDBOX[@]}" "${CLEAN_ENV[@]}" "$bin" --no-xwayland >"$STATE/comp.log" 2>&1 &
+	setsid "${SANDBOX[@]}" "${CLEAN_ENV[@]}" "$bin" "${xwayland[@]}" >"$STATE/comp.log" 2>&1 &
 	echo $! >"$STATE/comp.pid"
 	sandboxed "$STATE/comp.pid"
 	wait_for "ls $r | grep -qx 'wayland-[0-9]*'"
 	ls "$r" | grep -x 'wayland-[0-9]*' | head -n1 >"$STATE/socket"
+	[ -z "${CC_XWAYLAND:-}" ] || { wait_for "[ -n \"\$(xwayland_display)\" ]"; xwayland_display >"$STATE/xwayland"; }
 	local win
 	wait_for "xdo search --name . >/dev/null 2>&1"
 	win=$(xdo search --name . | head -n1)
@@ -287,7 +300,7 @@ cmd_down() {
 		local r; r=$(cat "$STATE/runtime")
 		sleep 0.3
 		case $r in */cchl.*) rm -rf "${r:?}" ;; esac
-		rm -f "$STATE/runtime" "$STATE/socket" "$STATE/display"
+		rm -f "$STATE/runtime" "$STATE/socket" "$STATE/display" "$STATE/xwayland"
 	fi
 }
 
@@ -308,6 +321,7 @@ cmd_run() {
 	case $1 in */*) set -- "$(realpath "$1")" "${@:2}" ;; esac
 	sandbox client
 	export WAYLAND_DISPLAY; WAYLAND_DISPLAY=$(cat "$STATE/socket")
+	[ ! -s "$STATE/xwayland" ] || { DISPLAY=$(cat "$STATE/xwayland"); export DISPLAY; }
 	clean_env
 	setsid "${SANDBOX[@]}" "${CLEAN_ENV[@]}" "$@" >"$log" 2>&1 &
 	echo $! >>"$STATE/clients.pid"

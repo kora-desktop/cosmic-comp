@@ -491,9 +491,9 @@ fn a_kept_drop_goes_on_at_the_limit_when_the_registry_is_slow() {
     let mut rig = Rig::new();
     let mut events = EventLoop::<Server>::try_new().unwrap();
     let (told, heard) = make_ping().unwrap();
+    let kept = Instant::now();
     rig.keeps_a_drop(&events, heard);
 
-    let kept = Instant::now();
     while rig.server.delivered.is_empty() && kept.elapsed() < Duration::from_secs(5) {
         events
             .dispatch(Duration::from_millis(20), &mut rig.server)

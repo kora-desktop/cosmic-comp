@@ -645,13 +645,16 @@ mod tests {
         assert!(heard(&events, Duration::from_millis(300)).is_none());
 
         let (bus, events) = starting();
-        let registry = zbus::block_on(bus.connect());
-        zbus::block_on(async {
-            let desk = Desk(Duration::ZERO);
-            let server = registry.object_server();
-            server.at(super::PATH, desk).await.unwrap();
-            registry.request_name(super::DEST).await.unwrap();
-        });
+        // As the registry does: only a builder listens before it takes the name, and a
+        // question that waits for the name is lost on one that does not listen yet.
+        let _registry = zbus::block_on(async {
+            zbus::connection::Builder::address(bus.address.as_str())?
+                .serve_at(super::PATH, Desk(Duration::ZERO))?
+                .name(super::DEST)?
+                .build()
+                .await
+        })
+        .unwrap();
         let mut answer = heard(&events, long);
         if matches!(answer, Some(Event::RegistryThere)) {
             answer = heard(&events, long);

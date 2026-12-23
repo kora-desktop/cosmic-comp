@@ -419,6 +419,28 @@ fn entry_icon(
     resolve_app_icon(app?.icon.as_deref()?)
 }
 
+/// The icon of `window`'s app for its tab in a stack, by app id or desktop entry. Looked up
+/// once: the row is built again several times a second.
+pub(super) fn tab_icon(window: &CosmicSurface) -> Option<super::header_bar::AppIcon> {
+    #[derive(Default)]
+    struct TabIcon(Mutex<Option<(String, Option<super::header_bar::AppIcon>)>>);
+
+    let app_id = window.app_id();
+    let data = window.user_data();
+    data.insert_if_missing_threadsafe(TabIcon::default);
+    let mut cached = data.get::<TabIcon>().unwrap().0.lock().unwrap();
+    if let Some((of, icon)) = &*cached
+        && *of == app_id
+    {
+        return icon.clone();
+    }
+    let forced = find_desktop_override(&app_id).and_then(|entry| entry.forced_icon);
+    let icon = resolve_app_icon(forced.as_deref().unwrap_or(&app_id))
+        .or_else(|| entry_icon(crate::utils::desktop_action::for_app(&app_id).as_ref()));
+    *cached = Some((app_id, icon.clone()));
+    icon
+}
+
 /// Load an icon from a file path, applying Lanczos3 pre-scaling for raster
 /// images (PNG) and leaking SVG bytes for static lifetime. `None` for a raster
 /// that does not decode, so the header shows its no-icon glyph.
