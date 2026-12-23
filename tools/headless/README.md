@@ -138,7 +138,9 @@ overlay does. It fails unless the window stays activated and looks the same
 Esc, and a key typed within milliseconds of the overlay going reaches the window,
 with the pointer left on the second output. It types the same way after an
 overlay unmaps (a null buffer), after one hides as the launcher does, and after a
-popup of a panel-like bar closes.
+popup of a panel-like bar closes. After an overlay that copies a picture and
+stays up without the keyboard, as a screenshot's flash does, the key is a paste
+and must find that picture, not the text copied before.
 
 Inside a Kora workspace every client lands in that workspace's realm, which
 shows only while a registry calls it active: pass a stand-in

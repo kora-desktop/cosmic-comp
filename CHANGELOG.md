@@ -1,3 +1,12 @@
+## [2.17.1](https://github.com/kora-desktop/cosmic-comp/compare/v2.17.0...v2.17.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* clear default-features clippy warnings [skip ci] ([09d29de](https://github.com/kora-desktop/cosmic-comp/commit/09d29de318c4566a1200996024b09b608bfcec2c))
+* **focus:** hand the keyboard on when an overlay stops asking for it ([580d105](https://github.com/kora-desktop/cosmic-comp/commit/580d105d71544fd1608d65b5f406997915800e53))
+* **focus:** offer the clipboard as the keyboard moves ([8db8e35](https://github.com/kora-desktop/cosmic-comp/commit/8db8e354f4e0d22c48d204871b5f841d94c33d90))
+
 # [2.17.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.16.1...v2.17.0) (2026-12-19)
 
 

@@ -131,6 +131,10 @@ fn presented(state: &mut Common, output: &Output, result: &RenderOutputResult<'_
 impl WinitState {
     #[profiling::function]
     pub fn render_output(&mut self, state: &mut Common) -> Result<()> {
+        // As on a real screen: the last frame stays while a wallpaper is read back.
+        if state.shell.read().grounds.held().next().is_some() {
+            return Ok(());
+        }
         if !self.split.is_empty() {
             return self.render_split(state);
         }

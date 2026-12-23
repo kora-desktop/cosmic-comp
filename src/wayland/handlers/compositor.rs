@@ -571,6 +571,7 @@ impl CompositorHandler for State {
         // to Exclusive on an already-visible surface would otherwise be
         // missed.  We track which surfaces already had focus granted to
         // avoid stealing focus on every subsequent frame commit.
+        let mut gave_up_keyboard = false;
         let layer_focus_target = layer_output.as_ref().and_then(|output| {
             let map = layer_map_for_output(output);
             let layer = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)?;
@@ -578,11 +579,14 @@ impl CompositorHandler for State {
             if shell.is_surface_hidden(&surface_id) || shell.is_layer_hiding(&surface_id) {
                 return None;
             }
-            let wants_exclusive = with_states(layer.wl_surface(), |states| {
+            let (wants_exclusive, wants_none) = with_states(layer.wl_surface(), |states| {
                 let mut cached = states.cached_state.get::<LayerSurfaceCachedState>();
                 let current = cached.current();
-                matches!(current.layer, Layer::Top | Layer::Overlay)
-                    && current.keyboard_interactivity == KeyboardInteractivity::Exclusive
+                (
+                    matches!(current.layer, Layer::Top | Layer::Overlay)
+                        && current.keyboard_interactivity == KeyboardInteractivity::Exclusive,
+                    current.keyboard_interactivity == KeyboardInteractivity::None,
+                )
             });
             if wants_exclusive {
                 // Only grant focus once per Exclusive transition
@@ -593,7 +597,7 @@ impl CompositorHandler for State {
                 }
             } else {
                 // Interactivity dropped below Exclusive — clear tracking
-                shell.exclusive_focus_granted.remove(&surface_id);
+                gave_up_keyboard = shell.exclusive_focus_granted.remove(&surface_id) && wants_none;
             }
             None
         });
@@ -610,7 +614,8 @@ impl CompositorHandler for State {
                 .insert_idle(|state| state.end_capture_hold_if_ready(true));
         }
 
-        if unmapped_layer {
+        // One that stays up without the keyboard, as a screenshot's flash does, hands it on too.
+        if unmapped_layer || gave_up_keyboard {
             Common::refocus_off_closed_surface(self, &surface.id());
         }
         if let Some((target, seat)) = layer_focus_target {

@@ -2,6 +2,7 @@
 
 use crate::{
     config::{CompOutputConfig, ScreenFilter},
+    input::gamepad_activity::GamepadActivity,
     shell::Shell,
     state::BackendData,
     utils::{env::dev_var, global::remove_global_with_timer, prelude::*},
@@ -18,7 +19,7 @@ use indexmap::IndexMap;
 use render::gles::GbmGlowBackend;
 use smithay::{
     backend::{
-        allocator::{Buffer, dmabuf::Dmabuf, format::FormatSet},
+        allocator::{Buffer, Modifier, dmabuf::Dmabuf, format::FormatSet},
         drm::{DrmDeviceFd, DrmNode, NodeType, VrrSupport, output::DrmOutputRenderElements},
         egl::{EGLContext, EGLDevice, EGLDisplay},
         input::InputEvent,
@@ -58,16 +59,21 @@ use tracing::{debug, error, info, warn};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::{Arc, RwLock, atomic::AtomicBool},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
+mod backdrop;
 mod device;
 mod drm_helpers;
 mod night_shift;
 pub use night_shift::LOG_TARGET as NIGHT_SHIFT_LOG_TARGET;
 pub mod render;
 mod surface;
+use backdrop::{Backdrop, Origin, frozen_dmabuf};
 use device::*;
 pub use surface::Timings;
 pub(crate) use surface::{Surface, handoff_active};
@@ -86,6 +92,7 @@ pub struct KmsState {
 
     pub session: LibSeatSession,
     libinput: Libinput,
+    pub gamepads: GamepadActivity,
 
     pub syncobj_state: Option<DrmSyncobjState>,
     pub dmabuf_global: Option<DmabufGlobal>,
@@ -115,6 +122,8 @@ pub fn init_backend(
     // setup input
     let libinput_context = init_libinput(dh, &session, &event_loop.handle())
         .context("Failed to initialize libinput backend")?;
+
+    let gamepads = GamepadActivity::new(session.clone(), event_loop.handle())?;
 
     // watch for gpu events
     let udev_dispatcher = init_udev(session.seat(), &event_loop.handle())
@@ -150,12 +159,18 @@ pub fn init_backend(
 
         session,
         libinput: libinput_context,
+        gamepads,
 
         syncobj_state: None,
         dmabuf_global: None,
         last_gpu_reset_recovery: None,
         connector_retries: HashMap::new(),
     });
+
+    // A session that starts paused opens them when it resumes.
+    if state.backend.kms().session.is_active() {
+        state.backend.kms().gamepads.resume();
+    }
 
     // manually add already present gpus
     let mut outputs = Vec::new();
@@ -296,19 +311,19 @@ fn capture_frozen_frame(
     crtc: crtc::Handle,
     planes: &smithay::backend::drm::Planes,
 ) -> Option<Dmabuf> {
-    use smithay::backend::allocator::dmabuf::DmabufFlags;
     use smithay::reexports::drm::control::Device as _;
 
     let primary = current_primary_plane(dev, crtc, planes)?;
     let fb = dev.get_plane(primary.handle).ok()?.framebuffer()?;
     let p = dev.get_planar_framebuffer(fb).ok()?;
-    let dfd = p.buffers()[0].and_then(|handle| {
-        prime_handle_to_fd(
-            std::os::unix::io::AsRawFd::as_raw_fd(dev.device_fd()),
-            u32::from(handle),
-        )
-        .ok()
-    });
+    let drm = std::os::unix::io::AsRawFd::as_raw_fd(dev.device_fd());
+    let planes: Option<Vec<_>> = (p.buffers().into_iter().flatten())
+        .zip(p.offsets().into_iter().zip(p.pitches()))
+        .map(|(handle, (offset, pitch))| {
+            let fd = prime_handle_to_fd(drm, u32::from(handle)).ok()?;
+            Some((fd, offset, pitch))
+        })
+        .collect();
     // GETFB2 opened new handles, which would pin these buffers for good; the dmabuf holds its own.
     let mut closed = Vec::new();
     for handle in p.buffers().iter().flatten() {
@@ -317,8 +332,9 @@ fn capture_frozen_frame(
             closed.push(*handle);
         }
     }
-    let dfd = dfd?;
-    let modifier = p.modifier()?;
+    let planes = planes?;
+    // Without one, the driver knows the layout from the buffer itself.
+    let modifier = p.modifier().unwrap_or(Modifier::Invalid);
     // Import under the matching X format (same layout, alpha ignored): scanout buffers
     // commonly carry alpha=0 and would otherwise blend away to nothing.
     use smithay::backend::allocator::Fourcc;
@@ -330,19 +346,17 @@ fn capture_frozen_frame(
         other => other,
     };
     let (w, h) = p.size();
-    let mut b = Dmabuf::builder((w as i32, h as i32), format, modifier, DmabufFlags::empty());
-    b.add_plane(dfd, p.offsets()[0], p.pitches()[0]);
-    let dmabuf = b.build();
+    let dmabuf = frozen_dmabuf((w as i32, h as i32), format, modifier, planes);
     if dmabuf.is_some() {
         debug!(size = ?p.size(), src_format = ?p.pixel_format(), import_format = ?format, "adopt: captured frozen frame for handoff backdrop");
     }
     dmabuf
 }
 
-/// Import a captured frozen frame as a fullscreen backdrop element for `output`.
+/// `backdrop` as a fullscreen element for `output`.
 pub(crate) fn adopt_backdrop_element<R>(
     renderer: &mut R,
-    dmabuf: &Dmabuf,
+    backdrop: &Backdrop,
     output: &Output,
 ) -> Option<crate::backend::render::element::CosmicElement<R>>
 where
@@ -352,12 +366,12 @@ where
         smithay::backend::renderer::element::RenderElement<R>,
 {
     use smithay::backend::renderer::element::{Id, Kind, texture::TextureRenderElement};
-    use smithay::backend::renderer::{ImportDma as _, Renderer as _, Texture as _};
+    use smithay::backend::renderer::{Renderer as _, Texture as _};
     use smithay::utils::Transform;
 
-    let tex = match renderer.glow_renderer_mut().import_dmabuf(dmabuf, None) {
+    let tex = match backdrop.import(renderer.glow_renderer_mut()) {
         Ok(tex) => {
-            debug!("handoff: initial-submit backdrop imported (first flip = frozen frame)");
+            debug!("handoff: initial-submit backdrop imported (first flip = backdrop)");
             tex
         }
         Err(err) => {
@@ -618,6 +632,7 @@ impl State {
         if let Err(err) = backend.libinput.resume() {
             error!(?err, "Failed to resume libinput context.");
         }
+        backend.gamepads.resume();
         // active drm, resume leases
         for device in backend.drm_devices.values_mut() {
             // `activate(true)` resets every CRTC (blanks the display); `false` adopts the
@@ -717,6 +732,7 @@ impl State {
     fn pause_session(&mut self) {
         let backend = self.backend.kms();
         backend.libinput.suspend();
+        backend.gamepads.pause();
         for device in backend.drm_devices.values_mut() {
             if let Some(lease_state) = device.inner.leasing_global.as_mut() {
                 lease_state.suspend();
@@ -1555,17 +1571,26 @@ impl KmsGuard<'_> {
 
                         // Capture the previous session's frozen frame BEFORE initialize_output
                         // modesets, to hand to the render thread as a handoff backdrop.
-                        let adopt_dmabuf = if crate::freeze_on_exit_enabled() {
-                            capture_frozen_frame(drm.device(), surface_crtc, &planes)
-                        } else {
-                            None
-                        };
+                        let frozen = crate::freeze_on_exit_enabled()
+                            .then(|| capture_frozen_frame(drm.device(), surface_crtc, &planes))
+                            .flatten();
+                        let mut backdrop = None;
 
                         let compositor: GbmDrmOutput = {
                             let mut renderer = self
                                 .api
                                 .single_renderer(&device.inner.render_node)
                                 .with_context(|| "Failed to create renderer")?;
+
+                            if let Some(frame) = frozen {
+                                use crate::backend::render::element::AsGlowRenderer as _;
+                                let size = crate::shell::ground::pixels(&surface.output);
+                                let renderer = renderer.glow_renderer_mut();
+                                let starting = !startup_done.load(Ordering::SeqCst);
+                                backdrop = Backdrop::choose(renderer, frame, || {
+                                    Backdrop::wallpaper(starting, size)
+                                });
+                            }
 
                             let mut elements = DrmOutputRenderElements::default();
                             let mut establishing_crtc_covered = false;
@@ -1583,9 +1608,9 @@ impl KmsGuard<'_> {
                                 .with_context(|| "Failed to render outputs")?;
 
                                 if loop_crtc == &surface_crtc
-                                    && let Some(dmabuf) = adopt_dmabuf.as_ref()
+                                    && let Some(backdrop) = backdrop.as_ref()
                                     && let Some(elem) =
-                                        adopt_backdrop_element(&mut renderer, dmabuf, output)
+                                        adopt_backdrop_element(&mut renderer, backdrop, output)
                                 {
                                     output_elements.push(elem);
                                     establishing_crtc_covered = true;
@@ -1599,9 +1624,9 @@ impl KmsGuard<'_> {
                             // CLEAR_COLOR. output_map can be empty for this crtc (greeter
                             // startup), hence the direct add.
                             if !establishing_crtc_covered
-                                && let Some(dmabuf) = adopt_dmabuf.as_ref()
+                                && let Some(backdrop) = backdrop.as_ref()
                                 && let Some(elem) =
-                                    adopt_backdrop_element(&mut renderer, dmabuf, &surface.output)
+                                    adopt_backdrop_element(&mut renderer, backdrop, &surface.output)
                             {
                                 debug!(
                                     "handoff: adding backdrop directly to establishing crtc (output_map did not cover it)"
@@ -1623,7 +1648,16 @@ impl KmsGuard<'_> {
 
                             let _ = renderer;
 
-                            crate::utils::timing::mark("first-flip");
+                            crate::utils::timing::mark(match &backdrop {
+                                Some(Backdrop::Frame(_)) => "first-flip (last frame)",
+                                Some(Backdrop::Picture(.., Origin::Registry)) => {
+                                    "first-flip (wallpaper from the registry)"
+                                }
+                                Some(Backdrop::Picture(.., Origin::Disk)) => {
+                                    "first-flip (wallpaper from disk)"
+                                }
+                                None => "first-flip (no backdrop)",
+                            });
                             compositor
                         };
 
@@ -1670,8 +1704,8 @@ impl KmsGuard<'_> {
                         );
 
                         // Hand it to the now-running render thread for the cross-fade.
-                        if let Some(dmabuf) = adopt_dmabuf {
-                            surface.adopt_frozen_frame(dmabuf);
+                        if let Some(backdrop) = backdrop {
+                            surface.adopt_frozen_frame(backdrop);
                             crate::utils::timing::mark("adopt-handed-off");
                         }
 

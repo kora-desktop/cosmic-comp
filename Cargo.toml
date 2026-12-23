@@ -3,7 +3,7 @@ authors = ["Victoria Brekenfeld"]
 edition = "2024"
 license = "GPL-3.0-only"
 name = "cosmic-comp"
-version = "2.17.0"
+version = "2.17.1"
 rust-version = "1.93"
 
 [workspace]
@@ -50,7 +50,11 @@ icetron-p = { git = "ssh://git@github.com/playtron-os/icetron-p.git", features =
 freedesktop-desktop-entry = { version = "0.8", default-features = false }
 shlex = "2"
 icetron-paths = { git = "https://github.com/playtron-os/icetron-paths.git" }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "webp",
+] }
 indexmap = "2.13"
 keyframe = "1.1.1"
 palette = "0.7"
@@ -109,8 +113,9 @@ kora-workspaces-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git"
 kora-window-places-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
 memmap2 = "0.9"
 profiling = { version = "1.0" }
-rustix = { version = "1.1.4", features = ["fs", "process"] }
+rustix = { version = "1.1.4", features = ["fs", "process", "thread"] }
 rand = "0.10"
+sys-locale = "0.3.2"
 # CLI arguments
 clap_lex = "1.0"
 parking_lot = "0.12.5"

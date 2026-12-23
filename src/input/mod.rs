@@ -99,6 +99,7 @@ mod desktop_menu;
 pub mod dnd_hover;
 mod escape;
 mod fingers;
+pub mod gamepad_activity;
 pub mod gestures;
 mod output_bounds;
 pub mod session_lock;
@@ -3333,7 +3334,7 @@ impl State {
             element_filter,
             |stage| {
                 match stage {
-                    Stage::ZoomUI => {}
+                    Stage::ZoomUI | Stage::Ground { .. } => {}
                     // Answered above.
                     Stage::SessionLock(_) => return ControlFlow::Break(Ok(None)),
                     Stage::LayerPopup {
@@ -3566,6 +3567,7 @@ impl State {
             element_filter,
             |stage| {
                 match stage {
+                    Stage::Ground { .. } => {}
                     Stage::ZoomUI => {
                         if let Some(zoom_state) = shell.zoom_state()
                             && let Some((target, loc)) =

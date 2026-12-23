@@ -10,7 +10,9 @@ use smithay::{
     desktop::{LayerSurface, PopupUngrabStrategy, layer_map_for_output},
     input::{Seat, pointer::MotionEvent},
     output::Output,
-    reexports::wayland_server::{Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
+    reexports::wayland_server::{
+        DisplayHandle, Resource, backend::ObjectId, protocol::wl_surface::WlSurface,
+    },
     utils::{IsAlive, Point, SERIAL_COUNTER, Serial},
     wayland::{
         pointer_constraints::{PointerConstraint, with_pointer_constraint},
@@ -496,6 +498,21 @@ impl Shell {
     }
 }
 
+/// Offers the clipboard and the primary selection to the client that has the keyboard, and to no
+/// other. It goes with the focus itself: a paste typed before the offer came would find the old
+/// clipboard.
+pub fn offer_selections(
+    display: &DisplayHandle,
+    seat: &Seat<State>,
+    focus: Option<&KeyboardFocusTarget>,
+) {
+    let client = focus
+        .and_then(|target| target.wl_surface())
+        .and_then(|surface| display.get_client(surface.id()).ok());
+    set_data_device_focus(display, seat, client.clone());
+    set_primary_focus(display, seat, client);
+}
+
 /// Internal, used to ensure that ActiveFocus, KeyboardFocusTarget, and FocusedOutput are all in sync
 #[profiling::function]
 fn update_focus_state(
@@ -580,6 +597,10 @@ fn update_focus_state(
             .xwayland_notify_focus_change(target.cloned(), serial);
         ActiveFocus::set(seat, target.cloned());
         keyboard.set_focus(state, target.cloned(), serial);
+        // Smithay calls no `focus_changed` when the keyboard goes to nothing.
+        if keyboard.current_focus().is_none() {
+            offer_selections(&state.common.display_handle, seat, None);
+        }
         std::mem::drop(keyboard);
 
         //update the focused output or set it to the active output
@@ -861,19 +882,12 @@ impl Common {
             }
         }
 
-        // Update clipboard and primary focus
-        //
-        // For now, needs to be here instead of in `focus_changed` to update focus
-        // when the active element of a stack changes.
+        // `focus_changed` does this too, but hears nothing when the active element of a stack
+        // changes.
         for seat in &seats {
             if let Some(keyboard) = seat.get_keyboard() {
                 let focus = keyboard.current_focus();
-                let client = focus
-                    .as_ref()
-                    .and_then(|t| t.wl_surface())
-                    .and_then(|s| state.common.display_handle.get_client(s.id()).ok());
-                set_data_device_focus(&state.common.display_handle, seat, client.clone());
-                set_primary_focus(&state.common.display_handle, seat, client);
+                offer_selections(&state.common.display_handle, seat, focus.as_ref());
             }
         }
 
@@ -881,7 +895,8 @@ impl Common {
     }
 
     /// Hands the keyboard on as soon as the surface holding it, a layer surface or a popup of
-    /// one, goes away: the next refresh can be 150 ms off, and the keys typed until then are lost.
+    /// one, goes away or gives it up: the next refresh can be 150 ms off, and the keys typed
+    /// until then are lost.
     pub fn refocus_off_closed_surface(state: &mut State, surface: &ObjectId) {
         let seats = state
             .common

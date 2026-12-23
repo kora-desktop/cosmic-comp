@@ -214,6 +214,14 @@ impl MenuGrabState {
     }
 }
 
+/// Hands `theme` to the menu `seat` has open, which also lays its text out again.
+pub fn set_open_menu_theme(seat: &Seat<State>, theme: &CompTheme) {
+    let open = seat.user_data().get::<SeatMenuGrabState>();
+    if let Some(menu) = open.and_then(|open| open.lock().unwrap().clone()) {
+        menu.set_theme(theme.clone());
+    }
+}
+
 #[derive(Clone)]
 pub enum Item {
     Separator,

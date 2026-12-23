@@ -5,7 +5,7 @@ set -euo pipefail
 NIXPKGS=${CC_NIXPKGS:-github:NixOS/nixpkgs/34ab99075ac4f7e40cf037eef32cb1c360bb85e9}
 TOOLS=(Xvfb xdotool grim wlr-randr dbus-daemon)
 NIX_PKGS=(xvfb xdotool grim wlr-randr dbus foot)
-NIX_LIBS=(libx11 libxcursor libxi libxcb libxkbcommon libglvnd wayland)
+NIX_LIBS=(libx11 libxcursor libxfixes libxi libxcb libxkbcommon libglvnd wayland)
 
 STATE=${CC_STATE:-$PWD/.headless}
 die() { echo "headless: $*" >&2; exit 1; }
