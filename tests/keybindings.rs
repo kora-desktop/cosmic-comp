@@ -89,6 +89,10 @@ fn input_source_switch_uses_space_without_replacing_spotlight() {
         action_for(&shortcuts, "Super+space"),
         Action::System(System::Spotlight)
     );
+    assert_eq!(
+        action_for(&shortcuts, "Super+Alt+space"),
+        Action::AskKoraByVoice
+    );
 
     let context = xkbcommon::xkb::Context::new(xkbcommon::xkb::CONTEXT_NO_FLAGS);
     let keymap = xkbcommon::xkb::Keymap::new_from_names(
