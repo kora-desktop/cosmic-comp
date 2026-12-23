@@ -29,7 +29,6 @@ use smithay::{
     backend::{
         allocator::{
             Fourcc,
-            dmabuf::Dmabuf,
             format::FormatSet,
             gbm::{GbmAllocator, GbmBuffer},
         },
@@ -109,7 +108,7 @@ use std::{
 mod timings;
 pub use self::timings::Timings;
 
-use super::{drm_helpers, night_shift, render::gles::GbmGlowBackend};
+use super::{backdrop::Backdrop, drm_helpers, night_shift, render::gles::GbmGlowBackend};
 use smithay::reexports::drm::control::Device as ControlDevice;
 
 #[cfg(feature = "debug")]
@@ -180,7 +179,7 @@ pub fn handoff_active() -> bool {
 }
 
 struct AdoptFrame {
-    dmabuf: Dmabuf,
+    backdrop: Backdrop,
     texture: Option<GlesTexture>,
     /// Stable: a fresh `Id` per frame would force a full repaint every frame.
     id: smithay::backend::renderer::element::Id,
@@ -190,10 +189,10 @@ struct AdoptFrame {
 }
 
 impl AdoptFrame {
-    fn new(dmabuf: Dmabuf) -> Self {
+    fn new(backdrop: Backdrop) -> Self {
         HANDOFF_OVERLAYS.fetch_add(1, Ordering::Relaxed);
         Self {
-            dmabuf,
+            backdrop,
             texture: None,
             id: smithay::backend::renderer::element::Id::new(),
             started: std::time::Instant::now(),
@@ -354,7 +353,7 @@ pub enum ThreadCommand {
     ScheduleRender,
     AdaptiveSyncAvailable(SyncSender<Result<VrrSupport>>),
     UseAdaptiveSync(AdaptiveSync),
-    AdoptFrozenFrame(Dmabuf),
+    AdoptFrozenFrame(Backdrop),
     AllowFrameFlags(bool, FrameFlags),
     End,
     DpmsOff,
@@ -564,10 +563,10 @@ impl Surface {
     }
 
     /// Hand the frozen frame to the render thread (see [`AdoptFrame`]).
-    pub fn adopt_frozen_frame(&self, dmabuf: Dmabuf) {
+    pub fn adopt_frozen_frame(&self, backdrop: Backdrop) {
         let _ = self
             .thread_command
-            .send(ThreadCommand::AdoptFrozenFrame(dmabuf));
+            .send(ThreadCommand::AdoptFrozenFrame(backdrop));
     }
 
     pub fn set_mirroring(&mut self, output: Option<Output>) {
@@ -901,9 +900,9 @@ fn surface_thread(
             Event::Msg(ThreadCommand::UseAdaptiveSync(vrr)) => {
                 state.vrr_mode = vrr;
             }
-            Event::Msg(ThreadCommand::AdoptFrozenFrame(dmabuf)) => {
+            Event::Msg(ThreadCommand::AdoptFrozenFrame(backdrop)) => {
                 crate::spin::bump(crate::spin::CMD_ADOPT);
-                state.adopt = Some(AdoptFrame::new(dmabuf));
+                state.adopt = Some(AdoptFrame::new(backdrop));
                 // Same guard as ScheduleRender: redraw needs the active seat, which does
                 // not exist until startup completes (panics "No seat?").
                 if startup_done.load(Ordering::SeqCst) {
@@ -1489,11 +1488,13 @@ impl SurfaceThreadState {
         // Idle, or it fires into on_estimated_vblank's unreachable!() and wedges output.
         // A pending shutdown overrides the hold: those frames carry the fade to black,
         // and the black plate is what the exit freeze should latch.
-        let (logout_hold, shutdown_pending) = {
+        // A wallpaper in view that has to be read back holds its output the same way.
+        let (hold, shutdown_pending) = {
             let shell = self.shell.read();
-            (shell.logout_hold, shell.shutdown_fade.is_some())
+            let reading = (shell.grounds.held()).any(|output| *output == self.output);
+            (shell.logout_hold || reading, shell.shutdown_fade.is_some())
         };
-        if logout_hold && !shutdown_pending {
+        if hold && !shutdown_pending {
             if let QueueState::WaitingForEstimatedVBlankAndQueued {
                 estimated_vblank, ..
             } = std::mem::replace(&mut self.state, QueueState::Idle)
@@ -1751,12 +1752,18 @@ impl SurfaceThreadState {
             // elapses we also wait to find out whether anyone is going to ask
             // at all — the claimant's process does not exist yet at this point.
             let grace_expired = adopt.started.elapsed() > crate::handoff_hold_grace();
-            let (still_fading_in, background_ready, hold) = {
+            let (still_fading_in, background_ready, hold, awaiting_ground) = {
                 let shell = self.shell.read();
+                // Another workspace's wallpaper, or the machine's, is not the
+                // one this session opens on.
+                let awaiting_ground = shell.awaiting_ground(&self.output);
+                let realm = (shell.stream_realm(&self.output)).unwrap_or(shell.active_realm());
                 (
                     shell.layer_fade_in_active(),
-                    shell.background_layer_ready(&self.output),
-                    shell.handoff_hold_active(grace_expired),
+                    shell.background_layer_ready(&self.output)
+                        || shell.grounds.stands(&self.output, realm),
+                    shell.handoff_hold_active(grace_expired) || awaiting_ground,
+                    awaiting_ground,
                 )
             };
             // The wallpaper alone is enough: it fills the output, so once it is opaque
@@ -1776,7 +1783,12 @@ impl SurfaceThreadState {
                 has_content,
                 still_fading_in,
             );
-            let timed_out = adopt.started.elapsed() > crate::handoff_hold_cap();
+            let cap = if awaiting_ground {
+                crate::handoff_hold_cap().max(crate::shell::ground::REVEAL_WAIT)
+            } else {
+                crate::handoff_hold_cap()
+            };
+            let timed_out = adopt.started.elapsed() > cap;
             if adopt.fade_start.is_none() && (content_visible || timed_out) {
                 let (pending_fade, pending_open, fading, opening) =
                     self.shell.read().layer_fade_in_blockers();
@@ -1790,6 +1802,7 @@ impl SurfaceThreadState {
                     opening,
                     background_ready,
                     hold,
+                    awaiting_ground,
                     grace_expired,
                     resumed,
                     reason = match (content_visible, background_ready, timed_out) {
@@ -1811,11 +1824,10 @@ impl SurfaceThreadState {
                 });
             }
             if adopt.texture.is_none() {
-                let dmabuf = adopt.dmabuf.clone();
-                match renderer.glow_renderer_mut().import_dmabuf(&dmabuf, None) {
+                match adopt.backdrop.import(renderer.glow_renderer_mut()) {
                     Ok(tex) => adopt.texture = Some(tex),
                     Err(err) => {
-                        warn!(?err, "adopt: import_dmabuf failed; dropping backdrop");
+                        warn!(?err, "adopt: import failed; dropping backdrop");
                         self.adopt = None;
                     }
                 }
