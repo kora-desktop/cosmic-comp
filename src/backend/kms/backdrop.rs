@@ -267,7 +267,7 @@ mod tests {
             AsItWas,
         }
         use Opens::{AsItWas, OnBlack, OnPicture};
-        let opens = |starting, workspaces, refused, there| {
+        let opens = |starting, workspaces, refused, there: bool| {
             let mut asked = None;
             let on = opening(starting, workspaces, refused, (1, 1), |origin| {
                 asked = Some(origin);

@@ -84,7 +84,7 @@ pub fn add(gpus: Vec<Gpu>, evlh: &LoopHandle<'static, State>) -> Result<()> {
     if gpus.is_empty() {
         return Ok(());
     }
-    let (tx, rx) = channel::channel();
+    let (tx, rx) = channel::channel::<(Gpu, Option<DrmDeviceFd>)>();
     evlh.insert_source(rx, |event, _, state| {
         // Holding `_awake` keeps the GPU from going back to sleep before it is opened.
         let channel::Event::Msg(((dev, path), _awake)) = event else {
