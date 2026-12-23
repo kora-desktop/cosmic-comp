@@ -69,6 +69,7 @@ use std::{
 mod backdrop;
 mod device;
 mod drm_helpers;
+mod later;
 mod night_shift;
 pub use night_shift::LOG_TARGET as NIGHT_SHIFT_LOG_TARGET;
 pub mod render;
@@ -173,10 +174,18 @@ pub fn init_backend(
     }
 
     // manually add already present gpus
+    let gpus = (udev_dispatcher.as_source_ref().device_list())
+        .map(|(dev, path)| (dev, path.to_owned()))
+        .collect();
+    // A device asked for by name renders, even one without a screen.
+    let (gpus, later) = match dev_var("COSMIC_RENDER_DEVICE") {
+        Some(_) => (gpus, Vec::new()),
+        None => later::split(gpus),
+    };
     let mut outputs = Vec::new();
-    for (dev, path) in udev_dispatcher.as_source_ref().device_list() {
+    for (dev, path) in &gpus {
         let added = retry_while_busy(BUSY_OPEN_RETRIES, BUSY_OPEN_DELAY, || {
-            state.device_added(dev, path, dh)
+            state.device_added(*dev, path, dh)
         });
         match added {
             Ok(added) => outputs.extend(added),
@@ -214,6 +223,8 @@ pub fn init_backend(
             }
         }
     }
+
+    later::add(later, &event_loop.handle())?;
 
     if state.common.with_xwayland {
         // start x11
@@ -534,81 +545,83 @@ fn init_udev(
 ) -> Result<Dispatcher<'static, UdevBackend, State>> {
     let udev_backend = UdevBackend::new(&seat)?;
 
-    let dispatcher = Dispatcher::new(udev_backend, move |event, _, state: &mut State| {
-        let dh = state.common.display_handle.clone();
-        let heads_before = matches!(event, UdevEvent::Changed { .. }).then(|| {
-            state
-                .common
-                .output_configuration_state
-                .outputs()
-                .collect::<Vec<_>>()
-        });
-        match match event {
-            UdevEvent::Added {
-                device_id,
-                ref path,
-            } => state
-                .device_added(device_id, path, &dh)
-                .with_context(|| format!("Failed to add drm device: {}", device_id)),
-            UdevEvent::Changed { device_id } => state
-                .device_changed(device_id)
-                .with_context(|| format!("Failed to update drm device: {}", device_id)),
-            UdevEvent::Removed { device_id } => state
-                .device_removed(device_id, &dh)
-                .with_context(|| format!("Failed to remove drm device: {}", device_id))
-                .map(|_| Vec::new()),
-        } {
-            Ok(added) => {
-                debug!("Successfully handled udev event.");
-
-                // A flapping connector sends a change event every few seconds, and a full
-                // reconfiguration stalls every output; skip it when no output came or went.
-                if added.is_empty()
-                    && heads_before.is_some_and(|before| {
-                        before
-                            .into_iter()
-                            .eq(state.common.output_configuration_state.outputs())
-                    })
-                {
-                    debug!("udev event changed no outputs, keeping the configuration");
-                    return;
-                }
-
-                {
-                    let backend = state.backend.kms();
-                    if matches!(event, UdevEvent::Added { .. } | UdevEvent::Removed { .. }) {
-                        if backend.primary_node.read().unwrap().is_none()
-                            && let Err(err) = state.select_primary_gpu(&dh)
-                        {
-                            warn!("Failed to determine a new primary gpu: {}", err);
-                        }
-                        state.update_default_feedback();
-                    }
-                }
-
-                if let Err(err) = state.refresh_output_config() {
-                    warn!("Unable to load output config: {:#}", err);
-                    if !added.is_empty() {
-                        for output in added {
-                            output.config_mut().enabled = OutputState::Disabled;
-                            output.set_enable_failed(true);
-                        }
-                        if let Err(err) = state.refresh_output_config() {
-                            error!("Unrecoverable config error: {}", err);
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                error!(?err, "Error while handling udev event.")
-            }
-        }
-    });
+    let dispatcher = Dispatcher::new(udev_backend, |event, _, state| udev_event(state, event));
 
     evlh.register_dispatcher(dispatcher.clone())
         .context("Failed to register udev event source")?;
 
     Ok(dispatcher)
+}
+
+fn udev_event(state: &mut State, event: UdevEvent) {
+    let dh = state.common.display_handle.clone();
+    let heads_before = matches!(event, UdevEvent::Changed { .. }).then(|| {
+        state
+            .common
+            .output_configuration_state
+            .outputs()
+            .collect::<Vec<_>>()
+    });
+    match match event {
+        UdevEvent::Added {
+            device_id,
+            ref path,
+        } => state
+            .device_added(device_id, path, &dh)
+            .with_context(|| format!("Failed to add drm device: {}", device_id)),
+        UdevEvent::Changed { device_id } => state
+            .device_changed(device_id)
+            .with_context(|| format!("Failed to update drm device: {}", device_id)),
+        UdevEvent::Removed { device_id } => state
+            .device_removed(device_id, &dh)
+            .with_context(|| format!("Failed to remove drm device: {}", device_id))
+            .map(|_| Vec::new()),
+    } {
+        Ok(added) => {
+            debug!("Successfully handled udev event.");
+
+            // A flapping connector sends a change event every few seconds, and a full
+            // reconfiguration stalls every output; skip it when no output came or went.
+            if added.is_empty()
+                && heads_before.is_some_and(|before| {
+                    before
+                        .into_iter()
+                        .eq(state.common.output_configuration_state.outputs())
+                })
+            {
+                debug!("udev event changed no outputs, keeping the configuration");
+                return;
+            }
+
+            if matches!(event, UdevEvent::Added { .. } | UdevEvent::Removed { .. }) {
+                let had_primary = state.backend.kms().primary_node.read().unwrap().is_some();
+                if !had_primary && let Err(err) = state.select_primary_gpu(&dh) {
+                    warn!("Failed to determine a new primary gpu: {}", err);
+                }
+                state.update_default_feedback();
+                if had_primary && added.is_empty() && matches!(event, UdevEvent::Added { .. }) {
+                    debug!("The new gpu has no outputs, keeping the configuration");
+                    return;
+                }
+            }
+
+            if let Err(err) = state.refresh_output_config() {
+                warn!("Unable to load output config: {:#}", err);
+                if !added.is_empty() {
+                    for output in added {
+                        output.config_mut().enabled = OutputState::Disabled;
+                        output.set_enable_failed(true);
+                    }
+                    if let Err(err) = state.refresh_output_config() {
+                        error!("Unrecoverable config error: {}", err);
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            error!(?err, "Error while handling udev event.")
+        }
+    }
 }
 
 impl State {
