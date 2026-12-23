@@ -60,6 +60,9 @@ pub struct DesktopApp {
     pub name: Option<String>,
     /// The entry's `Icon`, for an app whose icon is not named after its app id.
     pub icon: Option<String>,
+    /// Whether a desktop entry names it, not only its window class.
+    pub entry: bool,
+    pub game: bool,
     pub new_window: Option<NewWindowAction>,
     /// Every action the entry declares, in declaration order, capped at
     /// [`APP_ACTION_CAP`]. Includes the one `new_window` was derived from: the
@@ -87,6 +90,8 @@ impl DesktopApp {
                 .icon()
                 .filter(|icon| !icon.is_empty())
                 .map(str::to_owned),
+            entry: true,
+            game: (entry.categories()).is_some_and(|all| all.contains(&"Game")),
             new_window: NewWindowAction::from_entry(entry),
             actions: DesktopAction::all(entry, &locales),
         })
@@ -204,6 +209,8 @@ fn steam_game(app_id: &str, title: impl Fn(&str) -> Option<String>) -> Option<De
     Some(DesktopApp {
         name: Some(title(app_id)?),
         icon: None,
+        entry: false,
+        game: true,
         new_window: None,
         actions: Vec::new(),
     })
@@ -356,10 +363,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_entry_says_whether_it_is_a_game() {
+        let app = |categories: &str| {
+            let content = format!(
+                "[Desktop Entry]\nType=Application\nName=App\nExec=app\nCategories={categories}\n"
+            );
+            DesktopApp::from_content(Path::new("app.desktop"), &content).expect("an app")
+        };
+        assert!(app("Game;ActionGame;").game && app("Game;").entry);
+        assert!(!app("Network;WebBrowser;").game && !app("GameTool;").game);
+    }
+
+    #[test]
     fn a_steam_game_is_named_by_its_title_not_its_class() {
         let dota = |class: &str| (class == "steam_app_570").then(|| "Dota 2".to_owned());
         let app = steam_game("steam_app_570", dota).expect("an installed game");
         assert_eq!(app.name.as_deref(), Some("Dota 2"));
+        assert!(app.game && !app.entry);
         assert!(app.new_window.is_none() && app.actions.is_empty());
         assert!(steam_game("steam_app_440", dota).is_none());
         assert!(steam_game("firefox", |_| Some("Not a game".to_owned())).is_none());
