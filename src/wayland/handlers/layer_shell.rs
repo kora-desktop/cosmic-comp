@@ -129,6 +129,7 @@ impl WlrLayerShellHandler for State {
         // Read before the realm is forgotten below: whether this layer was on
         // screen decides whether its death may latch the frame.
         let torn_off_realm = shell.is_layer_off_realm(&surface_id);
+        let wallpaper_lost = shell.wallpaper_in_view(&surface_id);
 
         // Clean up visibility tracking for this surface
         shell.remove_hidden_surface(&surface_id);
@@ -228,12 +229,16 @@ impl WlrLayerShellHandler for State {
             // A workspace's own wallpaper dies with it, deleted or gone cold;
             // off screen that changes nothing visible and must not park the
             // output for five seconds.
+            // Nor when only the wallpaper changes and a desktop still has one to
+            // show: its client lives on, where a session's end takes it along.
+            shell.wallpaper_lost(&wallpaper_lost);
+            let changes = surface.wl_surface().client().is_some() && shell.has_wallpaper(&output);
             let is_kiosk = self.common.kiosk_child.is_some();
             let should_arm = freeze_hold_arms(
                 crate::freeze_on_exit_enabled(),
                 shell.logout_hold,
                 torn_layer,
-                torn_off_realm,
+                torn_off_realm || changes,
                 is_kiosk,
             );
             if should_arm {
@@ -275,15 +280,16 @@ impl WlrLayerShellHandler for State {
 }
 
 /// Whether a layer surface's teardown latches the last frame for the session
-/// handoff. Desktop: the wallpaper on screen dying — a wallpaper change lands
-/// here too, and the fresh map releases it. The wallpaper of a workspace that
-/// is off screen dies with that workspace, and nothing on screen changed.
+/// handoff. Desktop: the wallpaper on screen dying — a wallpaper change with
+/// nothing to stand in lands here too, and the fresh map releases it. `unseen`:
+/// the wallpaper of a workspace that is off screen dies with that workspace,
+/// and nothing on screen changed.
 /// Greeter: it has no wallpaper, so a Top or Overlay teardown is the signal.
 fn freeze_hold_arms(
     enabled: bool,
     already_held: bool,
     torn: smithay::wayland::shell::wlr_layer::Layer,
-    torn_off_realm: bool,
+    unseen: bool,
     is_kiosk: bool,
 ) -> bool {
     use smithay::wayland::shell::wlr_layer::Layer;
@@ -291,7 +297,7 @@ fn freeze_hold_arms(
         return false;
     }
     match torn {
-        Layer::Background => !torn_off_realm,
+        Layer::Background => !unseen,
         Layer::Top | Layer::Overlay => is_kiosk,
         Layer::Bottom => false,
     }

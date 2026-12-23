@@ -1054,6 +1054,7 @@ dependencies = [
  "smallvec",
  "smithay",
  "smithay-egui",
+ "sys-locale",
  "thiserror 2.0.20",
  "tikv-jemalloc-ctl",
  "tikv-jemalloc-sys",

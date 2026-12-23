@@ -49,7 +49,10 @@ use iced_core::{
     window::{self, Event as WindowEvent},
 };
 use iced_graphics::damage;
-use iced_graphics::{Viewport, text::font_system};
+use iced_graphics::{
+    Viewport,
+    text::{cosmic_text, font_system},
+};
 use iced_runtime::{
     Action, Task,
     task::into_stream,
@@ -269,6 +272,69 @@ impl<P: Program + Send + 'static> fmt::Debug for IcedElement<P> {
 //     the main thread in [`drain_deferred_loop_work`].
 // A move does not touch a refcount, so every `Rc` mutation stays on one thread.
 unsafe impl<P: Program + Send + 'static> Send for IcedElementInternal<P> {}
+
+/// Load icetron fonts into the global font system so themed text renders correctly.
+fn load_fonts() {
+    // Guarded by Once to avoid redundant write-lock + iteration on every IcedElement.
+    static FONTS_LOADED: std::sync::Once = std::sync::Once::new();
+    FONTS_LOADED.call_once(|| {
+        let mut fs = font_system().write().expect("Write font system");
+        for font_data in icetron_p::icetron_themes::fonts::ALL {
+            fs.load_font(std::borrow::Cow::Borrowed(*font_data));
+        }
+    });
+}
+
+/// Start with icetron's fonts and read the machine's on a thread: from a cold or
+/// busy disk that takes seconds, which the first label or title would wait for.
+/// `loaded` is called once other scripts can be drawn too.
+pub fn load_system_fonts(loaded: impl FnOnce() + Send + 'static) {
+    if !load_bundled_fonts() {
+        return;
+    }
+    let read = move || {
+        // Behind everything a session starts with. Per thread on Linux.
+        let thread = Some(rustix::thread::gettid());
+        if let Err(error) = rustix::process::setpriority_process(thread, 10) {
+            tracing::debug!(%error, "fonts are read at the usual priority");
+        }
+        add_system_fonts();
+        loaded();
+    };
+    if let Err(error) = std::thread::Builder::new().name("fonts".into()).spawn(read) {
+        tracing::warn!(%error, "no fonts but the bundled ones");
+    }
+}
+
+/// Starts the font system with icetron's fonts alone. False if it already has the machine's.
+pub fn load_bundled_fonts() -> bool {
+    let alone = iced_graphics::text::set_system_fonts(false);
+    if alone {
+        load_fonts();
+    }
+    alone
+}
+
+/// Adds the machine's fonts, reading them on this thread.
+pub fn add_system_fonts() {
+    let started = Instant::now();
+    let fonts = || font_system().write().expect("Write font system");
+    // Added to a copy: text laid out by now names its fonts by their number.
+    let mut database = fonts().raw().db().clone();
+    database.load_system_fonts();
+    database.set_monospace_family("Noto Sans Mono");
+    database.set_sans_serif_family("Open Sans");
+    database.set_serif_family("DejaVu Serif");
+    let faces = database.len();
+    let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_owned());
+    let complete = cosmic_text::FontSystem::new_with_locale_and_db(locale, database);
+
+    let mut fonts = fonts();
+    *fonts.raw() = complete;
+    // A collection of no fonts: text is laid out again only for a new version.
+    fonts.load_font(std::borrow::Cow::Borrowed(b"ttcf\0\x01\0\0\0\0\0\0"));
+    tracing::debug!(faces, elapsed = ?started.elapsed(), "the machine's fonts are loaded");
+}
 
 /// The thread running the compositor's event loop.
 static MAIN_THREAD: OnceLock<ThreadId> = OnceLock::new();
@@ -718,15 +784,7 @@ impl<P: Program + Send + 'static> IcedElement<P> {
         let last_seat = Arc::new(Mutex::new(None));
         let renderer = iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(16.0));
 
-        // Load icetron fonts into the global font system so themed text renders correctly.
-        // Guarded by Once to avoid redundant write-lock + iteration on every IcedElement.
-        static FONTS_LOADED: std::sync::Once = std::sync::Once::new();
-        FONTS_LOADED.call_once(|| {
-            let mut fs = font_system().write().expect("Write font system");
-            for font_data in icetron_p::icetron_themes::fonts::ALL {
-                fs.load_font(std::borrow::Cow::Borrowed(*font_data));
-            }
-        });
+        load_fonts();
 
         let (executor, scheduler) = calloop::futures::executor().expect("Out of file descriptors");
         let (tx, rx) = std::sync::mpsc::channel();

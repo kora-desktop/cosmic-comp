@@ -257,3 +257,102 @@ fn quick_access_opens_on_the_screen_super_goes_to_play_on() {
     );
     assert_eq!(launcher_screen(&laptop, outputs.iter(), |_| false), None);
 }
+
+#[test]
+fn the_launcher_asked_for_on_the_game_s_screen_comes_forward() {
+    with_screens(|laptop, on_laptop, external, _| {
+        let beside = on_laptop.workspaces[PLAY].handle;
+        assert_eq!(
+            launcher_place(Some(laptop), laptop, beside),
+            LauncherPlace::InFront(beside)
+        );
+        assert_eq!(
+            launcher_place(Some(external), laptop, beside),
+            LauncherPlace::OtherScreen,
+            "asked for elsewhere, it opens there and the game stays"
+        );
+    });
+}
+
+/// Started by a game or in the background, it takes no one out of the game.
+#[test]
+fn the_launcher_nobody_asked_for_waits_beside_the_game() {
+    with_screens(|laptop, on_laptop, _, _| {
+        let beside = on_laptop.workspaces[PLAY].handle;
+        let place = launcher_place(None, laptop, beside);
+        assert_eq!(place, LauncherPlace::Waiting(beside));
+        assert_eq!(place.desktop(), Some(beside));
+    });
+}
+
+/// `set`'s desktops, the `empty` ones without a window.
+fn desktops(set: &WorkspaceSet, empty: &[usize]) -> Vec<(WorkspaceHandle, bool)> {
+    let listed = set.workspaces.iter().enumerate();
+    listed
+        .map(|(idx, desktop)| (desktop.handle, empty.contains(&idx)))
+        .collect()
+}
+
+/// Ended from the launcher or another desktop, a game sent the screen to the first desktop.
+#[test]
+fn a_game_ending_off_screen_leaves_its_screen_alone() {
+    with_screens(|_, set, _, _| {
+        let home = Some(set.workspaces[DESKTOP].handle);
+        let all = desktops(set, &[]);
+        assert_eq!(desktop_after_game(false, &all, home, home), None);
+    });
+}
+
+#[test]
+fn a_game_ending_on_screen_shows_where_it_was_started_from() {
+    with_screens(|_, set, _, _| {
+        let handle = |idx: usize| Some(set.workspaces[idx].handle);
+        let (home, came) = (handle(DESKTOP), handle(PLAY));
+        assert_eq!(
+            desktop_after_game(true, &desktops(set, &[]), home, came),
+            Some(DESKTOP)
+        );
+        // Started from an empty desktop and never left: back to it.
+        assert_eq!(
+            desktop_after_game(true, &desktops(set, &[DESKTOP]), home, home),
+            Some(DESKTOP)
+        );
+    });
+}
+
+#[test]
+fn with_that_desktop_gone_the_one_the_person_came_from_shows() {
+    with_screens(|_, set, _, other| {
+        let handle = |idx: usize| Some(set.workspaces[idx].handle);
+        let came = handle(PLAY);
+        let gone = Some(other.workspaces[DESKTOP].handle);
+        let all = desktops(set, &[]);
+        assert_eq!(desktop_after_game(true, &all, gone, came), Some(PLAY));
+        assert_eq!(
+            desktop_after_game(true, &desktops(set, &[DESKTOP]), handle(DESKTOP), came),
+            Some(PLAY),
+            "left empty, it has nothing to go back to"
+        );
+        assert_eq!(desktop_after_game(true, &all, gone, gone), Some(0));
+        assert_eq!(desktop_after_game(true, &all, None, None), Some(0));
+    });
+}
+
+/// A game moved between screens can name a desktop on the other one.
+#[test]
+fn a_game_ending_on_one_screen_never_moves_the_other() {
+    with_screens(|_, on_laptop, _, on_external| {
+        let elsewhere = Some(on_laptop.workspaces[DESKTOP].handle);
+        let here = Some(on_external.workspaces[PLAY].handle);
+        let external = desktops(on_external, &[]);
+        assert_eq!(
+            desktop_after_game(true, &external, elsewhere, here),
+            Some(PLAY)
+        );
+        assert_eq!(
+            desktop_after_game(true, &external, elsewhere, elsewhere),
+            Some(0)
+        );
+        assert_eq!(desktop_after_game(false, &external, elsewhere, here), None);
+    });
+}
