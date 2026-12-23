@@ -1193,7 +1193,7 @@ mod tests {
         answer(&mut grounds, asked.try_recv().unwrap());
         // It says so with every switch: that is no reason to ask again.
         grounds.set_known(vec!["home".into()]);
-        grounds.tend(&bare, false, now);
+        grounds.tend(&bare, true, now);
         assert!(asked.try_recv().is_err());
         assert!(grounds.stands(&output, "home"));
     }
@@ -1214,6 +1214,7 @@ mod tests {
         let work = [screen(&output, "work", false)];
         grounds.tend(&work, true, now);
         assert!(grounds.view(&work[0], "work", now).behind.is_some());
+        let _on_its_way = asked.try_recv().unwrap();
         let unsupported = Done::Unsupported { realm, epoch };
         grounds.done(unsupported);
         assert_eq!(grounds.tend(&work, false, now), vec![output.clone()]);
