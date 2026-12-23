@@ -153,7 +153,7 @@ pub(super) enum ControlGlyph {
 
 /// A header control with the set's chrome feedback: a plate-shaped wash on hover and press,
 /// the glyph pressed in, the focus ring around the plate, and the whole control faded when
-/// disabled. Close draws its silhouette in the text colour and turns red under the pointer.
+/// disabled. Close draws its silhouette in the set's ink and turns red under the pointer.
 pub(super) fn control_button<'a, Message: Clone + 'static>(
     glyph: ControlGlyph,
     message: Option<Message>,
@@ -202,8 +202,12 @@ pub(super) fn control_button<'a, Message: Clone + 'static>(
         reduced_motion: theme.reduced_motion,
         tokens,
     };
-    let ink = theme.text_primary();
-    let red = theme.feedback_error_primary();
+    let ink = if danger {
+        tokens.ink
+    } else {
+        theme.text_primary()
+    };
+    let red = theme.kora_red();
     button(face)
         .width(control_size)
         .height(control_size)

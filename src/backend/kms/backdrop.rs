@@ -30,6 +30,8 @@ pub enum Backdrop {
     Frame(Dmabuf),
     /// The wallpaper this session opens on, for a frame the GPU does not take.
     Picture(Arc<Vec<u8>>, Pixels, Origin),
+    /// Nothing, for as long as nobody knows which wallpaper is the right one.
+    Black,
 }
 
 /// Who gave the picture a session opens on.
@@ -39,57 +41,60 @@ pub enum Origin {
     Disk,
 }
 
-/// The first picture `ask` gets for a session that has no last frame to show.
+/// What a session opens on whose last frame was `refused`, or that has none.
 ///
 /// Only one that is `starting`: later, back from another VT, it has its own content
-/// and may be locked. One without `workspaces`, as a greeter, asks no registry.
+/// and may be locked. With `workspaces` the machine's wallpaper may be the wrong one,
+/// and nothing is lost by asking for the right one behind black. A greeter has only that.
 fn opening(
     starting: bool,
     workspaces: bool,
-    mut ask: impl FnMut(Origin) -> Option<Vec<u8>>,
-) -> Option<(Origin, Vec<u8>)> {
-    let asked: &[Origin] = match (starting, workspaces) {
-        (false, _) => &[],
-        (true, false) => &[Origin::Disk],
-        (true, true) => &[Origin::Registry, Origin::Disk],
+    refused: bool,
+    size: Pixels,
+    ask: impl FnOnce(Origin) -> Option<Vec<u8>>,
+) -> Option<Backdrop> {
+    let origin = match (starting, workspaces, refused) {
+        (false, ..) | (_, false, false) => return None,
+        (_, true, false) => return Some(Backdrop::Black),
+        (_, true, true) => Origin::Registry,
+        (_, false, true) => Origin::Disk,
     };
-    asked
-        .iter()
-        .find_map(|origin| Some((*origin, ask(*origin)?)))
+    match ask(origin) {
+        Some(picture) => Some(Backdrop::Picture(Arc::new(picture), size, origin)),
+        None => workspaces.then_some(Backdrop::Black),
+    }
 }
 
 impl Backdrop {
-    /// The wallpaper a session opens on, once its last frame was refused.
-    pub fn wallpaper(starting: bool, size: Pixels) -> Option<Self> {
-        let (origin, picture) = opening(
-            starting,
-            workspaces::opens_on_one(),
-            |origin| match origin {
-                Origin::Registry => workspaces::opening_wallpaper(size),
-                Origin::Disk => machine_wallpaper(size),
-            },
-        )?;
-        Some(Self::Picture(Arc::new(picture), size, origin))
+    /// What a session opens on instead of a last frame.
+    pub fn opening(starting: bool, refused: bool, size: Pixels) -> Option<Self> {
+        let workspaces = workspaces::opens_on_one();
+        opening(starting, workspaces, refused, size, |origin| match origin {
+            Origin::Registry => workspaces::opening_wallpaper(size),
+            Origin::Disk => machine_wallpaper(size),
+        })
     }
 
-    /// `frame`, or the `wallpaper` if this GPU cannot show it. The frame stays on
-    /// screen while that is asked for, since nothing has been flipped yet.
+    /// `frame`, or the `other` where there is none, or if this GPU `refused` it. It stays
+    /// on screen while that is asked for, since nothing has been flipped yet.
     pub fn choose<R: ImportDma + ImportMem>(
         renderer: &mut R,
-        frame: Dmabuf,
-        wallpaper: impl FnOnce() -> Option<Self>,
+        frame: Option<Dmabuf>,
+        other: impl FnOnce(bool) -> Option<Self>,
     ) -> Option<Self> {
-        let frame = Self::Frame(frame);
+        let Some(frame) = frame.map(Self::Frame) else {
+            return other(false);
+        };
         let Err(err) = frame.import(renderer) else {
             return Some(frame);
         };
-        let wallpaper = wallpaper();
+        let other = other(true);
         warn!(
             ?err,
-            wallpaper = wallpaper.is_some(),
+            wallpaper = matches!(&other, Some(Self::Picture(..))),
             "handoff: this GPU does not take the last session's frame"
         );
-        wallpaper
+        other
     }
 
     pub fn import<R: ImportDma + ImportMem>(
@@ -101,6 +106,9 @@ impl Backdrop {
             Self::Picture(pixels, (w, h), _) => {
                 let size = (w.cast_signed(), h.cast_signed()).into();
                 renderer.import_memory(pixels, Fourcc::Xrgb8888, size, false)
+            }
+            Self::Black => {
+                renderer.import_memory(&[0, 0, 0, 255], Fourcc::Xrgb8888, (1, 1).into(), false)
             }
         }
     }
@@ -251,23 +259,42 @@ mod tests {
     }
 
     #[test]
-    fn only_a_starting_session_asks_and_a_greeter_asks_no_registry() {
-        let asked = |starting, workspaces, there: &[Origin]| {
-            let mut asked = Vec::new();
-            let found = opening(starting, workspaces, |origin| {
-                asked.push(origin);
-                there.contains(&origin).then(|| vec![1])
+    fn a_session_with_workspaces_opens_on_the_right_wallpaper_or_on_black() {
+        #[derive(Debug, PartialEq)]
+        enum Opens {
+            OnPicture,
+            OnBlack,
+            AsItWas,
+        }
+        use Opens::{AsItWas, OnBlack, OnPicture};
+        let opens = |starting, workspaces, refused, there: bool| {
+            let mut asked = None;
+            let on = opening(starting, workspaces, refused, (1, 1), |origin| {
+                asked = Some(origin);
+                there.then(|| vec![0; 4])
             });
-            (asked, found.map(|(origin, _)| origin))
+            let on = match on {
+                Some(Backdrop::Picture(..)) => OnPicture,
+                Some(Backdrop::Black) => OnBlack,
+                Some(Backdrop::Frame(_)) => unreachable!(),
+                None => AsItWas,
+            };
+            (asked, on)
         };
-        let (registry, disk) = (Origin::Registry, Origin::Disk);
-        let both = [registry, disk];
-        assert_eq!(asked(true, true, &both), (vec![registry], Some(registry)));
-        assert_eq!(asked(true, true, &[disk]), (both.to_vec(), Some(disk)));
-        assert_eq!(asked(true, true, &[]), (both.to_vec(), None));
-        assert_eq!(asked(true, false, &both), (vec![disk], Some(disk)));
-        assert_eq!(asked(false, true, &both), (vec![], None));
-        assert_eq!(asked(false, false, &both), (vec![], None));
+        let (registry, disk) = (Some(Origin::Registry), Some(Origin::Disk));
+        assert_eq!(opens(true, true, true, true), (registry, OnPicture));
+        // Not the machine's: the workspace may have chosen another.
+        assert_eq!(opens(true, true, true, false), (registry, OnBlack));
+        // No last frame: black hides nothing, and the first flip waits for nobody.
+        assert_eq!(opens(true, true, false, true), (None, OnBlack));
+        // A greeter has only the machine's.
+        assert_eq!(opens(true, false, true, true), (disk, OnPicture));
+        assert_eq!(opens(true, false, true, false), (disk, AsItWas));
+        assert_eq!(opens(true, false, false, true), (None, AsItWas));
+        for (workspaces, refused) in [(true, true), (true, false), (false, true)] {
+            let later = opens(false, workspaces, refused, true);
+            assert_eq!(later, (None, AsItWas));
+        }
     }
 
     #[test]
@@ -330,17 +357,18 @@ mod tests {
                 let modifier = Modifier::from(0x200000440517901);
                 frozen_dmabuf((2560, 1440), Fourcc::Xbgr2101010, modifier, planes(count)).unwrap()
             };
-            assert!(Backdrop::choose(&mut renderer, refused(), || None).is_none());
+            assert!(Backdrop::choose(&mut renderer, Some(refused()), |_| None).is_none());
 
             let orange = [0x10, 0x80, 0xf0, 0];
-            let wallpaper = || {
+            let wallpaper = |refused: bool| {
+                assert!(refused);
                 Some(Backdrop::Picture(
                     Arc::new(orange.repeat(8 * 4)),
                     (8, 4),
                     Origin::Disk,
                 ))
             };
-            let shown = Backdrop::choose(&mut renderer, refused(), wallpaper).unwrap();
+            let shown = Backdrop::choose(&mut renderer, Some(refused()), wallpaper).unwrap();
             let texture = shown.import(&mut renderer).unwrap();
             assert_eq!(texture.size(), (8, 4).into());
             let all = Rectangle::from_size((8, 4).into());
@@ -350,6 +378,14 @@ mod tests {
             let pixels = renderer.map_texture(&copy).unwrap();
             assert!(pixels.chunks_exact(4).all(|p| p[..3] == [0xf0, 0x80, 0x10]));
         }
+
+        let black = |refused: bool| (!refused).then_some(Backdrop::Black);
+        let shown = Backdrop::choose(&mut renderer, None, black).unwrap();
+        let texture = shown.import(&mut renderer).unwrap();
+        let all = Rectangle::from_size((1, 1).into());
+        let copy = renderer.copy_texture(&texture, all, Fourcc::Abgr8888);
+        let pixels = renderer.map_texture(&copy.unwrap()).unwrap().to_vec();
+        assert_eq!(pixels[..3], [0, 0, 0]);
     }
 
     /// On the GPU whose render node `HANDOFF_RENDER_NODE` names.

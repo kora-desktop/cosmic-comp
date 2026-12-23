@@ -110,6 +110,7 @@ pub mod game_group;
 pub mod game_sessions;
 pub mod grabs;
 pub mod ground;
+pub mod last_wallpaper;
 pub mod layer_cover;
 pub mod layer_open;
 pub mod layer_resize_anim;
@@ -7725,8 +7726,7 @@ impl Shell {
         let has_windows = self.output_has_visible_windows(output);
         let output_id = output.name();
         let holder = self.fullscreen_screen_holder(output);
-        let dragging =
-            (self.seats.last_active_checked()).is_some_and(|seat| get_dnd_icon(seat).is_some());
+        let dragging = self.seats.iter().any(crate::input::dnd_hover::dragging);
 
         // Find which auto-hide surfaces belong to this output.
         // Use ObjectId for comparison (globally unique across clients).
@@ -9984,7 +9984,13 @@ impl Shell {
     /// `cut` where the whole desktop changes at once and nothing should fade.
     pub fn tend_grounds(&mut self, cut: bool) -> Vec<Output> {
         let screens = self.screens();
-        self.grounds.tend(&screens, cut, Instant::now())
+        let changed = self.grounds.tend(&screens, cut, Instant::now());
+        let own = (screens.iter())
+            .filter(|screen| self.stream_realm(&screen.output).is_none())
+            .map(|screen| screen.size)
+            .collect::<Vec<_>>();
+        self.grounds.remember(&self.active_realm, own.into_iter());
+        changed
     }
 
     /// Whether a switch to `realm` waits for its wallpaper to be read.

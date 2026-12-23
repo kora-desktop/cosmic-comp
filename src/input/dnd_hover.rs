@@ -418,7 +418,7 @@ pub(crate) fn carries_list<D: SeatHandler>(seat: &Seat<D>) -> bool {
 }
 
 /// Whether a drag is in flight on `seat`.
-pub fn dragging(seat: &Seat<State>) -> bool {
+pub fn dragging<D: SeatHandler + 'static>(seat: &Seat<D>) -> bool {
     with(seat, |hover| hover.dragging)
 }
 

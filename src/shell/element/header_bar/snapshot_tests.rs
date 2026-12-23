@@ -2003,6 +2003,85 @@ fn the_integrated_header_keeps_what_each_tier_keeps() {
     );
 }
 
+/// The app name stands 4px from the mark's square, and a line stands 6px clear of the
+/// controls on each side of the capture button.
+#[test]
+fn the_integrated_header_sets_its_name_and_lines_as_the_design_does() {
+    let theme = integrated_theme(true);
+    let drawn = |width: f32| {
+        let (mut renderer, _, _cache) = render(&theme, width, 1.0, |header| {
+            header
+                .title("Home")
+                .app_name("Files")
+                .focused(true)
+                .window_width(width)
+                .captures(false)
+                .on_new_window(())
+                .on_minimize(())
+                .on_maximize(())
+                .on_close(())
+        });
+        let name = renderer
+            .layers()
+            .iter()
+            .flat_map(|layer| &layer.text)
+            .flat_map(|item| item.as_slice())
+            .find_map(|text| {
+                let iced_graphics::text::Text::Paragraph {
+                    paragraph,
+                    position,
+                    ..
+                } = text
+                else {
+                    return None;
+                };
+                let paragraph = paragraph.upgrade()?;
+                let buffer = paragraph.buffer();
+                (buffer.lines.first()?.text() == "Files").then(|| {
+                    let glyph = &buffer.layout_runs().next().expect("a line").glyphs[0];
+                    (position.x, glyph.font_weight.0)
+                })
+            })
+            .expect("the app name");
+        let lines: Vec<f32> = renderer
+            .layers()
+            .iter()
+            .flat_map(|layer| &layer.quads)
+            .filter(|(quad, _)| {
+                quad.border.sides == Some([0.0, 0.0, 0.0, theme.divider_thickness()])
+                    && quad.bounds.height == theme.spacing_4()
+            })
+            .map(|(quad, _)| quad.bounds.x)
+            .collect();
+        (name, lines, control_icons(&mut renderer))
+    };
+
+    let ((name, weight), lines, icons) = drawn(1000.0);
+    assert_eq!(weight, 600);
+    let mark = icons[0];
+    assert!(
+        (name - (mark.x + mark.width + 4.0 + 4.0)).abs() < 0.01,
+        "the name at {name}, the mark {mark:?}"
+    );
+    let [first, second] = lines[..] else {
+        panic!("two lines, drew {lines:?}");
+    };
+    // The capture button is the 28px square around its 14px glyph.
+    let capture = icons[1];
+    let (left, right) = (capture.x - 7.0, capture.x + capture.width + 7.0);
+    let next = icons[2].x - 7.0;
+    for (what, gap) in [
+        ("after the first line", left - first),
+        ("before the second line", second - right),
+        ("after the second line", next - second),
+    ] {
+        assert!((6.0..=7.0).contains(&gap), "{what}: {gap}");
+    }
+
+    let (_, lines, _) = drawn(360.0);
+    assert_eq!(lines.len(), 1, "the narrowest header has no room for it");
+}
+
 /// Tab walks exactly the controls each integrated tier draws, from each breakpoint's low edge.
 #[test]
 fn integrated_keyboard_focus_walks_what_each_tier_draws() {
@@ -3075,8 +3154,8 @@ mod kora_artwork {
             );
             assert_eq!(
                 tints(&mut renderer, close_id),
-                vec![Some(theme.text_primary())],
-                "{style:?}: Close rests in the text colour"
+                vec![Some(tokens.ink)],
+                "{style:?}: Close rests in the controls' ink"
             );
             for (pressed, wash, state) in [
                 (false, tokens.hover, "hover"),
@@ -3086,7 +3165,7 @@ mod kora_artwork {
                     render_under(&theme, 1200.0, close.center(), pressed);
                 assert_eq!(
                     tints(&mut renderer, close_id),
-                    vec![Some(theme.feedback_error_primary())],
+                    vec![Some(theme.kora_red())],
                     "{style:?} {state}: Close turns red"
                 );
                 let plates = washes(&mut renderer, wash);

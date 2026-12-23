@@ -6,8 +6,8 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-/// A dbus-daemon of the test's own, with no service directories, so nothing
-/// on the machine can be activated or reached through it.
+/// A dbus-daemon of the test's own, without the machine's service directories, so
+/// nothing there can be activated or reached through it.
 pub struct PrivateBus {
     daemon: Child,
     dir: PathBuf,
@@ -16,6 +16,11 @@ pub struct PrivateBus {
 
 impl PrivateBus {
     pub fn start() -> Option<Self> {
+        Self::with_service(None)
+    }
+
+    /// `service`: a name the bus starts on its own, and the shell line that does it.
+    pub fn with_service(service: Option<(&str, &str)>) -> Option<Self> {
         // Only characters a D-Bus address takes unescaped.
         let thread: String = format!("{:?}", std::thread::current().id())
             .chars()
@@ -24,6 +29,11 @@ impl PrivateBus {
         let dir =
             std::env::temp_dir().join(format!("cosmic-comp-bus-{}-{thread}", std::process::id()));
         std::fs::create_dir_all(&dir).ok()?;
+        let services = service.map_or(String::new(), |(name, line)| {
+            let entry = format!("[D-BUS Service]\nName={name}\nExec=/bin/sh -c \"{line}\"\n");
+            std::fs::write(dir.join("own.service"), entry).unwrap();
+            format!("<servicedir>{}</servicedir>", dir.display())
+        });
         let config = dir.join("bus.conf");
         std::fs::write(
             &config,
@@ -34,6 +44,7 @@ impl PrivateBus {
   <type>session</type>
   <listen>unix:path={}/bus</listen>
   <auth>EXTERNAL</auth>
+  {services}
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
     <allow eavesdrop="true"/>

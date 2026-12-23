@@ -15,6 +15,7 @@ use futures_executor::ThreadPool;
 use tracing::{debug, warn};
 
 use crate::shell::ground::{self, Done, Job, Pixels};
+use crate::shell::last_wallpaper;
 use crate::state::State;
 
 const DEST: &str = "inc.kora.Workspaces1";
@@ -73,6 +74,7 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool, kiosk: b
 
     if !kiosk {
         let _ = OPENS_ON_ONE.set(());
+        recall_early(tx.clone());
         // Once the state exists, before the first answer can be taken in.
         let done = tx.clone();
         handle.insert_idle(move |state| {
@@ -89,6 +91,14 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool, kiosk: b
             Event::Registry(registry) => {
                 debug!(?registry, "workspace registry changed");
                 state.set_workspace_registry(registry);
+            }
+            Event::RegistryStarting => {
+                debug!("waiting for the workspace registry to start");
+                state.common.shell.write().grounds.registry_starting();
+            }
+            Event::RegistryThere => {
+                let mut shell = state.common.shell.write();
+                shell.grounds.registry_there(Instant::now());
             }
             Event::RegistryLeft => {
                 debug!("the workspace registry left");
@@ -115,10 +125,30 @@ pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool, kiosk: b
 #[derive(Debug)]
 enum Event {
     Registry(Registry),
+    /// Nobody has its name yet, and the bus is asked to start it.
+    RegistryStarting,
+    /// It has its name now, and no answer was heard yet.
+    RegistryThere,
     /// Another may answer already, and has been asked for no wallpaper yet.
     RegistryLeft,
     WallpaperChanged(String),
     Ground(Done),
+}
+
+/// Read the last session's wallpapers while the backend starts, which takes longer: the
+/// event loop then begins with them.
+fn recall_early(tx: calloop::channel::Sender<Event>) {
+    let named = std::thread::Builder::new().name("wallpaper".into());
+    let started = named.spawn(move || {
+        let list = last_wallpaper::list();
+        for size in list.map_or_else(Vec::new, |list| last_wallpaper::sizes(&list)) {
+            let last = ground::recall_job(size);
+            let _ = tx.send(Event::Ground(Done::Recalled { size, last }));
+        }
+    });
+    if let Err(err) = started {
+        warn!(?err, "no thread to read the last wallpaper on");
+    }
 }
 
 /// The connection pictures are asked for on: the one the registry is followed on.
@@ -170,6 +200,19 @@ fn work(job: Job, tx: calloop::channel::Sender<Event>) {
                 size,
                 id,
             },
+            Job::Recall { size } => Done::Recalled {
+                last: ground::recall_job(size),
+                size,
+            },
+            Job::Note { turn, realm, files } => {
+                let noted = last_wallpaper::list().map_or(Ok(()), |list| {
+                    last_wallpaper::note(&list, turn, &realm, &files)
+                });
+                if let Err(err) = noted {
+                    debug!(?err, "no word of this wallpaper for the next session");
+                }
+                return;
+            }
         };
         let _ = tx.send(Event::Ground(done));
     });
@@ -262,14 +305,30 @@ fn is_unsupported(err: &zbus::Error) -> bool {
 /// Whether `message` says that the registry lost its name. Asking the next one
 /// anything starts it, so it is never seen to be absent.
 fn is_departure(message: &zbus::Message) -> bool {
-    message.header().member().map(|member| member.as_str()) == Some("NameOwnerChanged")
-        && (message.body().deserialize::<(String, String, String)>())
-            .is_ok_and(|(_, before, _)| !before.is_empty())
+    owners(message).is_some_and(|(before, _)| !before.is_empty())
+}
+
+/// Who had the registry's name and who has it now, if that is what `message` says.
+fn owners(message: &zbus::Message) -> Option<(String, String)> {
+    if message.header().member()?.as_str() != "NameOwnerChanged" {
+        return None;
+    }
+    let (_, before, now) = message.body().deserialize::<(String, _, _)>().ok()?;
+    Some((before, now))
 }
 
 async fn watch(tx: calloop::channel::Sender<Event>) -> zbus::Result<()> {
     let conn = zbus::Connection::session().await?;
     let conn = CONNECTION.get_or_init(|| conn).clone();
+    watch_on(&conn, tx).await
+}
+
+async fn watch_on(
+    conn: &zbus::Connection,
+    tx: calloop::channel::Sender<Event>,
+) -> zbus::Result<()> {
+    use futures_util::future::{Either, select};
+    use futures_util::stream::StreamExt;
 
     // Subscribe before the first read. Watching the name is what stops the
     // start order from mattering — the registry and the compositor come up
@@ -283,7 +342,7 @@ async fn watch(tx: calloop::channel::Sender<Event>) -> zbus::Result<()> {
                 .sender(DEST)?
                 .interface(DEST)?
                 .build(),
-            &conn,
+            conn,
             None,
         )
         .await?,
@@ -297,15 +356,36 @@ async fn watch(tx: calloop::channel::Sender<Event>) -> zbus::Result<()> {
                 // would wake us.
                 .add_arg(DEST)?
                 .build(),
-            &conn,
+            conn,
             None,
         )
         .await?,
     ]);
 
-    let _ = tx.send(Event::Registry(read(&conn).await));
+    let bus = zbus::fdo::DBusProxy::new(conn).await?;
+    if let Ok(false) = bus.name_has_owner(DEST.try_into()?).await {
+        let _ = tx.send(Event::RegistryStarting);
+    }
+    // The first answer may take as long as the registry does to start, and only the
+    // bus says meanwhile that it has.
+    let mut first = std::pin::pin!(read(conn));
+    let mut meanwhile = Vec::new();
+    let registry = loop {
+        match select(first.as_mut(), events.next()).await {
+            Either::Left((registry, _)) => break registry,
+            Either::Right((Some(event), _)) => {
+                let now = event.as_ref().ok().and_then(owners);
+                if now.is_some_and(|(_, now)| !now.is_empty()) {
+                    let _ = tx.send(Event::RegistryThere);
+                }
+                meanwhile.push(event);
+            }
+            Either::Right((None, _)) => break first.await,
+        }
+    };
+    let _ = tx.send(Event::Registry(registry));
+    let mut events = futures_util::stream::iter(meanwhile).chain(events);
 
-    use futures_util::stream::StreamExt;
     // ActiveChanged carries only an id; ListChanged carries accent updates.
     while let Some(event) = events.next().await {
         let Ok(message) = event else { continue };
@@ -319,7 +399,7 @@ async fn watch(tx: calloop::channel::Sender<Event>) -> zbus::Result<()> {
                 Err(_) => continue,
             },
             Some("ActiveChanged" | "ListChanged" | "NameOwnerChanged") => {
-                Event::Registry(read(&conn).await)
+                Event::Registry(read(conn).await)
             }
             _ => continue,
         };
@@ -446,7 +526,9 @@ pub fn cycle(delta: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ask_opening_wallpaper, is_departure, is_unsupported, parse_accent};
+    use super::{Event, Registry, ask_opening_wallpaper, is_departure, is_unsupported};
+    use super::{parse_accent, watch_on};
+    use crate::dbus::private_bus::PrivateBus;
     use std::time::{Duration, Instant};
 
     /// How long it takes to answer.
@@ -478,7 +560,7 @@ mod tests {
 
     #[test]
     fn a_session_opens_on_its_wallpaper_or_goes_on_without_a_late_registry() {
-        let Some(bus) = crate::dbus::private_bus::PrivateBus::start() else {
+        let Some(bus) = PrivateBus::start() else {
             eprintln!("no dbus-daemon; skipping");
             return;
         };
@@ -515,6 +597,69 @@ mod tests {
         assert!(picture.is_none() && took >= Duration::from_millis(100));
         assert!(took < Duration::from_secs(4), "{took:?}");
         assert!(ask((8, 4), Duration::ZERO).0.is_none());
+    }
+
+    /// The next thing `watch_on` says, or nothing for this long.
+    fn heard(events: &calloop::channel::Channel<Event>, wait: Duration) -> Option<Event> {
+        let until = Instant::now() + wait;
+        loop {
+            match events.try_recv() {
+                Ok(event) => return Some(event),
+                Err(_) if Instant::now() >= until => return None,
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    #[test]
+    fn a_registry_that_is_starting_is_told_from_one_that_will_not_come() {
+        let long = Duration::from_secs(20);
+        let watched = |service| {
+            let bus = PrivateBus::with_service(service)?;
+            let conn = zbus::block_on(bus.connect());
+            let (tx, events) = calloop::channel::channel();
+            std::thread::spawn(move || zbus::block_on(watch_on(&conn, tx)));
+            assert!(matches!(
+                heard(&events, long),
+                Some(Event::RegistryStarting)
+            ));
+            Some((bus, events))
+        };
+        // Nothing starts it, or what does fails: the bus says so at once.
+        for service in [None, Some((super::DEST, "exit 1"))] {
+            let Some((_bus, events)) = watched(service) else {
+                eprintln!("no dbus-daemon; skipping");
+                return;
+            };
+            let absent = heard(&events, long);
+            assert!(matches!(absent, Some(Event::Registry(Registry::Absent))));
+        }
+
+        // Its name first, and an answer when it has one.
+        let starting = || watched(Some((super::DEST, "sleep 20"))).unwrap();
+        let (bus, events) = starting();
+        assert!(heard(&events, Duration::from_millis(300)).is_none());
+        let silent = zbus::block_on(bus.connect());
+        zbus::block_on(silent.request_name(super::DEST)).unwrap();
+        assert!(matches!(heard(&events, long), Some(Event::RegistryThere)));
+        assert!(heard(&events, Duration::from_millis(300)).is_none());
+
+        let (bus, events) = starting();
+        let registry = zbus::block_on(bus.connect());
+        zbus::block_on(async {
+            let desk = Desk(Duration::ZERO);
+            let server = registry.object_server();
+            server.at(super::PATH, desk).await.unwrap();
+            registry.request_name(super::DEST).await.unwrap();
+        });
+        let mut answer = heard(&events, long);
+        if matches!(answer, Some(Event::RegistryThere)) {
+            answer = heard(&events, long);
+        }
+        let Some(Event::Registry(Registry::Present { active, .. })) = answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(active.unwrap().id, "home");
     }
 
     #[test]
