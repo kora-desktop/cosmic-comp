@@ -2,10 +2,11 @@
 # What is typed while the session is locked reaches the lock screen and nothing else, whatever
 # was open or held when it locked, and the window that had the keyboard has it again after.
 # Runs CC_BIN in tools/headless, one session per case: check.sh [CASE...]
-# Inside a Kora workspace CC_BUS_SERVICE must start a stand-in registry, or no window shows.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 hl=$here/../headless/headless.sh
+# shellcheck source=tools/headless/in-workspace.sh
+. "$here/../headless/in-workspace.sh"
 root=${CC_STATE:-$(mktemp -d "${TMPDIR:-/tmp}/lock-check.XXXXXX")}
 export CC_SIZE=1280x800 CC_POINTER=640,780
 cargo build --quiet --manifest-path "$here/Cargo.toml" || exit 1
@@ -39,7 +40,8 @@ setup_header() { "$hl" key super+F10; }
 setup_commands() { "$hl" key super+k; sleep 0.6; }
 setup_window_menu() { "$hl" click $header 3; sleep 0.4; }
 setup_move() { "$hl" drag $header 700 300 8 --hold; }
-setup_resize() { "$hl" drag 964 400 1040 400 8 --hold; saw "$window" resizing || bad "no resize"; }
+# A window still opening takes no resize, and a busy machine draws the opening slowly.
+setup_resize() { sleep 2; "$hl" drag 964 400 1040 400 8 --hold; saw "$window" resizing || bad "no resize"; }
 setup_overview() { overview; sleep 0.6; }
 setup_popup() { "$hl" click 640 400; saw "$window" "popup up" || bad "no popup"; }
 setup_drag() { "$hl" drag 640 400 700 450 8 --hold; saw "$window" "drag up" || bad "no drag"; }
