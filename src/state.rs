@@ -1267,7 +1267,7 @@ impl State {
         match registry {
             Registry::Absent => {
                 shell.set_workspace_registry_present(false);
-                shell.grounds.registry_left();
+                shell.grounds.registry_absent();
                 shell.set_active_workspace(None);
                 shell.set_active_workspace_name(None);
                 shell.set_active_workspace_icon(None);

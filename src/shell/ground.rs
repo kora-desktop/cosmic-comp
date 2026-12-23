@@ -37,6 +37,8 @@ pub const CROSSFADE: Duration = Duration::from_millis(350);
 pub const SWITCH_WAIT: Duration = Duration::from_millis(120);
 /// The longest a new session stays behind the last one's frame for its picture.
 pub const REVEAL_WAIT: Duration = Duration::from_secs(8);
+/// How much of that a registry that says nothing at all gets.
+const REGISTRY_WAIT: Duration = Duration::from_secs(2);
 /// The longest a screen keeps its last frame while the wallpaper that was on it
 /// is read back.
 const READ_BACK: Duration = Duration::from_millis(500);
@@ -285,8 +287,12 @@ enum Asked {
 #[derive(Default)]
 pub struct Grounds {
     jobs: Option<Box<dyn Fn(Job) + Send + Sync>>,
+    /// Since when `jobs` can be done.
+    following: Option<Instant>,
     /// The registry's workspaces; `None` until it answers.
     known: Option<Vec<String>>,
+    /// There is no registry, nor could one be started.
+    absent: bool,
     /// How many times each one's wallpaper changed.
     epochs: HashMap<String, u64>,
     /// How many registries came before this one: an answer from one of those
@@ -338,10 +344,15 @@ impl Grounds {
     /// A session with workspaces: `jobs` does what the event loop must not.
     pub fn follow(&mut self, jobs: impl Fn(Job) + Send + Sync + 'static) {
         self.jobs = Some(Box::new(jobs));
+        self.following = Some(Instant::now());
     }
 
     /// The registry answered with these workspaces.
     pub fn set_known(&mut self, known: Vec<String>) {
+        // What was asked for while there was none came back refused.
+        if std::mem::take(&mut self.absent) {
+            self.registry_left();
+        }
         self.known = Some(known);
     }
 
@@ -351,6 +362,12 @@ impl Grounds {
         self.asked.clear();
         self.registries += 1;
         self.unsupported = false;
+    }
+
+    /// There is no registry to wait for.
+    pub fn registry_absent(&mut self) {
+        self.registry_left();
+        self.absent = true;
     }
 
     /// Drop everything: with an older registry nothing stands in for anything.
@@ -674,14 +691,17 @@ impl Grounds {
 
     /// Whether `realm`'s picture may still come. Before the registry answers
     /// nobody knows whose it will be.
-    pub fn may_come(&self, realm: &str, size: Pixels) -> bool {
-        if self.jobs.is_none() || self.unsupported {
+    pub fn may_come(&self, realm: &str, size: Pixels, now: Instant) -> bool {
+        let Some(following) = self.following.filter(|_| !self.unsupported && !self.absent) else {
             return false;
+        };
+        match &self.known {
+            Some(known) => {
+                known.iter().any(|id| id == realm)
+                    && self.asked.get(&(realm.to_string(), size)) != Some(&Asked::Refused)
+            }
+            None => now.saturating_duration_since(following) < REGISTRY_WAIT,
         }
-        self.known.as_ref().is_none_or(|known| {
-            known.iter().any(|id| id == realm)
-                && self.asked.get(&(realm.to_string(), size)) != Some(&Asked::Refused)
-        })
     }
 
     /// Whether a picture is on its way in over another.
@@ -948,7 +968,7 @@ mod tests {
         let output = output("a");
         let now = Instant::now();
         assert!(
-            grounds.may_come("home", (8, 4)),
+            grounds.may_come("home", (8, 4), now),
             "nobody has said whose yet"
         );
         grounds.set_known(vec!["work".into(), "home".into()]);
@@ -1003,7 +1023,7 @@ mod tests {
         let view = grounds.view(&new[0], "new", now);
         assert_eq!(view.behind, Some(Some("home".into())));
         assert!(!grounds.stands(&output, "new"));
-        assert!(grounds.may_come("new", (8, 4)));
+        assert!(grounds.may_come("new", (8, 4), now));
     }
 
     #[test]
@@ -1071,7 +1091,7 @@ mod tests {
             epoch,
             picture,
         });
-        assert!(!grounds.may_come("home", (8, 4)));
+        assert!(!grounds.may_come("home", (8, 4), Instant::now()));
         grounds.tend(&bare, false, Instant::now());
         assert!(asked.try_recv().is_err(), "not asked over and over");
         // A new registry may know better.
@@ -1130,6 +1150,55 @@ mod tests {
     }
 
     #[test]
+    fn a_session_does_not_wait_for_a_registry_that_is_absent_or_silent() {
+        let mut grounds = Grounds::default();
+        let _asked = jobs(&mut grounds);
+        let now = Instant::now();
+        assert!(grounds.may_come("home", (8, 4), now));
+        assert!(!grounds.may_come("home", (8, 4), now + REGISTRY_WAIT));
+        grounds.registry_absent();
+        assert!(!grounds.may_come("home", (8, 4), now));
+        // Late is not never: its pictures are waited for from then on.
+        grounds.set_known(vec!["home".into()]);
+        assert!(grounds.may_come("home", (8, 4), now + REGISTRY_WAIT));
+    }
+
+    #[test]
+    fn a_registry_that_comes_back_is_asked_for_what_was_refused_without_it() {
+        let mut grounds = Grounds::default();
+        let asked = jobs(&mut grounds);
+        let output = output("a");
+        let now = Instant::now();
+        let bare = [screen(&output, "home", false)];
+        grounds.set_known(vec!["home".into()]);
+        grounds.registry_absent();
+        grounds.tend(&bare, false, now);
+        let Job::Ask {
+            realm, size, epoch, ..
+        } = asked.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        let refused = |epoch| Done::Asked {
+            realm: realm.clone(),
+            size,
+            epoch,
+            picture: None,
+        };
+        grounds.done(refused(epoch));
+        grounds.set_known(vec!["home".into()]);
+        // One more of those, late.
+        grounds.done(refused(epoch));
+        grounds.tend(&bare, false, now);
+        answer(&mut grounds, asked.try_recv().unwrap());
+        // It says so with every switch: that is no reason to ask again.
+        grounds.set_known(vec!["home".into()]);
+        grounds.tend(&bare, false, now);
+        assert!(asked.try_recv().is_err());
+        assert!(grounds.stands(&output, "home"));
+    }
+
+    #[test]
     fn with_a_registry_that_has_no_pictures_a_switch_is_as_it_was() {
         let mut grounds = Grounds::default();
         let asked = jobs(&mut grounds);
@@ -1156,7 +1225,7 @@ mod tests {
         let home = [screen(&output, "home", false)];
         assert!(grounds.tend(&home, true, now).is_empty());
         assert_eq!(grounds.view(&home[0], "home", now), View::default());
-        assert!(!grounds.may_come("home", (8, 4)));
+        assert!(!grounds.may_come("home", (8, 4), now));
         assert!(asked.try_recv().is_err());
 
         // A newer one that takes its place is asked.
@@ -1168,7 +1237,7 @@ mod tests {
     #[test]
     fn a_session_without_workspaces_waits_for_nothing() {
         let mut grounds = Grounds::default();
-        assert!(!grounds.may_come("default", (8, 4)));
+        assert!(!grounds.may_come("default", (8, 4), Instant::now()));
         let output = output("a");
         grounds.leave(&output, "default", true);
         assert!(

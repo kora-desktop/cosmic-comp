@@ -9986,7 +9986,7 @@ impl Shell {
         let screen = self.screen(output, realm);
         !screen.own
             && !self.grounds.stands(output, realm)
-            && self.grounds.may_come(realm, screen.size)
+            && self.grounds.may_come(realm, screen.size, Instant::now())
     }
 
     /// Per-bucket counts of what `layer_fade_in_active` is waiting on. Diagnostic
