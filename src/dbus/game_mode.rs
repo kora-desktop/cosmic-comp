@@ -3111,6 +3111,7 @@ impl State {
                 game_surface: Some(game),
                 output: Some(output),
                 home_workspace,
+                came_from: shell.game_mode.came_from,
                 pending_app_id: None,
                 overlay_asserted: prev_overlay_asserted,
                 overlay_blocking: prev_overlay_blocking,
@@ -3201,6 +3202,10 @@ impl State {
             return;
         }
 
+        // Read before the game's window leaves its desktop.
+        let game_shown = (shell.game_mode.output.as_ref())
+            .is_some_and(|output| shell.game_session_shown(&shell.game_mode, output));
+
         // Quick access belongs to the session, so it closes with it.
         for window in &session_quick_access(&shell) {
             window.close();
@@ -3220,25 +3225,21 @@ impl State {
             let _ = shell.unfullscreen_request(game, &loop_handle);
         }
 
-        // Slide back to the desktop workspace game mode was entered from. That
-        // workspace may have been auto-reaped once the app moved off it and it
-        // emptied, so fall back to the first workspace on the game's output —
-        // exit must never strand us on the game-mode workspace.
-        let target = game_mode
-            .home_workspace
-            .and_then(|home| {
-                shell
-                    .workspaces()
-                    .space_for_handle(&home)
-                    .map(|w| w.output().clone())
-                    .and_then(|output| {
-                        shell
-                            .workspaces()
-                            .idx_for_handle(&output, &home)
-                            .map(|idx| (output, idx))
-                    })
-            })
-            .or_else(|| game_mode.output.clone().map(|output| (output, 0)));
+        // Exit must never strand anyone on the game's desktop, which goes with the game.
+        let target = game_mode.output.clone().and_then(|output| {
+            let desktops: Vec<_> = shell
+                .workspaces()
+                .spaces_for_output(&output)
+                .map(|desktop| (desktop.handle, desktop.is_empty()))
+                .collect();
+            let idx = crate::shell::desktop_after_game(
+                game_shown,
+                &desktops,
+                game_mode.home_workspace,
+                game_mode.came_from,
+            )?;
+            Some((output, idx))
+        });
         if let Some((output, idx)) = target {
             let dbg_target_output = output.name();
             let _ = shell.activate(
@@ -3258,6 +3259,8 @@ impl State {
                 target_idx = idx,
                 "exited game mode: returned to desktop/launcher workspace"
             );
+        } else if !game_shown {
+            info!(target: GAMING_TARGET, game_app_id = ?dbg_game_app_id, "exited game mode: its screen already shows another desktop");
         } else {
             drop(shell);
             warn!(

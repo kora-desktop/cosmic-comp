@@ -15,6 +15,7 @@ use smithay::{
     output::Output,
     reexports::wayland_server::{Resource, backend::ClientId, protocol::wl_surface::WlSurface},
     utils::{Point, Rectangle},
+    wayland::compositor::with_states,
     wayland::shell::wlr_layer::Layer,
     wayland::xdg_activation::{
         XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
@@ -82,6 +83,15 @@ impl State {
         })
     }
 
+    fn is_shell_surface(&self, surface: &WlSurface) -> bool {
+        let shell = self.common.shell.read();
+        shell.outputs().any(|output| {
+            layer_map_for_output(output)
+                .layer_for_surface(surface, WindowSurfaceType::ALL)
+                .is_some()
+        })
+    }
+
     /// The pointer, when it is on the shell surface (a panel, the launcher) asking for a launch:
     /// the icon the person clicked, for the new window to grow out of.
     fn launch_point(&self, surface: &WlSurface) -> Option<Point<i32, Global>> {
@@ -101,12 +111,35 @@ impl State {
 #[derive(Debug, Clone, Copy)]
 struct LaunchPoint(Point<i32, Global>);
 
+/// A token the desktop's own surface, such as a panel, asked for.
+#[derive(Debug, Clone, Copy)]
+struct FromShell;
+
+/// Kept on a window's surface: it was asked for from the desktop's own surfaces.
+#[derive(Debug)]
+struct AskedFromShell;
+
+/// Whether the person asked for this window from the desktop, rather than it starting by itself
+/// or another app starting it.
+pub fn asked_from_shell(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        states.data_map.get::<AskedFromShell>().is_some()
+    })
+}
+
 impl XdgActivationHandler for State {
     fn activation_state(&mut self) -> &mut XdgActivationState {
         &mut self.common.xdg_activation_state
     }
 
     fn token_created(&mut self, token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        if data
+            .surface
+            .as_ref()
+            .is_some_and(|surface| self.is_shell_surface(surface))
+        {
+            data.user_data.insert_if_missing(|| FromShell);
+        }
         if let Some(from) = data.surface.as_ref().and_then(|s| self.desktop_widget(s)) {
             data.user_data.insert_if_missing(move || SummonFrom(from));
         } else if let Some(point) = data.surface.as_ref().and_then(|s| self.launch_point(s)) {
@@ -219,6 +252,13 @@ impl XdgActivationHandler for State {
         let Some(context) = token_data.user_data.get::<ActivationContext>() else {
             return;
         };
+        if token_data.user_data.get::<FromShell>().is_some() {
+            with_states(&surface, |states| {
+                states
+                    .data_map
+                    .insert_if_missing_threadsafe(|| AskedFromShell);
+            });
+        }
         if let Some(SummonFrom(from)) = token_data.user_data.get::<SummonFrom>().copied() {
             summon::remember(&surface, from);
             self.common.shell.write().summon_if_just_mapped(&surface);
