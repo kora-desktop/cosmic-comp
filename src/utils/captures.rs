@@ -259,7 +259,8 @@ pub fn finish_partial(path: &Path) -> std::io::Result<PathBuf> {
     Ok(to)
 }
 
-/// `path`, or `name (n).ext` beside it, whichever is not taken.
+/// `path`, or `name (n).ext` beside it, whichever is not taken. A link that leads
+/// nowhere takes its name too: a file written there would land where it points.
 fn free_name(dir: &Path, path: &Path) -> std::io::Result<PathBuf> {
     let name = path
         .file_name()
@@ -272,7 +273,7 @@ fn free_name(dir: &Path, path: &Path) -> std::io::Result<PathBuf> {
     };
     std::iter::once(dir.join(&name))
         .chain((2..100).map(|n| dir.join(format!("{stem} ({n}){ext}"))))
-        .find(|p| !p.exists())
+        .find(|p| p.symlink_metadata().is_err())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free name"))
 }
 
@@ -285,7 +286,10 @@ pub fn file_into(path: &Path, dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let to = free_name(dir, path)?;
     if std::fs::rename(path, &to).is_err() {
-        std::fs::copy(path, &to)?;
+        let mut made = std::fs::File::open(path)?;
+        let mut kept = std::fs::File::create_new(&to)?;
+        std::io::copy(&mut made, &mut kept)?;
+        kept.set_permissions(made.metadata()?.permissions())?;
         std::fs::remove_file(path)?;
     }
     Ok(to)
@@ -445,6 +449,22 @@ mod tests {
             to,
             "saved files stay put"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_keeps_its_name() {
+        let dir =
+            std::env::temp_dir().join(format!("cosmic-comp-file-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Captures")).unwrap();
+        std::fs::write(dir.join("Shot.png"), b"new").unwrap();
+        let link = dir.join("Captures/Shot.png");
+        std::os::unix::fs::symlink(dir.join("elsewhere.png"), &link).unwrap();
+        let to = file_into(&dir.join("Shot.png"), &dir.join("Captures")).unwrap();
+        assert_eq!(to, dir.join("Captures/Shot (2).png"));
+        assert!(link.is_symlink());
+        assert!(!dir.join("elsewhere.png").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
