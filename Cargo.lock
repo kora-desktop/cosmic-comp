@@ -3853,7 +3853,7 @@ dependencies = [
 [[package]]
 name = "kora-stt-client"
 version = "1.1.0"
-source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=e272c61f9633e83d7e3ea08e5dc4da3e365376ad#e272c61f9633e83d7e3ea08e5dc4da3e365376ad"
+source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=a941eca208d2518ba78fb33dd7bbe45c44bcc570#a941eca208d2518ba78fb33dd7bbe45c44bcc570"
 dependencies = [
  "futures-util",
  "zbus",

@@ -107,7 +107,7 @@ zbus = "5.14.0"
 # Kora's D-Bus contracts, from the client crates in kora-sdk (MIT).
 kora-capture-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
 kora-notifications-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
-kora-stt-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "e272c61f9633e83d7e3ea08e5dc4da3e365376ad" }
+kora-stt-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a941eca208d2518ba78fb33dd7bbe45c44bcc570" }
 kora-game-mode-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
 kora-workspaces-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
 kora-window-places-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
