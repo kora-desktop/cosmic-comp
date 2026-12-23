@@ -1038,7 +1038,7 @@ impl<P: Program + Send + 'static> IcedElement<P> {
 
     pub fn queue_message(&self, msg: P::Message) {
         // In iced 0.15, we process messages immediately by calling program.update
-        // and scheduling any resulting tasks. We need to trigger a UI rebuild.
+        // and scheduling any resulting tasks. The next frame rebuilds the UI.
         let mut internal = self.lock();
         let internal = &mut *internal; // Allow split-borrowing of fields
         let task = internal.program.update(
@@ -1047,6 +1047,10 @@ impl<P: Program + Send + 'static> IcedElement<P> {
             internal.last_seat.lock().unwrap().as_ref(),
         );
         internal.schedule_task(task);
+        internal.needs_redraw = true;
+        for output in &internal.outputs {
+            request_redraw(output);
+        }
     }
 
     /// Queue a widget operation (a focus request, say) for the next build,

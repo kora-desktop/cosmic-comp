@@ -1313,3 +1313,18 @@ fn a_panic_while_updating_skips_the_frame_and_keeps_the_element() {
         "the next frame draws"
     );
 }
+
+/// The magnifier's bar kept saying 100% after a zoom until the pointer crossed it.
+#[test]
+fn a_queued_message_is_drawn_without_other_input() {
+    let event_loop = calloop::EventLoop::<crate::state::State>::try_new().unwrap();
+    let iced = IcedElement::new(
+        Header { visible: true },
+        (400, 40),
+        event_loop.handle(),
+        theme(),
+    );
+    iced.lock().needs_redraw = false;
+    iced.queue_message(());
+    assert!(iced.lock().needs_redraw);
+}
