@@ -13,8 +13,11 @@
 //!
 //! `game-desktop-check windowed`: ends game mode, which makes its game an ordinary window again.
 //!
-//! `game-desktop-check prompt NAME`: an overlay that holds the keyboard, as a menu or a password
-//! prompt does, until a file `$XDG_RUNTIME_DIR/quit-NAME` is there. Prints `keyboard enter|leave`.
+//! `game-desktop-check prompt NAME [panel]`: an overlay that holds the keyboard, as a menu or a
+//! password prompt does, until a file `$XDG_RUNTIME_DIR/quit-NAME` is there. Prints `keyboard
+//! enter|leave`. As a `panel` it has the keyboard on demand.
+//!
+//! `game-desktop-check show-desktop`: sets the windows aside, as the taskbar does.
 //!
 //! `game-desktop-check sticky APP_ID`: keeps the window on every desktop.
 //!
@@ -45,6 +48,10 @@ use std::{
     io::Write,
     os::fd::AsFd,
     process::{Command, exit},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -76,7 +83,10 @@ use wayland_protocols::{
         shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
     },
 };
-use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1,
+    zwlr_layer_surface_v1::{self, KeyboardInteractivity},
+};
 use x11rb::{
     connection::Connection as _,
     protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass},
@@ -124,7 +134,9 @@ fn main() {
         ["activate", app_id] => Client::new().activate(app_id),
         ["switcher", app_id] => Client::new().switcher(app_id),
         ["close", app_id] => Client::new().close(app_id),
-        ["prompt", name] => Client::new().prompt(name),
+        ["prompt", name, how @ ..] => Client::new().prompt(name, how),
+        ["show-desktop"] => show_desktop(),
+        ["windowed"] => windowed(),
         ["sticky", app_id] => Client::new().sticky(app_id),
         ["open", app_id] => Client::new().open(app_id),
         ["launcher"] => ask_for_launcher(),
@@ -138,7 +150,7 @@ fn main() {
         ["count", file, colour] => count(file, colour),
         _ => {
             eprintln!(
-                "usage: game-desktop-check play | window | activate | switcher | prompt | sticky | close | open | launcher | last-game | running-games | show-game | windowed | asker | bar | together | count"
+                "usage: game-desktop-check play | window | activate | switcher | prompt | show-desktop | sticky | close | open | launcher | last-game | running-games | show-game | windowed | asker | bar | together | count"
             );
             exit(2);
         }
@@ -154,6 +166,14 @@ fn game_mode() -> zbus::blocking::Proxy<'static> {
         "inc.kora.GameMode",
     )
     .expect("game mode")
+}
+
+fn show_desktop() {
+    let bus = zbus::blocking::Connection::session().expect("the private bus");
+    let (name, path) = ("inc.kora.Overview1", "/inc/kora/Overview1");
+    bus.call_method(Some(name), path, Some(name), "ShowDesktop", &(true,))
+        .expect("show the desktop");
+    say("desktop");
 }
 
 fn windowed() {
@@ -229,9 +249,22 @@ fn asker(how: &str) {
         say("asker gone");
         exit(0);
     });
+    let last = Arc::new(AtomicU32::new(0));
+    std::thread::spawn({
+        let (proxy, last) = (proxy.clone(), last.clone());
+        move || loop {
+            std::thread::sleep(Duration::from_millis(50));
+            if std::fs::remove_file(runtime_file("asker-over")).is_ok() {
+                proxy
+                    .call_method("AnswerAppClose", &(last.load(Ordering::Relaxed), false))
+                    .expect("answer");
+            }
+        }
+    });
     for signal in requests {
         let (request, _workspace, app_id, process): (u32, String, u32, u32) =
             signal.body().deserialize().expect("request");
+        last.store(request, Ordering::Relaxed);
         say(&format!("asked about {app_id}"));
         say(&format!("asked about process {process}"));
         if how != "silent" {
@@ -726,6 +759,7 @@ impl Client {
     fn overlay(
         &mut self,
         name: &str,
+        keyboard: KeyboardInteractivity,
     ) -> (
         wl_surface::WlSurface,
         zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
@@ -742,14 +776,21 @@ impl Client {
             id,
         );
         layer.set_size(400, 120);
-        layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+        layer.set_keyboard_interactivity(keyboard);
         surface.commit();
         (surface, layer)
     }
 
-    fn prompt(mut self, name: &str) {
+    fn prompt(mut self, name: &str, how: &[&str]) {
         self.app.talks = true;
-        let _shown = self.overlay(name);
+        let _shown = self.overlay(
+            name,
+            if how.is_empty() {
+                KeyboardInteractivity::Exclusive
+            } else {
+                KeyboardInteractivity::OnDemand
+            },
+        );
         let quit = runtime_file(&format!("quit-{name}"));
         while std::fs::remove_file(&quit).is_err() {
             self.turn();
@@ -769,7 +810,7 @@ impl Client {
     }
 
     fn switcher(mut self, app_id: &str) {
-        let (surface, layer) = self.overlay("switcher");
+        let (surface, layer) = self.overlay("switcher", KeyboardInteractivity::Exclusive);
         for _ in 0..15 {
             self.turn();
         }

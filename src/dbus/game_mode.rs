@@ -1506,7 +1506,9 @@ impl GameModeInterface {
     }
 
     /// Answer `AppCloseRequested`: with `taken` the launcher asks the person and the window
-    /// stays, else it closes now. A late or unknown answer does nothing.
+    /// stays, else it closes now. A late or unknown answer does nothing. `false` after `true` says
+    /// that the question is over, whatever the person chose: until then the launcher's window is
+    /// also above a game that is kept on every desktop.
     async fn answer_app_close(
         &self,
         request: u32,

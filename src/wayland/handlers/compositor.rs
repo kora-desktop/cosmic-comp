@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{
-    shell::focus::target::KeyboardFocusTarget, shell::grabs::SeatMoveGrabState, state::ClientState,
-    utils::prelude::*, wayland::handlers::data_device::get_dnd_icon,
+    shell::{
+        close_asks::Comes,
+        focus::{FocusTarget, target::KeyboardFocusTarget},
+        grabs::SeatMoveGrabState,
+    },
+    state::ClientState,
+    utils::prelude::*,
+    wayland::handlers::data_device::get_dnd_icon,
 };
 use calloop::Interest;
 use smithay::{
@@ -735,10 +741,16 @@ impl State {
                     self.ensure_embedded_on_parent_output(&window);
 
                     if let Some(target) = res {
-                        let shell = self.common.shell.read();
+                        let mut shell = self.common.shell.write();
                         let seat = shell.seats.last_active().clone();
-                        std::mem::drop(shell);
-                        Shell::set_focus(self, Some(&target), &seat, None, true);
+                        let typing = matches!(asks_about, Some((_, Comes::Marked)))
+                            && shell.field_in_use().is_some();
+                        if typing && let Some(launcher) = FocusTarget::of(&target) {
+                            shell.focus_next(launcher, &seat);
+                        } else {
+                            std::mem::drop(shell);
+                            Shell::set_focus(self, Some(&target), &seat, None, true);
+                        }
                     }
                     if let Some((game, comes)) = asks_about {
                         self.show_launcher_over_apps(window.clone(), &game, comes);
