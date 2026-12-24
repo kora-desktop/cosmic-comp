@@ -478,6 +478,8 @@ fn render_input_order_internal<R: 'static>(
     let has_focused_fullscreen =
         crate::shell::fullscreen_holds_screen(workspace, seat, output, game_owns_screen);
     let has_fullscreen = game_mode_exclusive || (fullscreen.is_some() && !overview_is_open);
+    // The launcher asks about one of the sticky windows, which would hide the question.
+    let sticky_below = shell.asks_over_kept_windows(set, workspace, seat);
 
     let outgoing_on_top = previous
         .as_ref()
@@ -659,7 +661,7 @@ fn render_input_order_internal<R: 'static>(
         // sticky window popups — suppressed under an exclusive game so nothing
         // desktop renders over the fullscreen game (real overlays are
         // override-redirect, handled above).
-        if !game_mode_exclusive {
+        if !game_mode_exclusive && !sticky_below {
             callback(Stage::StickyPopups(&set.sticky_layer))?;
         }
     }
@@ -788,7 +790,9 @@ fn render_input_order_internal<R: 'static>(
         for (surface, location) in shell.pip_shown(output) {
             callback(Stage::PictureInPicture { surface, location })?;
         }
-        callback(Stage::Sticky(&set.sticky_layer))?;
+        if !sticky_below {
+            callback(Stage::Sticky(&set.sticky_layer))?;
+        }
     }
 
     if element_filter != ElementFilter::LayerShellOnly {
@@ -864,6 +868,9 @@ fn render_input_order_internal<R: 'static>(
                     })?;
                 }
             }
+        }
+        if sticky_below && !game_mode_exclusive {
+            callback(Stage::Sticky(&set.sticky_layer))?;
         }
     }
 

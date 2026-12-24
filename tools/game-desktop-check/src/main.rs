@@ -42,6 +42,10 @@ use std::{
     io::Write,
     os::fd::AsFd,
     process::{Command, exit},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -198,9 +202,22 @@ fn asker(how: &str) {
         say("asker gone");
         exit(0);
     });
+    let last = Arc::new(AtomicU32::new(0));
+    std::thread::spawn({
+        let (proxy, last) = (proxy.clone(), last.clone());
+        move || loop {
+            std::thread::sleep(Duration::from_millis(50));
+            if std::fs::remove_file(runtime_file("asker-over")).is_ok() {
+                proxy
+                    .call_method("AnswerAppClose", &(last.load(Ordering::Relaxed), false))
+                    .expect("answer");
+            }
+        }
+    });
     for signal in requests {
         let (request, _workspace, app_id, process): (u32, String, u32, u32) =
             signal.body().deserialize().expect("request");
+        last.store(request, Ordering::Relaxed);
         say(&format!("asked about {app_id}"));
         say(&format!("asked about process {process}"));
         if how != "silent" {

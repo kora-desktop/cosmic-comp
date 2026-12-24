@@ -573,6 +573,36 @@ if wanted close-windowed; then
 	end
 fi
 
+# A game kept on every desktop hides the launcher, but not while that asks about it.
+if wanted close-kept; then
+	begin close-kept
+	start "keyboard enter" window start.app grey
+	start "asker up" asker taken
+	touch "$(cat "$CC_STATE/runtime")/asker-window"
+	saw "$(asker_log)" "keyboard enter" || FAIL "the launcher's window never opens"
+	start "keyboard enter" window windowed.app game
+	start windowed windowed
+	start activated activate windowed.app
+	start sticky sticky windowed.app
+	start activated activate inc.kora.grid
+	shows $blue 345000 || FAIL "the launcher covers a kept window without a question"
+	for over in answered left; do
+		start activated activate windowed.app
+		sleep 0.5
+		"$hl" key super+q
+		shows $red 345000 || FAIL "the game hides the question ($over)"
+		window_open windowed.app || FAIL "the game closed though the launcher asks"
+		if [ "$over" = answered ]; then
+			touch "$(cat "$CC_STATE/runtime")/asker-over"
+		else
+			start activated activate start.app
+			start activated activate inc.kora.grid
+		fi
+		shows $blue 345000 || FAIL "the launcher still covers the game ($over)"
+	done
+	end
+fi
+
 # Close is pressed in a menu on the other screen, which closes: the launcher still comes forward.
 if wanted close-two-screens; then
 	begin close-two-screens CC_OUTPUTS=2

@@ -32,7 +32,9 @@ use tracing::{debug, trace};
 pub use self::order::{Stage, render_input_order};
 use self::target::{KeyboardFocusTarget, WindowGroup};
 
-use super::{SeatExt, grabs::SeatMoveGrabState, layout::floating::FloatingLayout};
+use super::{
+    SeatExt, close_asks::is_launchers, grabs::SeatMoveGrabState, layout::floating::FloatingLayout,
+};
 
 pub(crate) mod letterbox;
 pub(crate) mod order;
@@ -107,6 +109,14 @@ impl FocusTarget {
             KeyboardFocusTarget::Element(mapped) => Some(Self::Window(mapped.clone())),
             KeyboardFocusTarget::Fullscreen(surface) => Some(Self::Fullscreen(surface.clone())),
             _ => None,
+        }
+    }
+
+    /// The window that is in front in it.
+    pub fn window(&self) -> CosmicSurface {
+        match self {
+            FocusTarget::Window(mapped) => mapped.active_window(),
+            FocusTarget::Fullscreen(surface) => surface.clone(),
         }
     }
 
@@ -343,6 +353,8 @@ impl Shell {
         }
         if Some(&target) != focus_stack.last() {
             trace!(?target, "Focusing window.");
+            let from_launcher = (focus_stack.last()).is_some_and(|w| is_launchers(&w.window()));
+            let left_launcher = from_launcher && !is_launchers(&target.window());
             focus_stack.append(target);
             // also remove popup grabs, if we are switching focus
             if let Some(mut popup_grab) = seat
@@ -352,6 +364,9 @@ impl Shell {
                 && !popup_grab.has_ended()
             {
                 popup_grab.ungrab(PopupUngrabStrategy::All);
+            }
+            if left_launcher {
+                self.close_asks.left_questions();
             }
         }
     }

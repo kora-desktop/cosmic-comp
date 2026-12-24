@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 
 use smithay::{
+    input::Seat,
     reexports::{
         calloop::timer::{TimeoutAction, Timer},
         wayland_server::backend::ObjectId,
@@ -16,8 +17,8 @@ use smithay::{
 use tracing::{info, warn};
 
 use super::{
-    CosmicMapped, CosmicSurface, Shell, Workspace, WorkspaceDelta, Workspaces, focus::FocusTarget,
-    seats::SeatExt,
+    CosmicMapped, CosmicSurface, Shell, Workspace, WorkspaceDelta, WorkspaceSet, Workspaces,
+    focus::FocusTarget, seats::SeatExt,
 };
 use crate::{
     dbus::game_mode::{
@@ -75,6 +76,14 @@ struct Coming<W, K> {
     /// The person has worked in a window or started something since.
     moved_on: bool,
     holders: Vec<K>,
+}
+
+/// A game the launcher asks the person about.
+#[derive(Debug)]
+struct Asked<W> {
+    request: u32,
+    asker: String,
+    game: W,
 }
 
 /// How the launcher comes to ask.
@@ -136,6 +145,8 @@ pub struct CloseAsks<W, K> {
     games: Vec<Game<W>>,
     open: Vec<Open<W, K>>,
     coming: Vec<Coming<W, K>>,
+    /// Until the question is over, or the person went to another window from it.
+    asked: Vec<Asked<W>>,
     last_request: u32,
 }
 
@@ -146,6 +157,7 @@ impl<W, K> Default for CloseAsks<W, K> {
             games: Vec::new(),
             open: Vec::new(),
             coming: Vec::new(),
+            asked: Vec::new(),
             last_request: 0,
         }
     }
@@ -169,6 +181,7 @@ impl<W: Clone + PartialEq, K: Clone + PartialEq> CloseAsks<W, K> {
     pub fn drop_asker(&mut self, name: &str) -> Vec<W> {
         self.askers.retain(|asker| asker.name != name);
         self.coming.retain(|coming| coming.asker != name);
+        self.asked.retain(|asked| asked.asker != name);
         (self.open.extract_if(.., |open| open.asker == name))
             .map(|open| open.window)
             .collect()
@@ -255,6 +268,34 @@ impl<W: Clone + PartialEq, K: Clone + PartialEq> CloseAsks<W, K> {
         Some(self.open.remove(at).window)
     }
 
+    /// The answer to `request` was that the person is asked about `game`.
+    fn asks_about(&mut self, name: &str, request: u32, game: W) {
+        self.asked.retain(|asked| asked.game != game);
+        self.asked.push(Asked {
+            request,
+            asker: name.to_owned(),
+            game,
+        });
+    }
+
+    /// The question of `request` is over, answered or not. Whether there was one.
+    fn question_over(&mut self, name: &str, request: u32) -> bool {
+        let asked = self.asked.len();
+        self.asked
+            .retain(|asked| asked.asker != name || asked.request != request);
+        self.asked.len() != asked
+    }
+
+    /// Whether the person is asked about one of the windows for which `is` holds.
+    pub fn asks_about_any(&self, is: impl Fn(&W) -> bool) -> bool {
+        self.asked.iter().any(|asked| is(&asked.game))
+    }
+
+    /// The person went on from the questions, which stay where they are.
+    pub fn left_questions(&mut self) {
+        self.asked.clear();
+    }
+
     /// The window whose request got no answer in time.
     pub fn give_up(&mut self, request: u32) -> Option<W> {
         let at = self.open.iter().position(|o| o.request == request)?;
@@ -266,6 +307,7 @@ impl<W: Clone + PartialEq, K: Clone + PartialEq> CloseAsks<W, K> {
         self.games.retain(|game| keep(&game.window));
         self.open.retain(|open| keep(&open.window));
         self.coming.retain(|coming| keep(&coming.game));
+        self.asked.retain(|asked| keep(&asked.game));
     }
 
     /// `asker` asks about `game` and has no window in `realm` yet, with `front` the window the
@@ -367,6 +409,11 @@ impl From<CosmicMapped> for CloseTarget {
     }
 }
 
+/// Whether `window` is the launcher's main one.
+pub(super) fn is_launchers(window: &CosmicSurface) -> bool {
+    app_id_of(window) == LAUNCHER_APP_ID && launcher_client_of(window).is_some()
+}
+
 fn windows_on(desktop: &Workspace) -> impl Iterator<Item = CosmicSurface> + '_ {
     (desktop.get_fullscreen_surfaces().map(|f| f.surface.clone()))
         .chain(
@@ -430,12 +477,25 @@ impl Shell {
     }
 
     fn launcher_in_realm(&self, realm: &str) -> Option<(CosmicSurface, WorkspaceHandle)> {
-        windows_in(self.realms.get(realm)?).find(|(w, _)| {
-            w.alive()
-                && !w.is_useless()
-                && app_id_of(w) == LAUNCHER_APP_ID
-                && launcher_client_of(w).is_some()
-        })
+        windows_in(self.realms.get(realm)?)
+            .find(|(w, _)| w.alive() && !w.is_useless() && is_launchers(w))
+    }
+
+    /// Whether the launcher in front on `desktop` asks about a window that is kept on every one of
+    /// `desktops`: it is drawn over the kept windows then, which would hide the question.
+    pub fn asks_over_kept_windows(
+        &self,
+        desktops: &WorkspaceSet,
+        desktop: &Workspace,
+        seat: &Seat<State>,
+    ) -> bool {
+        let is_kept = |game: &CosmicSurface| {
+            let mut kept = desktops.sticky_layer.mapped();
+            kept.any(|mapped| mapped.windows().any(|(window, _)| window == *game))
+        };
+        self.close_asks.asks_about_any(is_kept)
+            && (desktop.focus_stack.get(seat).last())
+                .is_some_and(|front| is_launchers(&front.window()))
     }
 
     /// The window the person has in front: the one with the keyboard, else the one that gets it
@@ -448,10 +508,7 @@ impl Shell {
         focused.or_else(|| {
             // Not where the pointer is: a panel there leaves the window in front on its own screen.
             let desktop = self.active_space(&seat.active_window_output())?;
-            Some(match desktop.focus_stack.get(seat).last()? {
-                FocusTarget::Window(mapped) => mapped.active_window(),
-                FocusTarget::Fullscreen(window) => window.clone(),
-            })
+            Some(desktop.focus_stack.get(seat).last()?.window())
         })
     }
 
@@ -551,6 +608,13 @@ impl State {
             (asks.answer(name, request), holders)
         };
         let Some(window) = window.filter(|window| window.alive()) else {
+            let mut shell = self.common.shell.write();
+            if !taken && shell.close_asks.question_over(name, request) {
+                info!(target: GAMING_TARGET, request, "the launcher's question is over");
+                for output in shell.outputs() {
+                    self.backend.schedule_render(output);
+                }
+            }
             return;
         };
         info!(target: GAMING_TARGET, request, taken, "the launcher answered");
@@ -558,6 +622,7 @@ impl State {
             window.close();
             return;
         }
+        (self.common.shell.write().close_asks).asks_about(name, request, window.clone());
         self.show_launcher_asking_about(&window, name, holders);
         self.leave_overview();
     }
@@ -837,6 +902,33 @@ mod tests {
         asks.retain(|window| *window != 1);
         assert_eq!(asks.answer(PLAY, open), None);
         assert_eq!(asks.give_up(open), None);
+    }
+
+    #[test]
+    fn a_question_is_there_until_it_is_over_or_left() {
+        let mut asks = asks();
+        let about = |asks: &Asks, game| asks.asks_about_any(|asked| *asked == game);
+        asks.asks_about(PLAY, 1, 1);
+        assert!(about(&asks, 1) && !about(&asks, 2));
+        assert!(!asks.question_over(PLAY, 2), "another request");
+        assert!(!asks.question_over(":1.9", 1), "somebody else's");
+        assert!(asks.question_over(PLAY, 1));
+        assert!(!about(&asks, 1));
+
+        // Asked once more meanwhile, the first request says nothing about it.
+        asks.asks_about(PLAY, 3, 1);
+        asks.asks_about(PLAY, 4, 1);
+        assert!(!asks.question_over(PLAY, 3));
+        assert!(about(&asks, 1));
+        asks.left_questions();
+        assert!(!about(&asks, 1));
+
+        asks.asks_about(PLAY, 5, 1);
+        asks.retain(|window| *window != 1);
+        assert!(!about(&asks, 1), "its window is gone");
+        asks.asks_about(PLAY, 6, 2);
+        asks.drop_asker(PLAY);
+        assert!(!about(&asks, 2), "the launcher is gone");
     }
 
     #[test]
