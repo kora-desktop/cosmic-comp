@@ -152,7 +152,7 @@ pub(super) fn perform_action(
                 action.launch();
             }
         }
-        Message::Close => surface.close(),
+        Message::Close => state.close_by_person(surface.clone()),
         Message::Minimize => {
             let mut shell = state.common.shell.write();
             shell.minimize_request(surface);

@@ -245,7 +245,10 @@ impl State {
                     return;
                 }
                 if let Some(focus_target) = seat.get_keyboard().unwrap().current_focus() {
-                    self.common.shell.read().close_focused(&focus_target);
+                    let target = self.common.shell.read().close_target(&focus_target);
+                    if let Some(target) = target {
+                        self.close_by_person(target);
+                    }
                 }
             }
 

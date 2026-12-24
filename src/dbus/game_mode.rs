@@ -985,6 +985,20 @@ pub enum GameModeCommand {
     StartRecording(RecordingReply),
     /// Finish every recording running.
     StopRecording(RecordingReply),
+    /// Ask this connection before a game's window closes, or no longer; its `workspace` is the
+    /// authorized caller's.
+    SetCloseAsker {
+        name: String,
+        workspace: Option<String>,
+        on: bool,
+    },
+    AnswerAppClose {
+        name: String,
+        request: u32,
+        taken: bool,
+    },
+    /// The connection asked before a close left the bus.
+    CloseAskerGone(String),
 }
 
 /// Where a recording request is answered; `Err` carries a failure code.
@@ -1216,6 +1230,41 @@ impl GameModeBridge {
         });
     }
 
+    /// `AppCloseRequested`, to the one connection that asked for it.
+    pub fn notify_app_close_requested(&self, ask: crate::shell::close_asks::Ask) {
+        let Some(conn) = self.conn.get().cloned() else {
+            return;
+        };
+        self.spawn(async move {
+            let workspace = ask.workspace.unwrap_or_default();
+            let sent = async {
+                let emitter = SignalEmitter::new(&conn, OBJECT_PATH)?
+                    .set_destination(zbus::names::BusName::try_from(ask.asker)?);
+                GameModeInterface::app_close_requested(
+                    &emitter,
+                    ask.request,
+                    &workspace,
+                    ask.app_id,
+                )
+                .await
+            };
+            if let Err(err) = sent.await {
+                warn!(target: GAMING_TARGET, ?err, "Cannot ask before closing a game");
+            }
+        });
+    }
+
+    /// Tells the event loop once `name` has left the bus.
+    pub fn watch_close_asker(&self, name: String) {
+        let io = self.io.clone();
+        self.spawn(async move {
+            if let Err(err) = super::stream_output::owner_left(&name).await {
+                warn!(target: GAMING_TARGET, %name, ?err, "Cannot follow the launcher's connection");
+            }
+            io.send(GameModeCommand::CloseAskerGone(name));
+        });
+    }
+
     /// `Games` changed.
     pub fn notify_games_changed(&self) {
         let Some(conn) = self.conn.get().cloned() else {
@@ -1324,6 +1373,39 @@ impl GameModeInterface {
     async fn exit_game_mode(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
         let sender = header.sender().map(|name| name.to_string());
         self.io.send_from(GameModeCommand::Exit, sender).await;
+    }
+
+    /// Send this connection `AppCloseRequested` when a person closes a game's window, until it
+    /// says no or leaves the bus. The newest connection of a workspace is asked.
+    async fn set_close_asker(&self, on: bool, #[zbus(header)] header: zbus::message::Header<'_>) {
+        let Some(name) = header.sender().map(|name| name.to_string()) else {
+            return;
+        };
+        let cmd = GameModeCommand::SetCloseAsker {
+            name: name.clone(),
+            workspace: None,
+            on,
+        };
+        self.io.send_from(cmd, Some(name)).await;
+    }
+
+    /// Answer `AppCloseRequested`: with `taken` the launcher asks the person and the window
+    /// stays, else it closes now. A late or unknown answer does nothing.
+    async fn answer_app_close(
+        &self,
+        request: u32,
+        taken: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) {
+        let Some(name) = header.sender().map(|name| name.to_string()) else {
+            return;
+        };
+        let cmd = GameModeCommand::AnswerAppClose {
+            name: name.clone(),
+            request,
+            taken,
+        };
+        self.io.send_from(cmd, Some(name)).await;
     }
 
     /// Leave game mode in one session of `Games`.
@@ -1745,6 +1827,16 @@ impl GameModeInterface {
     /// the session, such as helpers or a crash reporter.
     #[zbus(signal)]
     async fn app_force_quit(emitter: &SignalEmitter<'_>, app_id: u32) -> zbus::Result<()>;
+
+    /// A person closes the window of `app_id`, a game of `workspace` as in `Games`. Sent only to
+    /// the connection that called `SetCloseAsker`; without its answer in 2 s the window closes.
+    #[zbus(signal)]
+    async fn app_close_requested(
+        emitter: &SignalEmitter<'_>,
+        request: u32,
+        workspace: &str,
+        app_id: u32,
+    ) -> zbus::Result<()>;
 }
 
 // ──────────────────────────── lifecycle / wiring ───────────────────────────
@@ -1849,8 +1941,19 @@ impl State {
                 pid,
                 workspace: caller,
                 first,
-                cmd,
+                mut cmd,
             } => {
+                // Asking before a close is no session's.
+                if let GameModeCommand::SetCloseAsker { workspace, .. } = &mut *cmd {
+                    *workspace = caller.clone();
+                }
+                if matches!(
+                    *cmd,
+                    GameModeCommand::SetCloseAsker { .. } | GameModeCommand::AnswerAppClose { .. }
+                ) {
+                    self.handle_game_mode_command(*cmd);
+                    return;
+                }
                 // A game belongs to the workspace it runs in, whoever registers it.
                 let shows = match &*cmd {
                     GameModeCommand::Enter { app_id } => Some(*app_id),
@@ -1903,6 +2006,17 @@ impl State {
                     },
                 );
             }
+            GameModeCommand::SetCloseAsker {
+                name,
+                workspace,
+                on,
+            } => self.set_close_asker(name, workspace, on),
+            GameModeCommand::AnswerAppClose {
+                name,
+                request,
+                taken,
+            } => self.answer_app_close(&name, request, taken),
+            GameModeCommand::CloseAskerGone(name) => self.drop_close_asker(&name),
             GameModeCommand::ExitSession(id) => {
                 self.with_game_session(
                     |shell, _| shell.game_session_by_id(id),
@@ -2103,6 +2217,7 @@ impl State {
         {
             let mut shell = self.common.shell.write();
             shell.game_processes.retain(|process| process.alive());
+            shell.close_asks.retain(|window| window.alive());
             // Any other move of a game's desktop, as to another output by hand.
             shell.follow_game_desktops();
         }
@@ -3117,6 +3232,10 @@ impl State {
                         fullscreen.animate_game_mode_entry(true);
                     }
                 }
+            }
+            if app_id != LAUNCHER_APP_ID {
+                let workspace = shell.game_mode.controller_workspace.clone();
+                shell.close_asks.add_game(game.clone(), workspace, app_id);
             }
             let presentation = shell.game_mode.presentation.clone();
             if entry == Entry::Asked {

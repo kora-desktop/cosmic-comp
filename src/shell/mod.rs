@@ -103,6 +103,7 @@ use crate::{
 };
 
 pub mod auto_hide;
+pub mod close_asks;
 pub mod edge_reveal;
 pub mod element;
 pub mod focus;
@@ -126,6 +127,7 @@ pub mod summon;
 pub mod window_motion;
 mod workspace;
 pub mod zoom;
+use self::close_asks::CloseTarget;
 pub use self::element::{CosmicMapped, CosmicMappedRenderElement, CosmicSurface, X11Key};
 pub use self::seats::*;
 pub use self::workspace::*;
@@ -775,6 +777,8 @@ pub struct Shell {
     pub game_mode: GameMode,
     /// The game sessions not on the focused output (`game_sessions`).
     pub game_sessions: game_sessions::GameSessions,
+    /// Closes a game's launcher is asked about first (`close_asks`).
+    pub close_asks: close_asks::CloseAsks<CosmicSurface>,
     /// Where windows an app closed to reopen come back (`inc.kora.WindowPlaces1`).
     pub expected_places: crate::dbus::window_places::Expected,
     pub game_processes: Vec<std::sync::Arc<crate::dbus::game_mode::RegisteredGameProcess>>,
@@ -4461,6 +4465,7 @@ impl Shell {
                             .flat_map(|m| m.windows().map(|(s, _)| s)),
                     );
                 for surface in leftovers {
+                    self.close_asks.retain(|window| *window != surface);
                     surface.close();
                     toplevel_info.remove_toplevel(&surface);
                     closed += 1;
@@ -4483,6 +4488,7 @@ impl Shell {
                         )
                         .collect::<Vec<_>>();
                     for surface in surfaces {
+                        self.close_asks.retain(|window| *window != surface);
                         surface.close();
                         toplevel_info.remove_toplevel(&surface);
                         closed += 1;
@@ -5228,6 +5234,7 @@ impl Shell {
             zoom_state: None,
             game_mode: GameMode::default(),
             game_sessions: Default::default(),
+            close_asks: Default::default(),
             expected_places: Default::default(),
             game_processes: Vec::new(),
             tearing_allowed: false,
@@ -6339,42 +6346,25 @@ impl Shell {
         }
     }
 
-    /// Close the focused keyboard focus target
-    /// If the target is an embedded window, close the parent instead
-    pub fn close_focused(&self, focus_target: &KeyboardFocusTarget) {
+    /// What Close acts on with this keyboard focus: for an embedded window its parent.
+    pub fn close_target(&self, focus_target: &KeyboardFocusTarget) -> Option<CloseTarget> {
+        use crate::wayland::handlers::surface_embed::get_parent_surface_id;
+        let parent_of = |surface: &CosmicSurface| {
+            let parent = get_parent_surface_id(surface)?;
+            self.element_for_surface_id(&parent).cloned()
+        };
         match focus_target {
-            KeyboardFocusTarget::Group(_group) => {
-                //TODO: decide if we want close actions to apply to groups
-            }
-            KeyboardFocusTarget::Fullscreen(surface) => {
-                // Check if this surface is embedded - if so, close parent
-                if let Some(parent_surface_id) =
-                    crate::wayland::handlers::surface_embed::get_parent_surface_id(surface)
-                {
-                    // Find the parent element and close it
-                    if let Some(parent) = self.element_for_surface_id(&parent_surface_id) {
-                        parent.send_close();
-                        return;
-                    }
-                }
-                surface.close();
-            }
+            //TODO: decide if we want close actions to apply to groups
+            KeyboardFocusTarget::Group(_group) => None,
+            KeyboardFocusTarget::Fullscreen(surface) => Some(
+                parent_of(surface).map_or_else(|| surface.clone().into(), CloseTarget::Element),
+            ),
             x => {
-                if let Some(mapped) = self.focused_element(x) {
-                    // Check if any window in the mapped element is embedded - if so, close parent
-                    for (surface, _) in mapped.windows() {
-                        if let Some(parent_surface_id) =
-                            crate::wayland::handlers::surface_embed::get_parent_surface_id(&surface)
-                        {
-                            // Find the parent element and close it
-                            if let Some(parent) = self.element_for_surface_id(&parent_surface_id) {
-                                parent.send_close();
-                                return;
-                            }
-                        }
-                    }
-                    mapped.send_close();
-                }
+                let mapped = self.focused_element(x)?;
+                let parent = mapped
+                    .windows()
+                    .find_map(|(surface, _)| parent_of(&surface));
+                Some(CloseTarget::Element(parent.unwrap_or(mapped)))
             }
         }
     }

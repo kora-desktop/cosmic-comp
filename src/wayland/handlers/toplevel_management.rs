@@ -166,7 +166,7 @@ impl ToplevelManagementHandler for State {
     }
 
     fn close(&mut self, _dh: &DisplayHandle, window: &<Self as ToplevelInfoHandler>::Window) {
-        window.close();
+        self.close_by_person(window.clone());
     }
 
     fn force_close(

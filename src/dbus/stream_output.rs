@@ -109,7 +109,7 @@ async fn allowed(sender: String) -> bool {
 }
 
 /// Wait until `owner` has left the bus.
-async fn owner_left(owner: &str) -> zbus::Result<()> {
+pub(super) async fn owner_left(owner: &str) -> zbus::Result<()> {
     let conn = zbus::Connection::session().await?;
     let dbus = zbus::fdo::DBusProxy::new(&conn).await?;
     // Subscribed first, so leaving in between is not missed.

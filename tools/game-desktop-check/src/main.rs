@@ -105,13 +105,16 @@ fn main() {
         ["window", app_id, how @ ..] => Client::new().window(app_id, how),
         ["activate", app_id] => Client::new().activate(app_id),
         ["switcher", app_id] => Client::new().switcher(app_id),
+        ["close", app_id] => Client::new().close(app_id),
+        ["open", app_id] => Client::new().open(app_id),
         ["launcher"] => ask_for_launcher(),
+        ["asker", how] => asker(how),
         ["bar"] => Client::new().bar(),
         ["together", a, b] => Client::new().together(a, b),
         ["count", file, colour] => count(file, colour),
         _ => {
             eprintln!(
-                "usage: game-desktop-check play | window | activate | switcher | launcher | bar | together | count"
+                "usage: game-desktop-check play | window | activate | switcher | close | open | launcher | asker | bar | together | count"
             );
             exit(2);
         }
@@ -134,6 +137,36 @@ fn ask_for_launcher() {
         .call_method("EnterGameMode", &(LAUNCHER,))
         .expect("ask for the launcher");
     say("asked for the launcher");
+}
+
+/// Asked before a game's window closes, as its launcher is: `taken`, `refused` or `silent`, until
+/// the check wants it gone.
+fn asker(how: &str) {
+    let proxy = game_mode();
+    let requests = proxy
+        .receive_signal("AppCloseRequested")
+        .expect("AppCloseRequested");
+    proxy
+        .call_method("SetCloseAsker", &(true,))
+        .expect("register");
+    say("asker up");
+    std::thread::spawn(|| {
+        while std::fs::remove_file(runtime_file("asker-leave")).is_err() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        say("asker gone");
+        exit(0);
+    });
+    for signal in requests {
+        let (request, _workspace, app_id): (u32, String, u32) =
+            signal.body().deserialize().expect("request");
+        say(&format!("asked about {app_id}"));
+        if how != "silent" {
+            proxy
+                .call_method("AnswerAppClose", &(request, how == "taken"))
+                .expect("answer");
+        }
+    }
 }
 
 fn play(kind: &str, app_id: u32, cmd: &[&str]) {
@@ -542,6 +575,24 @@ impl Client {
         manager.activate(&handles[self.position(app_id)], &self.seat);
         self.turn();
         say("activated");
+    }
+
+    fn close(mut self, app_id: &str) {
+        let manager: zcosmic_toplevel_manager_v1::ZcosmicToplevelManagerV1 = self
+            .globals
+            .bind(&self.qh, 1..=4, ())
+            .expect("toplevel manager");
+        let handles = self.handles();
+        manager.close(&handles[self.position(app_id)]);
+        self.turn();
+        say("asked to close");
+    }
+
+    /// Whether a window is open.
+    fn open(mut self, app_id: &str) {
+        self.handles();
+        let open = self.app.windows.iter().any(|(_, id)| id == app_id);
+        say(if open { "yes" } else { "no" });
     }
 
     fn bar(mut self) {

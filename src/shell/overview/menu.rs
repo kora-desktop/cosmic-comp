@@ -403,7 +403,10 @@ impl State {
             }
             (Target::Window(i), Entry::Close) => {
                 let mapped = window(i)?;
-                Item::new(fl!("overview-menu-close"), move |_| mapped.send_close())
+                Item::new(
+                    fl!("overview-menu-close"),
+                    on_idle(move |state| state.close_by_person(mapped.close_target())),
+                )
             }
             (Target::Header, Entry::Settings) => Item::new(
                 fl!("overview-menu-settings"),
@@ -442,10 +445,13 @@ impl State {
 /// Asks every window on the desktop to close, as its close button would.
 fn close_all(state: &mut State, handle: WorkspaceHandle) {
     let shell = state.common.shell.read();
-    if let Some(desktop) = shell.workspaces().space_for_handle(&handle) {
-        for (window, _) in shown::windows(desktop) {
-            window.send_close();
-        }
+    let targets: Vec<_> = (shell.workspaces().space_for_handle(&handle).into_iter())
+        .flat_map(|desktop| shown::windows(desktop).into_iter())
+        .map(|(window, _)| window.close_target())
+        .collect();
+    drop(shell);
+    for target in targets {
+        state.close_by_person(target);
     }
 }
 

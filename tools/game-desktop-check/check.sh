@@ -5,7 +5,7 @@
 # An ordinary window does not come to a game's desktop at all: not when the game takes a desktop,
 # and not when it is sent there. A game sent off the screen stays off when the launcher's window
 # closes, until it is asked for. The taskbar comes up at the edge over the launcher, not over the
-# game. Runs CC_BIN in tools/headless; needs Xwayland.
+# game. A game's launcher is asked before the game's window closes. Runs CC_BIN in tools/headless; needs Xwayland.
 #   check.sh [CASE...]   only these cases, named as in the output (default: all)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -121,6 +121,18 @@ edge() {
 	"$hl" move 642 "$1"
 }
 
+asker_log() { grep -lx "asker up" "$CC_STATE"/client-game-desktop-check-*.log | sort | tail -n1; }
+# leave: the launcher's connection goes.
+leave() {
+	touch "$(cat "$CC_STATE/runtime")/asker-leave"
+	saw "$(asker_log)" "asker gone" || FAIL "the asker never left"
+}
+window_open() {
+	"$hl" run "$bin" open "$1" >/dev/null
+	sleep 0.6
+	[ "$(tail -n1 "$(latest)")" = yes ]
+}
+
 for kind in x11 wayland; do
 	# The taskbar comes up at the bottom edge over the fullscreen launcher, with the game off
 	# screen behind it, and not over the game itself.
@@ -148,6 +160,60 @@ for kind in x11 wayland; do
 		hidden $violet || FAIL "the bar comes up over the game that came back"
 		end
 	fi
+
+	# A launcher that registered is asked before the game's window closes, and comes forward to ask
+	# the person when the game is off screen. Without its answer the window closes.
+	if wanted "$kind-close-asks"; then
+		begin "$kind-close-asks"
+		start "keyboard enter" window start.app
+		start "keyboard enter" window inc.kora.grid fullscreen
+		launcher=$log
+		start "game mode" play "$kind" 4242
+		saw "$log" "game mapped" || FAIL "the game never started"
+		shows $green 10000 || FAIL "the game does not fill the screen"
+		start "asker up" asker taken
+		start "asked to close" close game
+		saw "$(asker_log)" "asked about 4242" || FAIL "the launcher is not asked"
+		sleep 3
+		window_open game || FAIL "the game closed though the launcher asks"
+		shows $green 10000 || FAIL "the game left the screen"
+		start activated activate start.app
+		shows $blue 200000 || FAIL "the other window does not show"
+		start "asked to close" close game
+		shows $red 700000 || FAIL "the launcher did not come forward to ask"
+		hidden $green || FAIL "the game came on screen instead of the launcher"
+		[ "$(grep keyboard "$launcher" | tail -n1)" = "keyboard enter" ] ||
+			FAIL "the launcher does not have the keyboard"
+		window_open game || FAIL "the game closed though the launcher asks"
+		if [ "$kind" = x11 ]; then
+			start "asked to close" close dialog
+			sleep 0.5
+			! window_open dialog || FAIL "the game's dialog does not close directly"
+		fi
+		leave
+		start "asker up" asker silent
+		start "asked to close" close game
+		window_open game || FAIL "the game closed without waiting for the launcher"
+		sleep 2
+		! window_open game || FAIL "the game stays though the launcher never answered"
+		end
+	fi
+
+	# A launcher that says no, or left while it was asked, does not hold the game's window.
+	for how in refused gone; do
+		wanted "$kind-close-$how" || continue
+		begin "$kind-close-$how"
+		start "keyboard enter" window start.app grey
+		start "game mode" play "$kind" 4242
+		saw "$log" "game mapped" || FAIL "the game never started"
+		start "asker up" asker "${how/gone/silent}"
+		start "asked to close" close game
+		saw "$(asker_log)" "asked about 4242" || FAIL "the launcher is not asked"
+		[ "$how" = refused ] || leave
+		sleep 0.5
+		! window_open game || FAIL "the game does not close"
+		end
+	done
 
 	# The launcher fills the screen over a window that closes, the game starts, the person goes
 	# back to the launcher, and it closes.
