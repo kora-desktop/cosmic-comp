@@ -51,9 +51,16 @@ arrived() {
 "$hl" run "$bin" window >/dev/null
 window=$(latest)
 saw "$window" "activated true" || { echo "focus-check: the window never activated" >&2; exit 1; }
-# Past the open animation.
-sleep 1
-"$hl" shot "$CC_STATE/before.ppm"
+# Past the open animation: the picture has stayed the same for a second.
+same=0
+for _ in $(seq 60); do
+	"$hl" shot "$CC_STATE/before.ppm"
+	if cmp -s "$CC_STATE/before.ppm" "$CC_STATE/last.ppm"; then same=$((same + 1)); else same=0; fi
+	[ "$same" -lt 5 ] || break
+	cp "$CC_STATE/before.ppm" "$CC_STATE/last.ppm"
+	sleep 0.2
+done
+[ "$same" -ge 5 ] || { echo "focus-check: the window never came to rest" >&2; exit 1; }
 
 "$hl" run "$bin" overlay >/dev/null
 sleep 0.2
