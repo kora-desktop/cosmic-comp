@@ -3999,6 +3999,13 @@ impl Shell {
         self.realms.values().flat_map(|realm| realm.spaces())
     }
 
+    /// Every window with its output, those of workspaces off screen included.
+    pub fn every_window(&self) -> impl Iterator<Item = (CosmicSurface, &Output)> {
+        (self.realms.values().flat_map(|realm| &realm.sets)).flat_map(|(output, set)| {
+            close_asks::windows_of(set).map(move |(window, _)| (window, output))
+        })
+    }
+
     pub fn workspaces(&self) -> &Workspaces {
         self.realms
             .get(&self.active_realm)
