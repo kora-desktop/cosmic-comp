@@ -9,7 +9,7 @@
 //! `game-desktop-check window APP_ID [fullscreen|grey|game]`: a blue window, red when fullscreen, that prints `keyboard
 //! enter|leave`. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
 //! and activates itself, as an app does when the shell starts it again. `quit-APP_ID` closes it.
-//! With `game` its process is a registered game, without game mode.
+//! `rename-APP_ID` gives it another app id, renamed.APP_ID, and an icon by name. With `game` its process is a registered game, without game mode.
 //!
 //! `game-desktop-check prompt NAME`: an overlay that holds the keyboard, as a menu or a password
 //! prompt does, until a file `$XDG_RUNTIME_DIR/quit-NAME` is there. Prints `keyboard enter|leave`.
@@ -66,6 +66,7 @@ use wayland_protocols::{
     xdg::{
         activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1},
         shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+        toplevel_icon::v1::client::{xdg_toplevel_icon_manager_v1, xdg_toplevel_icon_v1},
     },
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
@@ -531,8 +532,21 @@ impl Client {
         surface.commit();
         let ask = runtime_file(&format!("ask-{app_id}"));
         let quit = runtime_file(&format!("quit-{app_id}"));
+        let rename = runtime_file(&format!("rename-{app_id}"));
         loop {
             self.turn();
+            if std::fs::remove_file(&rename).is_ok() {
+                toplevel.set_app_id(format!("renamed.{app_id}"));
+                let icons: xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1 = self
+                    .globals
+                    .bind(&self.qh, 1..=1, ())
+                    .expect("xdg_toplevel_icon_manager_v1");
+                let icon = icons.create_icon(&self.qh, ());
+                icon.set_name(format!("icon.{app_id}"));
+                icons.set_icon(&toplevel, Some(&icon));
+                surface.commit();
+                say("renamed");
+            }
             if std::fs::remove_file(&quit).is_ok() {
                 say("quit");
                 return;
@@ -912,6 +926,8 @@ delegate_noop!(App: xdg_activation_v1::XdgActivationV1);
 delegate_noop!(App: zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(App: layer_auto_hide_manager_v1::LayerAutoHideManagerV1);
 delegate_noop!(App: ignore layer_auto_hide_v1::LayerAutoHideV1);
+delegate_noop!(App: xdg_toplevel_icon_v1::XdgToplevelIconV1);
+delegate_noop!(App: ignore xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1);
 delegate_noop!(App: ignore wl_buffer::WlBuffer);
 delegate_noop!(App: ignore wl_seat::WlSeat);
 delegate_noop!(App: ignore wl_shm::WlShm);

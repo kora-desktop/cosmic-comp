@@ -150,10 +150,8 @@ fn request_redraw_at(output: &Output, at: Instant) {
     crate::frametrace::booking(crate::frametrace::Booking::Booked);
     // Only the main loop arms the timer, and a render thread's booking would
     // otherwise wait for whatever wakes that loop next.
-    if !on_main_thread()
-        && let Some(signal) = LOOP_SIGNAL.get()
-    {
-        signal.wakeup();
+    if !on_main_thread() {
+        wake_loop();
     }
 }
 
@@ -195,6 +193,13 @@ static LOOP_SIGNAL: OnceLock<calloop::LoopSignal> = OnceLock::new();
 /// Lets a render thread wake the event loop when it books a frame.
 pub fn set_loop_signal(signal: calloop::LoopSignal) {
     let _ = LOOP_SIGNAL.set(signal);
+}
+
+/// Has the event loop go round once, so that windows show what another thread found.
+pub fn wake_loop() {
+    if let Some(signal) = LOOP_SIGNAL.get() {
+        signal.wakeup();
+    }
 }
 
 /// The main-loop timer waking for the earliest booked frame, and its deadline.

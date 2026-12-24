@@ -510,6 +510,38 @@ if wanted close-two-screens; then
 	end
 fi
 
+# A disk that does not answer holds up no window: a file of the icon theme, or a desktop entry, is a
+# pipe that nobody writes to. A window that is there takes another app id and icon meanwhile. Once
+# the disk answers, the icon comes to the window's header.
+for slow in icons applications; do
+	if wanted "slow-$slow"; then
+		data=$CC_STATE/slow-$slow
+		theme=$data/icons/hicolor
+		mkdir -p "$theme/scalable/apps" "$data/applications"
+		echo '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><path fill="#ff00ff" d="M0 0h9v9H0z"/></svg>' \
+			>"$theme/scalable/apps/$app.svg"
+		printf '%s\n' '[Icon Theme]' Name=Hicolor Directories=scalable/apps '[scalable/apps]' \
+			Size=48 MinSize=8 MaxSize=512 Type=Scalable >"$theme/index.theme"
+		echo '[Desktop Entry]' >"$data/applications/slow.desktop"
+		file=$theme/index.theme
+		[ "$slow" = icons ] || file=$data/applications/slow.desktop
+		mv "$file" "$data/file"
+		mkfifo "$file"
+		begin "slow-$slow" CC_DATA_DIRS="$data"
+		start "keyboard enter" window start.app
+		touch "$(cat "$CC_STATE/runtime")/rename-start.app"
+		saw "$log" renamed || FAIL "the window never took its other name"
+		start "keyboard enter" window "$app"
+		shows $blue 200000 || FAIL "the next window does not show"
+		[ "$(pixels ff00ff)" = 0 ] || FAIL "the icon is there although the disk does not answer"
+		mv "$file" "$data/pipe"
+		mv "$data/file" "$file"
+		timeout 5 sh -c ': >"$1"' sh "$data/pipe" || FAIL "nothing waits for the disk"
+		shows ff00ff 100 || FAIL "the icon never comes"
+		end
+	fi
+done
+
 # Without game mode, a plain fullscreen window.
 if wanted fullscreen; then
 	begin fullscreen
