@@ -576,6 +576,8 @@ done
 if wanted close-windowed; then
 	begin close-windowed
 	start "asker up" asker taken
+	touch "$(cat "$CC_STATE/runtime")/asker-window"
+	saw "$(asker_log)" "keyboard enter" || FAIL "the launcher's window never opens"
 	start "keyboard enter" window windowed.app game
 	"$hl" key super+q
 	asked 1 || FAIL "the launcher is not asked"
@@ -586,8 +588,9 @@ if wanted close-windowed; then
 	"$hl" key super+q
 	asked 2 || FAIL "the launcher is not asked about a game kept on every desktop"
 	window_open windowed.app || FAIL "the game closed though the launcher asks"
-	touch "$(cat "$CC_STATE/runtime")/asker-window"
-	saw "$(asker_log)" "keyboard enter" || FAIL "the launcher does not come forward over a game it cannot draw over"
+	sleep 1
+	[ "$(grep -x "keyboard .*" "$(asker_log)" | tail -n1)" = "keyboard enter" ] ||
+		FAIL "the launcher does not come forward over a game it cannot draw over"
 	end
 fi
 
