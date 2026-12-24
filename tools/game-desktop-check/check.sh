@@ -3,7 +3,8 @@
 # fullscreen game: asked for as a taskbar does, with an activation token, and from a window
 # switcher, with an X11 and a Wayland game. The game keeps its desktop, its dialog and its size.
 # An ordinary window does not come to a game's desktop at all: not when the game takes a desktop,
-# and not when it is sent there. Runs CC_BIN in tools/headless; needs Xwayland.
+# and not when it is sent there. A game sent off the screen stays off when the launcher's window
+# closes, until it is asked for. Runs CC_BIN in tools/headless; needs Xwayland.
 #   check.sh [CASE...]   only these cases, named as in the output (default: all)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -97,7 +98,55 @@ back_to_game() {
 	hidden $blue || FAIL "the window shows over the game"
 }
 
+# quit APP_ID LOG: closes the window with that log.
+quit() {
+	touch "$(cat "$CC_STATE/runtime")/quit-$1"
+	saw "$2" quit || FAIL "$1 never closed"
+}
+# game_off: the game is off the screen without its launcher bringing it back, and then comes back
+# at once when it is asked for.
+game_off() {
+	hidden $red || FAIL "the game came back by itself"
+	start activated activate game
+	shows $red 700000 || FAIL "the game does not come back when it is asked for"
+}
+
 for kind in x11 wayland; do
+	# The launcher fills the screen over a window that closes, the game starts, the person goes
+	# back to the launcher, and it closes.
+	if wanted "$kind-launcher-closes"; then
+		begin "$kind-launcher-closes"
+		start "keyboard enter" window start.app grey
+		under=$log
+		start "keyboard enter" window inc.kora.grid fullscreen
+		launcher=$log
+		sleep 1
+		quit start.app "$under"
+		sleep 1
+		start "game mode" play "$kind" 4242
+		saw "$log" "game mapped" || FAIL "the game never started"
+		shows $green 10000 || FAIL "the game does not fill the screen"
+		start "asked for the launcher" launcher
+		sleep 1
+		[ "$(pixels $green)" -lt 100 ] || FAIL "the launcher did not come forward"
+		quit inc.kora.grid "$launcher"
+		sleep 1
+		game_off
+		end
+	fi
+
+	# The same without a launcher window: its desktop comes on screen.
+	if wanted "$kind-no-launcher"; then
+		begin "$kind-no-launcher"
+		start "keyboard enter" window start.app grey
+		start "game mode" play "$kind" 4242
+		saw "$log" "game mapped" || FAIL "the game never started"
+		shows $red 700000 || FAIL "the game does not fill the screen"
+		start "asked for the launcher" launcher
+		game_off
+		end
+	fi
+
 	# An app opened while the game is on screen comes up on a desktop of its own.
 	if wanted "$kind-opened"; then
 		begin "$kind-opened"

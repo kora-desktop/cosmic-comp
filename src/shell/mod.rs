@@ -1969,6 +1969,11 @@ enum FullscreenDesktopStep {
     Release,
 }
 
+/// The desktop beside the one at `idx`: the one before, or after the first.
+fn desktop_beside(idx: usize) -> usize {
+    idx.checked_sub(1).unwrap_or(1)
+}
+
 fn fullscreen_desktop_step(facts: FullscreenDesktopFacts) -> FullscreenDesktopStep {
     let neighbour = facts.desktop.saturating_sub(1);
     if facts.owner_here {
@@ -1976,10 +1981,7 @@ fn fullscreen_desktop_step(facts: FullscreenDesktopFacts) -> FullscreenDesktopSt
     } else if facts.home == Some(facts.desktop) {
         FullscreenDesktopStep::Release
     } else if facts.on_screen && facts.active == facts.desktop && facts.len > 1 {
-        let home = facts
-            .home
-            .unwrap_or(if facts.desktop == 0 { 1 } else { neighbour });
-        FullscreenDesktopStep::Show(home)
+        FullscreenDesktopStep::Show(facts.home.unwrap_or(desktop_beside(facts.desktop)))
     } else if facts.leaving || facts.previously_active == Some(facts.desktop) {
         FullscreenDesktopStep::Wait
     } else {
@@ -14588,11 +14590,12 @@ impl Shell {
         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
     ) {
         let seats: Vec<Seat<State>> = self.seats.iter().cloned().collect();
+        let games = self.game_desktops();
         let mut show = Vec::new();
         for (realm_id, realm) in self.realms.iter_mut() {
             let on_screen = *realm_id == self.active_realm;
             let entries = std::mem::take(&mut realm.fullscreen_desktops);
-            for entry in entries {
+            for mut entry in entries {
                 let found = realm.sets.iter().find_map(|(output, set)| {
                     let idx = set
                         .workspaces
@@ -14605,11 +14608,18 @@ impl Shell {
                 };
                 let set = &realm.sets[&output];
                 let workspace = &set.workspaces[idx];
+                let owner_here = entry.window.alive()
+                    && workspace
+                        .get_fullscreen_surfaces()
+                        .any(|f| f.surface == entry.window);
+                // While the window is here another desktop can still come.
+                if let Some(home) = off_game::set_home_off_game(set, idx, &entry.home, &games)
+                    && (home != entry.desktop || !owner_here)
+                {
+                    entry.home = home;
+                }
                 let step = fullscreen_desktop_step(FullscreenDesktopFacts {
-                    owner_here: entry.window.alive()
-                        && workspace
-                            .get_fullscreen_surfaces()
-                            .any(|f| f.surface == entry.window),
+                    owner_here,
                     leaving: workspace
                         .fullscreen_surfaces
                         .iter()

@@ -7,12 +7,15 @@
 //!
 //! `game-desktop-check window APP_ID [fullscreen|grey]`: a blue window, red when fullscreen, that prints `keyboard
 //! enter|leave`. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
-//! and activates itself, as an app does when the shell starts it again.
+//! and activates itself, as an app does when the shell starts it again. `quit-APP_ID` closes it.
 //!
 //! `game-desktop-check activate APP_ID`: activates the window as a taskbar does.
 //!
 //! `game-desktop-check switcher APP_ID`: the same from an overlay that holds the keyboard and
 //! goes away after it, as a window switcher does.
+//!
+//! `game-desktop-check launcher`: asks game mode for the launcher, as its "return to the desktop"
+//! does. `game-desktop-check window inc.kora.grid fullscreen` stands in for the launcher's window.
 //!
 //! `game-desktop-check together APP_ID APP_ID`: whether two windows are on one desktop, `yes` or `no`.
 //!
@@ -62,6 +65,8 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
+/// Game mode's id for the launcher itself.
+const LAUNCHER: u32 = 769;
 const RED: [u8; 3] = [0xe0, 0x20, 0x20];
 const GREEN: [u8; 3] = [0x20, 0xc0, 0x40];
 const BLUE: [u8; 3] = [0x20, 0x50, 0xe0];
@@ -82,15 +87,34 @@ fn main() {
         ["window", app_id, how @ ..] => Client::new().window(app_id, how),
         ["activate", app_id] => Client::new().activate(app_id),
         ["switcher", app_id] => Client::new().switcher(app_id),
+        ["launcher"] => ask_for_launcher(),
         ["together", a, b] => Client::new().together(a, b),
         ["count", file, colour] => count(file, colour),
         _ => {
             eprintln!(
-                "usage: game-desktop-check play | window | activate | switcher | together | count"
+                "usage: game-desktop-check play | window | activate | switcher | launcher | together | count"
             );
             exit(2);
         }
     }
+}
+
+fn game_mode() -> zbus::blocking::Proxy<'static> {
+    let bus = zbus::blocking::Connection::session().expect("the private bus");
+    zbus::blocking::Proxy::new(
+        &bus,
+        "inc.kora.GameMode",
+        "/inc/kora/GameMode",
+        "inc.kora.GameMode",
+    )
+    .expect("game mode")
+}
+
+fn ask_for_launcher() {
+    game_mode()
+        .call_method("EnterGameMode", &(LAUNCHER,))
+        .expect("ask for the launcher");
+    say("asked for the launcher");
 }
 
 fn play(kind: &str, app_id: u32, cmd: &[&str]) {
@@ -102,14 +126,7 @@ fn play(kind: &str, app_id: u32, cmd: &[&str]) {
     let pid = rustix::process::Pid::from_child(&game);
     let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
         .expect("the game's pidfd");
-    let bus = zbus::blocking::Connection::session().expect("the private bus");
-    let proxy = zbus::blocking::Proxy::new(
-        &bus,
-        "inc.kora.GameMode",
-        "/inc/kora/GameMode",
-        "inc.kora.GameMode",
-    )
-    .expect("game mode");
+    let proxy = game_mode();
     proxy
         .call_method(
             "RegisterGameProcess",
@@ -428,8 +445,13 @@ impl Client {
         }
         surface.commit();
         let ask = runtime_file(&format!("ask-{app_id}"));
+        let quit = runtime_file(&format!("quit-{app_id}"));
         loop {
             self.turn();
+            if std::fs::remove_file(&quit).is_ok() {
+                say("quit");
+                return;
+            }
             if std::fs::remove_file(&ask).is_err() {
                 continue;
             }

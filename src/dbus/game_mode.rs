@@ -3068,12 +3068,7 @@ impl State {
                     Some(source_ws)
                 } else {
                     // Never one with windows on it: game mode would hide them.
-                    let empty = shell
-                        .workspaces()
-                        .spaces_for_output(&output)
-                        .find(|ws| ws.is_empty())
-                        .map(|ws| ws.handle);
-                    empty.or_else(|| {
+                    shell.free_desktop_for_game(&output).or_else(|| {
                         let mut state = self.common.workspace_state.update();
                         shell.add_desktop(&output, &mut state)
                     })
