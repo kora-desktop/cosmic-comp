@@ -49,6 +49,64 @@ fn ordinary_desktop<H: Copy + PartialEq>(
         .map(|desktop| desktop.handle)
 }
 
+/// A game session's desktop, and those the session came from.
+pub(super) type GameDesktop<H> = (H, [Option<H>; 2]);
+
+/// The home a fullscreen window's `own` desktop gets when the one it would go back to, `home`,
+/// is a game's: closing a window never brings a game on screen. With no other desktop its own
+/// is the home, and stays.
+fn home_off_game<H: Copy + PartialEq>(
+    desktops: &[DesktopFacts<H>],
+    own: H,
+    home: H,
+    games: &[GameDesktop<H>],
+) -> Option<H> {
+    let (_, came_from) = games.iter().find(|(game, _)| *game == home)?;
+    let others: Vec<_> = desktops
+        .iter()
+        .filter(|desktop| desktop.handle != own)
+        .copied()
+        .collect();
+    Some(ordinary_desktop(&others, came_from.iter().flatten().copied(), false).unwrap_or(own))
+}
+
+/// [`home_off_game`] for the desktop at `own` of `set`. Without its home it would go to the
+/// one beside it.
+pub(super) fn set_home_off_game(
+    set: &WorkspaceSet,
+    own: usize,
+    home: &WorkspaceHandle,
+    games: &[GameDesktop<WorkspaceHandle>],
+) -> Option<WorkspaceHandle> {
+    let desktops: Vec<_> = set
+        .workspaces
+        .iter()
+        .map(|workspace| DesktopFacts {
+            handle: workspace.handle,
+            taken: games.iter().any(|(game, _)| *game == workspace.handle)
+                || workspace.get_fullscreen_surfaces().next().is_some(),
+            empty: workspace.is_empty(),
+        })
+        .collect();
+    let home = desktops
+        .iter()
+        .find(|desktop| desktop.handle == *home)
+        .or_else(|| desktops.get(desktop_beside(own)))?;
+    home_off_game(&desktops, desktops[own].handle, home.handle, games)
+}
+
+/// The first empty desktop of `desktops`, each with whether it is empty, that no fullscreen
+/// window goes back to.
+fn free_desktop<H: Copy>(
+    desktops: impl IntoIterator<Item = (H, bool)>,
+    is_home: impl Fn(&H) -> bool,
+) -> Option<H> {
+    desktops
+        .into_iter()
+        .find(|(desktop, empty)| *empty && !is_home(desktop))
+        .map(|(desktop, _)| desktop)
+}
+
 /// Every window on `workspace`, minimized and fullscreen ones too.
 fn windows_on(workspace: &Workspace) -> impl Iterator<Item = CosmicSurface> + '_ {
     workspace
@@ -95,6 +153,24 @@ impl Shell {
     fn game_modes(&self) -> impl Iterator<Item = &GameMode> {
         std::iter::once(&self.game_mode)
             .chain(self.game_sessions.parked.iter().map(|parked| &parked.mode))
+    }
+
+    pub(super) fn game_desktops(&self) -> Vec<GameDesktop<WorkspaceHandle>> {
+        self.game_modes()
+            .filter(|mode| mode.active)
+            .filter_map(|mode| Some((mode.workspace?, [mode.home_workspace, mode.came_from])))
+            .collect()
+    }
+
+    /// The empty desktop of `output` a game takes, if one is free.
+    pub fn free_desktop_for_game(&self, output: &Output) -> Option<WorkspaceHandle> {
+        let realm = self.workspaces();
+        free_desktop(
+            realm
+                .spaces_for_output(output)
+                .map(|workspace| (workspace.handle, workspace.is_empty())),
+            |desktop| realm.fullscreen_desktops.iter().any(|f| f.home == *desktop),
+        )
     }
 
     /// The game session on whose desktop `window` is without being drawn there.
@@ -306,7 +382,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopFacts, ordinary_desktop};
+    use super::{DesktopFacts, free_desktop, home_off_game, ordinary_desktop};
 
     const MAIN: u32 = 1;
     const SECOND: u32 = 2;
@@ -359,5 +435,53 @@ mod tests {
     fn another_window_s_own_desktop_is_never_taken() {
         let desktops = [desktop(MAIN, true, false), desktop(GAME, true, false)];
         assert_eq!(ordinary_desktop(&desktops, [MAIN], false), None);
+    }
+
+    /// The launcher's own desktop has the game's as its home: it came to this screen while the
+    /// game was on it, or the game took the empty desktop it had left.
+    #[test]
+    fn closing_the_launcher_leaves_the_game_off_screen() {
+        let launcher = SPARE;
+        let desktops = [
+            desktop(MAIN, false, false),
+            desktop(SECOND, false, false),
+            desktop(GAME, true, false),
+            desktop(launcher, false, true),
+        ];
+        let from = |from| [(GAME, from)];
+        assert_eq!(
+            home_off_game(&desktops, launcher, GAME, &from([Some(SECOND), None])),
+            Some(SECOND),
+            "where the game was started from"
+        );
+        assert_eq!(
+            home_off_game(&desktops, launcher, GAME, &from([Some(launcher), None])),
+            Some(MAIN),
+            "never its own, which goes"
+        );
+        assert_eq!(
+            home_off_game(&desktops, launcher, MAIN, &from([Some(SECOND), None])),
+            None,
+            "an ordinary home stays"
+        );
+    }
+
+    #[test]
+    fn with_only_games_beside_it_the_launcher_s_desktop_stays() {
+        let desktops = [
+            desktop(GAME, true, false),
+            desktop(SECOND, true, false),
+            desktop(MAIN, false, true),
+        ];
+        let games = [(GAME, [None, None]), (SECOND, [None, None])];
+        assert_eq!(home_off_game(&desktops, MAIN, SECOND, &games), Some(MAIN));
+    }
+
+    #[test]
+    fn a_game_never_takes_a_desktop_a_fullscreen_window_goes_back_to() {
+        let desktops = [(MAIN, false), (SECOND, true), (SPARE, true)];
+        assert_eq!(free_desktop(desktops, |_| false), Some(SECOND));
+        assert_eq!(free_desktop(desktops, |d| *d == SECOND), Some(SPARE));
+        assert_eq!(free_desktop(desktops[..2].to_vec(), |d| *d == SECOND), None);
     }
 }
