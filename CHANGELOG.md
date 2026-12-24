@@ -1,3 +1,13 @@
+## [2.19.1](https://github.com/kora-desktop/cosmic-comp/compare/v2.19.0...v2.19.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **game-mode:** take the launcher from its own client ([470e1f5](https://github.com/kora-desktop/cosmic-comp/commit/470e1f5fd57af0d315f3189e4380f09869ae5974))
+* **game:** let the taskbar show over the launcher with a game behind ([ff3ac60](https://github.com/kora-desktop/cosmic-comp/commit/ff3ac603d00e08ff76ea41cc4ce350d8dffbddfa))
+* **halo:** name the super key in key hints again ([dd1eabc](https://github.com/kora-desktop/cosmic-comp/commit/dd1eabc12eaf4b5a09c423ee1c9a51d1e05e6180))
+* **halo:** show the home key by its name in key hints ([9dd9479](https://github.com/kora-desktop/cosmic-comp/commit/9dd9479c29fd5cc85e300587e13163bbb2fa4476))
+
 # [2.19.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.18.0...v2.19.0) (2026-12-24)
 
 
