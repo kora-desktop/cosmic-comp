@@ -2023,8 +2023,8 @@ mod tests {
     fn the_glyph_tooltip_names_the_palette_binding_when_there_is_one() {
         use crate::dbus::notifications::plain;
         assert_eq!(
-            plain(glyph_hint("Example", Some("Super+K"))),
-            "Example — commands (Super+K)"
+            plain(glyph_hint("Example", Some("Home+K"))),
+            "Example — commands (Home+K)"
         );
         assert_eq!(plain(glyph_hint("Example", None)), "Example — commands");
     }

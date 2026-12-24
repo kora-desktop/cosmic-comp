@@ -408,19 +408,17 @@ pub fn pin_receipt(outcome: PinOutcome) -> Option<(String, Tone)> {
     }
 }
 
-/// A binding as the Halo's hints write it, with a letter key in capitals: "Super+K".
+/// A binding as the Halo's hints show it, "Home+K" for `Super+k`: a letter key in capitals, and
+/// `Super` under the name people see.
 pub fn key_text(binding: &str) -> String {
     let (mods, key) = binding.rsplit_once('+').unwrap_or(("", binding));
-    let key = if key.chars().count() == 1 {
-        key.to_uppercase()
-    } else {
-        key.to_owned()
+    let shown = |part: &str| match part {
+        "Super" => "Home".to_owned(),
+        part if part.chars().count() == 1 => part.to_uppercase(),
+        part => part.to_owned(),
     };
-    if mods.is_empty() {
-        key
-    } else {
-        format!("{mods}+{key}")
-    }
+    let mods = mods.split('+').filter(|part| !part.is_empty());
+    mods.chain([key]).map(shown).collect::<Vec<_>>().join("+")
 }
 
 /// The palette's binding as the glyph's tooltip names it, or none when it is unbound.
@@ -500,11 +498,12 @@ mod tests {
         use cosmic_settings_config::{Binding, Shortcuts};
         use std::str::FromStr;
 
-        assert_eq!(key_text("Super+k"), "Super+K");
-        assert_eq!(key_text("Super+Shift+m"), "Super+Shift+M");
-        assert_eq!(key_text("Super+F11"), "Super+F11");
+        assert_eq!(key_text("Super+k"), "Home+K");
+        assert_eq!(key_text("Super+Shift+m"), "Home+Shift+M");
+        assert_eq!(key_text("Super+F11"), "Home+F11");
         assert_eq!(key_text("Alt+F4"), "Alt+F4");
-        assert_eq!(key_text("Super"), "Super");
+        assert_eq!(key_text("Super"), "Home");
+        assert_eq!(key_text("Super+Ctrl+Up"), "Home+Ctrl+Up");
 
         let mut keys = Shortcuts::default();
         assert_eq!(palette_binding(&keys), None);
@@ -512,7 +511,7 @@ mod tests {
             Binding::from_str("Super+k").unwrap(),
             shortcuts::Action::WindowCommands,
         );
-        assert_eq!(palette_binding(&keys).as_deref(), Some("Super+K"));
+        assert_eq!(palette_binding(&keys).as_deref(), Some("Home+K"));
     }
 
     #[test]
