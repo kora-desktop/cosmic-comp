@@ -528,10 +528,10 @@ for slow in icons applications; do
 		mv "$file" "$data/file"
 		mkfifo "$file"
 		begin "slow-$slow" CC_DATA_DIRS="$data"
-		start "keyboard enter" window start.app
+		start "keyboard enter" window start.app header
 		touch "$(cat "$CC_STATE/runtime")/rename-start.app"
 		saw "$log" renamed || FAIL "the window never took its other name"
-		start "keyboard enter" window "$app"
+		start "keyboard enter" window "$app" header
 		shows $blue 200000 || FAIL "the next window does not show"
 		[ "$(pixels ff00ff)" = 0 ] || FAIL "the icon is there although the disk does not answer"
 		mv "$file" "$data/pipe"
