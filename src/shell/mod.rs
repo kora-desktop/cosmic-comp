@@ -5946,10 +5946,10 @@ impl Shell {
         if self.game_processes.is_empty() {
             return;
         }
-        let windows: Vec<_> = (self.every_space())
-            .flat_map(close_asks::windows_on)
+        let windows: Vec<_> = (self.realms.values())
+            .flat_map(close_asks::windows_in)
             .collect();
-        for window in &windows {
+        for (window, _) in &windows {
             self.tag_game_surface(window);
         }
     }

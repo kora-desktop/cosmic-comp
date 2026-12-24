@@ -139,6 +139,14 @@ volume_key() {
 	done
 	FAIL "the volume key does nothing"
 }
+# asked TIMES: the launcher was asked that often.
+asked() {
+	for _ in $(seq 50); do
+		[ "$(grep -c "asked about process" "$(asker_log)")" -lt "$1" ] || return 0
+		sleep 0.1
+	done
+	return 1
+}
 window_open() {
 	"$hl" run "$bin" open "$1" >/dev/null
 	sleep 0.6
@@ -463,6 +471,21 @@ for kind in x11 wayland; do
 		end
 	fi
 done
+
+# A game in an ordinary window, closed with the keyboard, also once it is kept on every desktop.
+if wanted close-windowed; then
+	begin close-windowed
+	start "asker up" asker taken
+	start "keyboard enter" window windowed.app game
+	"$hl" key super+q
+	asked 1 || FAIL "the launcher is not asked"
+	start sticky sticky windowed.app
+	sleep 0.5
+	"$hl" key super+q
+	asked 2 || FAIL "the launcher is not asked about a game kept on every desktop"
+	window_open windowed.app || FAIL "the game closed though the launcher asks"
+	end
+fi
 
 # Close is pressed in a menu on the other screen, which closes: the launcher still comes forward.
 if wanted close-two-screens; then

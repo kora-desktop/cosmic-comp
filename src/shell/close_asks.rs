@@ -16,7 +16,7 @@ use smithay::{
 use tracing::{info, warn};
 
 use super::{
-    CosmicMapped, CosmicSurface, Shell, Workspace, WorkspaceDelta, focus::FocusTarget,
+    CosmicMapped, CosmicSurface, Shell, Workspace, WorkspaceDelta, Workspaces, focus::FocusTarget,
     seats::SeatExt,
 };
 use crate::{
@@ -359,7 +359,7 @@ impl From<CosmicMapped> for CloseTarget {
     }
 }
 
-pub(super) fn windows_on(desktop: &Workspace) -> impl Iterator<Item = CosmicSurface> + '_ {
+fn windows_on(desktop: &Workspace) -> impl Iterator<Item = CosmicSurface> + '_ {
     (desktop.get_fullscreen_surfaces().map(|f| f.surface.clone()))
         .chain(
             desktop
@@ -369,12 +369,27 @@ pub(super) fn windows_on(desktop: &Workspace) -> impl Iterator<Item = CosmicSurf
         .chain(desktop.minimized_windows.iter().flat_map(|m| m.windows()))
 }
 
+/// Every window with its desktop. One kept on all of them is on the one that shows.
+pub(super) fn windows_in(
+    desktops: &Workspaces,
+) -> impl Iterator<Item = (CosmicSurface, WorkspaceHandle)> + '_ {
+    desktops.sets.values().flat_map(|set| {
+        let shown = set.workspaces.get(set.active).map(|desktop| desktop.handle);
+        let kept = (set.sticky_layer.mapped())
+            .flat_map(|mapped| mapped.windows().map(|(window, _)| window))
+            .chain(set.minimized_windows.iter().flat_map(|m| m.windows()))
+            .filter_map(move |window| Some((window, shown?)));
+        (set.workspaces.iter())
+            .flat_map(|desktop| windows_on(desktop).map(|window| (window, desktop.handle)))
+            .chain(kept)
+    })
+}
+
 impl Shell {
     fn realm_and_desktop_of(&self, window: &CosmicSurface) -> Option<(&str, WorkspaceHandle)> {
         self.realms.iter().find_map(|(realm, desktops)| {
-            let mut spaces = desktops.spaces();
-            let desktop = spaces.find(|ws| windows_on(ws).any(|w| w == *window))?;
-            Some((realm.as_str(), desktop.handle))
+            let (_, desktop) = windows_in(desktops).find(|(w, _)| w == window)?;
+            Some((realm.as_str(), desktop))
         })
     }
 
@@ -405,14 +420,11 @@ impl Shell {
     }
 
     fn launcher_in_realm(&self, realm: &str) -> Option<(CosmicSurface, WorkspaceHandle)> {
-        self.realms.get(realm)?.spaces().find_map(|desktop| {
-            let launcher = windows_on(desktop).find(|w| {
-                w.alive()
-                    && !w.is_useless()
-                    && app_id_of(w) == LAUNCHER_APP_ID
-                    && launcher_client_of(w).is_some()
-            })?;
-            Some((launcher, desktop.handle))
+        windows_in(self.realms.get(realm)?).find(|(w, _)| {
+            w.alive()
+                && !w.is_useless()
+                && app_id_of(w) == LAUNCHER_APP_ID
+                && launcher_client_of(w).is_some()
         })
     }
 
