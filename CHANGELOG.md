@@ -1,3 +1,24 @@
+# [2.19.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.18.0...v2.19.0) (2026-12-24)
+
+
+### Bug Fixes
+
+* **captures:** make and name captures in an open folder ([5dce4f2](https://github.com/kora-desktop/cosmic-comp/commit/5dce4f2a0a3e7683f914966b53fc2499e0e4facf))
+* **captures:** name the preview's new field ([51316d0](https://github.com/kora-desktop/cosmic-comp/commit/51316d052a31b9ad386be162069395b06104bc70))
+* **captures:** never file a capture through a link ([eed732f](https://github.com/kora-desktop/cosmic-comp/commit/eed732f0c613aba39521c0a8b295db2b72a384a8))
+* **captures:** refuse a capture folder outside its workspace ([3c89667](https://github.com/kora-desktop/cosmic-comp/commit/3c896678d0f14744b919fc3bf1223fe55c686c49))
+* **game-mode:** show the launcher over its game with its window closed ([f6f50a9](https://github.com/kora-desktop/cosmic-comp/commit/f6f50a9f53e47ed20746e0f98a68add87a444ec4))
+* **game-mode:** tell an open launcher by its own start too ([9d59165](https://github.com/kora-desktop/cosmic-comp/commit/9d59165c05d02b0043edbb06481e190e48918aed))
+* **game-mode:** tell the launcher by its own start ([66e3506](https://github.com/kora-desktop/cosmic-comp/commit/66e350643ad39bf18e78b36abfefc13658d3701d))
+* **game:** keep a game off screen when another window closes ([8aaa0f1](https://github.com/kora-desktop/cosmic-comp/commit/8aaa0f14b1c3372f0b142f669c6bdb5714d79b05))
+* **handoff:** keep the held picture until something has drawn ([2fda5b9](https://github.com/kora-desktop/cosmic-comp/commit/2fda5b90115079840494e226d2fb6dd322873199))
+* **stack:** soften the row of a stack that is not in use ([7e63007](https://github.com/kora-desktop/cosmic-comp/commit/7e6300746c0220e08cd1429872bb422c29fc6b36))
+
+
+### Features
+
+* **shortcuts:** add a held key that asks by voice ([00ff8f4](https://github.com/kora-desktop/cosmic-comp/commit/00ff8f4adf89de84c797f8b9adbf4ab41bcac62d))
+
 # [2.18.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.17.1...v2.18.0) (2026-12-23)
 
 
