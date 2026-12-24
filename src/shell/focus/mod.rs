@@ -7,7 +7,10 @@ use crate::{
 use indexmap::IndexSet;
 use smithay::{
     backend::input::InputTime,
-    desktop::{LayerSurface, PopupUngrabStrategy, layer_map_for_output},
+    desktop::{
+        LayerSurface, PopupUngrabStrategy, WindowSurfaceType, find_popup_root_surface,
+        layer_map_for_output,
+    },
     input::{Seat, pointer::MotionEvent},
     output::Output,
     reexports::wayland_server::{
@@ -20,6 +23,7 @@ use smithay::{
         selection::{data_device::set_data_device_focus, primary_selection::set_primary_focus},
         session_lock::LockSurface,
         shell::wlr_layer::{KeyboardInteractivity, Layer},
+        text_input::TextInputSeat,
     },
 };
 use std::{borrow::Cow, hash::Hash, mem, sync::Mutex};
@@ -99,6 +103,14 @@ impl From<FocusTarget> for KeyboardFocusTarget {
 }
 
 impl FocusTarget {
+    pub fn of(target: &KeyboardFocusTarget) -> Option<Self> {
+        match target {
+            KeyboardFocusTarget::Element(mapped) => Some(Self::Window(mapped.clone())),
+            KeyboardFocusTarget::Fullscreen(surface) => Some(Self::Fullscreen(surface.clone())),
+            _ => None,
+        }
+    }
+
     pub fn alive(&self) -> bool {
         match self {
             FocusTarget::Window(mapped) => mapped.alive(),
@@ -255,17 +267,13 @@ impl Shell {
             .and_then(|target| state.common.shell.read().modal_child_of(target))
             .map(KeyboardFocusTarget::Element);
         let target = modal.as_ref().or(target);
-        let focus_target = match target {
-            Some(KeyboardFocusTarget::Element(mapped)) => Some(FocusTarget::Window(mapped.clone())),
-            Some(KeyboardFocusTarget::Fullscreen(surface)) => {
-                Some(FocusTarget::Fullscreen(surface.clone()))
-            }
-            _ => None,
-        };
-
-        if let Some(target) = focus_target {
+        if let Some(target) = target.and_then(FocusTarget::of) {
             let mut shell = state.common.shell.write();
             let output = seat.focused_or_active_output();
+            if shell.menu_or_prompt_open(&output) {
+                shell.focus_next(target, seat);
+                return;
+            }
             shell.end_aside_for(&target.clone().into(), &output);
             shell.append_focus_stack(target, seat);
             drop(shell);
@@ -349,10 +357,14 @@ impl Shell {
         }
     }
 
-    /// The keyboard goes to `target` on `output` once the surface that holds it closes.
-    pub fn focus_next(&mut self, target: FocusTarget, seat: &Seat<State>, output: &Output) {
+    /// The keyboard goes to `target` once the surface that holds it closes.
+    pub fn focus_next(&mut self, target: FocusTarget, seat: &Seat<State>) {
+        let output = (target.wl_surface())
+            .and_then(|surface| self.workspace_for_surface(&surface))
+            .map_or_else(|| seat.focused_or_active_output(), |(_, output)| output);
+        self.end_aside_for(&target.clone().into(), &output);
         self.append_focus_stack(target, seat);
-        seat.set_window_output(Some(output));
+        seat.set_window_output(Some(&output));
         self.update_active();
     }
 
@@ -1290,6 +1302,36 @@ impl Shell {
             }
         }
         holders
+    }
+
+    /// The panel with the text field the person types in. Its hold on the keyboard is on demand,
+    /// so it loses it for good to a window that takes it.
+    pub fn field_in_use(&self) -> Option<ObjectId> {
+        let seat = self.seats.last_active();
+        let mut typing = false;
+        seat.text_input()
+            .with_active_text_input(|_, _| typing = true);
+        let panel = match seat.get_keyboard()?.current_focus()? {
+            KeyboardFocusTarget::LayerSurface(layer) => layer.wl_surface().clone(),
+            KeyboardFocusTarget::Popup(popup) => find_popup_root_surface(&popup).ok()?,
+            _ => return None,
+        };
+        let over_windows = |output: &Output| {
+            layer_map_for_output(output)
+                .layer_for_surface(&panel, WindowSurfaceType::TOPLEVEL)
+                .is_some_and(|l| matches!(l.cached_state().layer, Layer::Top | Layer::Overlay))
+        };
+        (typing && self.outputs().any(over_windows)).then(|| panel.id())
+    }
+
+    /// Whether an open menu or a prompt has the keyboard. A window gets it once that closes.
+    fn menu_or_prompt_open(&self, output: &Output) -> bool {
+        let held = keyboard_held(
+            self.session_lock.is_some(),
+            game_overlay_grab(self, output).is_some(),
+            exclusive_layer_surface_layer(self),
+        );
+        matches!(held, KeyboardHeld::ExclusiveLayer(..))
     }
 }
 

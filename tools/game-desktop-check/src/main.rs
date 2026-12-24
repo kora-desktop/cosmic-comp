@@ -11,8 +11,11 @@
 //! and activates itself, as an app does when the shell starts it again. `quit-APP_ID` closes it.
 //! With `game` its process is a registered game, without game mode.
 //!
-//! `game-desktop-check prompt NAME`: an overlay that holds the keyboard, as a menu or a password
-//! prompt does, until a file `$XDG_RUNTIME_DIR/quit-NAME` is there. Prints `keyboard enter|leave`.
+//! `game-desktop-check prompt NAME [panel|field]`: an overlay that holds the keyboard, as a menu or a
+//! password prompt does, until a file `$XDG_RUNTIME_DIR/quit-NAME` is there. Prints `keyboard
+//! enter|leave`. As a `panel` it has the keyboard on demand, with `field` typed in as well.
+//!
+//! `game-desktop-check show-desktop`: sets the windows aside, as the taskbar does.
 //!
 //! `game-desktop-check sticky APP_ID`: keeps the window on every desktop.
 //!
@@ -63,12 +66,16 @@ use wayland_protocols::{
             ext_workspace_group_handle_v1, ext_workspace_handle_v1, ext_workspace_manager_v1,
         },
     },
+    wp::text_input::zv3::client::{zwp_text_input_manager_v3, zwp_text_input_v3},
     xdg::{
         activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1},
         shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
     },
 };
-use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1,
+    zwlr_layer_surface_v1::{self, KeyboardInteractivity},
+};
 use x11rb::{
     connection::Connection as _,
     protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass},
@@ -114,7 +121,8 @@ fn main() {
         ["activate", app_id] => Client::new().activate(app_id),
         ["switcher", app_id] => Client::new().switcher(app_id),
         ["close", app_id] => Client::new().close(app_id),
-        ["prompt", name] => Client::new().prompt(name),
+        ["prompt", name, how @ ..] => Client::new().prompt(name, how),
+        ["show-desktop"] => show_desktop(),
         ["sticky", app_id] => Client::new().sticky(app_id),
         ["open", app_id] => Client::new().open(app_id),
         ["launcher"] => ask_for_launcher(),
@@ -124,7 +132,7 @@ fn main() {
         ["count", file, colour] => count(file, colour),
         _ => {
             eprintln!(
-                "usage: game-desktop-check play | window | activate | switcher | prompt | sticky | close | open | launcher | asker | bar | together | count"
+                "usage: game-desktop-check play | window | activate | switcher | prompt | show-desktop | sticky | close | open | launcher | asker | bar | together | count"
             );
             exit(2);
         }
@@ -140,6 +148,14 @@ fn game_mode() -> zbus::blocking::Proxy<'static> {
         "inc.kora.GameMode",
     )
     .expect("game mode")
+}
+
+fn show_desktop() {
+    let bus = zbus::blocking::Connection::session().expect("the private bus");
+    let (name, path) = ("inc.kora.Overview1", "/inc/kora/Overview1");
+    bus.call_method(Some(name), path, Some(name), "ShowDesktop", &(true,))
+        .expect("show the desktop");
+    say("desktop");
 }
 
 fn ask_for_launcher() {
@@ -668,6 +684,7 @@ impl Client {
     fn overlay(
         &mut self,
         name: &str,
+        keyboard: KeyboardInteractivity,
     ) -> (
         wl_surface::WlSurface,
         zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
@@ -684,14 +701,26 @@ impl Client {
             id,
         );
         layer.set_size(400, 120);
-        layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+        layer.set_keyboard_interactivity(keyboard);
         surface.commit();
         (surface, layer)
     }
 
-    fn prompt(mut self, name: &str) {
+    fn prompt(mut self, name: &str, how: &[&str]) {
         self.app.talks = true;
-        let _shown = self.overlay(name);
+        let _field = how.contains(&"field").then(|| {
+            let fields: zwp_text_input_manager_v3::ZwpTextInputManagerV3 =
+                self.globals.bind(&self.qh, 1..=1, ()).expect("text input");
+            fields.get_text_input(&self.seat, &self.qh, ())
+        });
+        let _shown = self.overlay(
+            name,
+            if how.is_empty() {
+                KeyboardInteractivity::Exclusive
+            } else {
+                KeyboardInteractivity::OnDemand
+            },
+        );
         let quit = runtime_file(&format!("quit-{name}"));
         while std::fs::remove_file(&quit).is_err() {
             self.turn();
@@ -711,7 +740,7 @@ impl Client {
     }
 
     fn switcher(mut self, app_id: &str) {
-        let (surface, layer) = self.overlay("switcher");
+        let (surface, layer) = self.overlay("switcher", KeyboardInteractivity::Exclusive);
         for _ in 0..15 {
             self.turn();
         }
@@ -812,6 +841,17 @@ on!(wl_keyboard::WlKeyboard, (), |app, _, event, _| {
         _ => {}
     }
 });
+on!(
+    zwp_text_input_v3::ZwpTextInputV3,
+    (),
+    |_, field, event, _| {
+        if let zwp_text_input_v3::Event::Enter { .. } = event {
+            field.enable();
+            field.commit();
+            say("typing");
+        }
+    }
+);
 on!(xdg_wm_base::XdgWmBase, (), |_, base, event, _| {
     if let xdg_wm_base::Event::Ping { serial } = event {
         base.pong(serial);
@@ -910,6 +950,7 @@ delegate_noop!(App: wl_compositor::WlCompositor);
 delegate_noop!(App: wl_shm_pool::WlShmPool);
 delegate_noop!(App: xdg_activation_v1::XdgActivationV1);
 delegate_noop!(App: zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(App: zwp_text_input_manager_v3::ZwpTextInputManagerV3);
 delegate_noop!(App: layer_auto_hide_manager_v1::LayerAutoHideManagerV1);
 delegate_noop!(App: ignore layer_auto_hide_v1::LayerAutoHideV1);
 delegate_noop!(App: ignore wl_buffer::WlBuffer);
