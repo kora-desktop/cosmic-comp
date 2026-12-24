@@ -373,6 +373,8 @@ for kind in x11 wayland; do
 		last_is "$first" || FAIL "the game is forgotten once another window is in front"
 		start "asked to close" close first
 		for _ in $(seq 50); do window_open first || break; sleep 0.1; done
+		# The X11 game goes on without its window.
+		kill "$first" 2>/dev/null || true
 		sleep 1
 		! last_is "$first" || FAIL "a game that ended is still the last one"
 		end
@@ -531,8 +533,9 @@ if wanted last-game-windows; then
 	begin last-game-windows
 	start "last game 0" last-game
 	last=$log
-	for game in first second; do
-		start "keyboard enter" window "$game.app" game
+	for game in first:wide second:blue; do
+		start "keyboard enter" window "${game%:*}.app" game "${game#*:}"
+		game=${game%:*}
 		declare "$game=$(game_process)"
 		last_is "${!game}" || FAIL "the $game game is not the last one once it started"
 		start windowed windowed
@@ -540,7 +543,8 @@ if wanted last-game-windows; then
 	start activated activate first.app
 	start activated activate second.app
 	last_is "$second" || FAIL "the second game is not the last one"
-	"$hl" click 300 100
+	# Beside the second window, which covers the rest of the first.
+	"$hl" click 150 330
 	last_is "$first" || FAIL "the first game is not the last one after a click on it"
 	start activated activate second.app
 	last_is "$second" || FAIL "the second game is not the last one again"

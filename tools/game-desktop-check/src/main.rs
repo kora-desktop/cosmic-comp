@@ -6,7 +6,7 @@
 //! once a file `$XDG_RUNTIME_DIR/game-window` is there. Prints game mode's `state ACTIVE APP_ID`.
 //! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`.
 //!
-//! `game-desktop-check window APP_ID [fullscreen|grey|game]`: a blue window, red when fullscreen, that prints `keyboard
+//! `game-desktop-check window APP_ID [fullscreen|grey|game|wide]`: a blue window, red when fullscreen, that prints `keyboard
 //! enter|leave`. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
 //! and activates itself, as an app does when the shell starts it again. `quit-APP_ID` closes it.
 //! With `game` its process is a registered game's, so game mode takes the window.
@@ -551,7 +551,8 @@ impl Client {
             register(&game_mode(), WINDOWED_GAME, rustix::process::getpid());
             say(&format!("game process {}", std::process::id()));
         }
-        let (surface, toplevel) = self.toplevel(colour, (700, 500), app_id, None);
+        let width = if how.contains(&"wide") { 1100 } else { 700 };
+        let (surface, toplevel) = self.toplevel(colour, (width, 500), app_id, None);
         if fullscreen {
             toplevel.set_fullscreen(None);
         }
