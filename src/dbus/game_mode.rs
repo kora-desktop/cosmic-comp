@@ -3121,7 +3121,14 @@ impl State {
         // isn't mapped yet (resolved later from the refresh tick / property hook).
         let resolved = {
             let shell = self.common.shell.read();
-            find_game_surface(&shell, app_id)
+            // Two games on the desktop they switched to can share the id.
+            let game = match entry {
+                Entry::Shown(desktop) => last_used_game(&shell, desktop, app_id),
+                Entry::Asked => None,
+            };
+            find_game_surface_where(&shell, app_id, |surface| {
+                crate::shell::game_sessions::same_game(game, registered_game_pid(surface))
+            })
         };
         let Some((game, source_ws, output, is_fullscreen)) = resolved else {
             if entry != Entry::Asked {
@@ -4284,6 +4291,20 @@ fn followed_app(
         .into_iter()
         .find(|&app_id| crate::shell::game_sessions::starts_session(app_id) && app_id != 0)
         .filter(|&app_id| Some(app_id) != shown_app_id)
+}
+
+/// The registered process of the game with `app_id` the person was in last on `desktop`.
+fn last_used_game(shell: &Shell, desktop: WorkspaceHandle, app_id: u32) -> Option<u32> {
+    let desktop = shell.workspaces().space_for_handle(&desktop)?;
+    let stack = desktop.focus_stack.get(shell.seats.last_active());
+    let game = stack
+        .iter()
+        .map(|target| match target {
+            FocusTarget::Fullscreen(surface) => surface.clone(),
+            FocusTarget::Window(mapped) => mapped.active_window(),
+        })
+        .find(|surface| app_id_of(surface) == app_id)?;
+    registered_game_pid(&game)
 }
 
 /// A live game window anywhere, including one minimized or left behind the launcher.
