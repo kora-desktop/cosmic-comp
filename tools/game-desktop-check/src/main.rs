@@ -149,7 +149,6 @@ fn main() {
         ["last-game"] => last_game(),
         ["running-games"] => running_games(),
         ["show-game", process] => show_game(process.parse().expect("a process")),
-        ["windowed"] => windowed(),
         ["asker", how] => asker(how),
         ["key"] => key_hearer(false),
         ["key", "nobody"] => key_hearer(true),
@@ -158,7 +157,7 @@ fn main() {
         ["count", file, colour] => count(file, colour),
         _ => {
             eprintln!(
-                "usage: game-desktop-check play | window | activate | switcher | prompt | show-desktop | sticky | close | open | launcher | last-game | running-games | show-game | windowed | asker | bar | together | count"
+                "usage: game-desktop-check play | window | activate | switcher | prompt | show-desktop | sticky | close | open | launcher | last-game | running-games | show-game | windowed | asker | bar | together | count | key"
             );
             exit(2);
         }
