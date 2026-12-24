@@ -72,6 +72,7 @@ impl SeatHandler for State {
         focused: Option<&Self::KeyboardFocus>,
     ) {
         crate::shell::focus::offer_selections(&self.common.display_handle, seat, focused);
+        crate::shell::focus::note_typing(seat, None);
         // Smithay calls this holding the keyboard's lock, which replaying keys takes.
         self.common
             .event_loop_handle

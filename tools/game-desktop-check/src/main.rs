@@ -11,9 +11,9 @@
 //! and activates itself, as an app does when the shell starts it again. `quit-APP_ID` closes it.
 //! With `game` its process is a registered game, without game mode.
 //!
-//! `game-desktop-check prompt NAME [panel|field]`: an overlay that holds the keyboard, as a menu or a
+//! `game-desktop-check prompt NAME [panel]`: an overlay that holds the keyboard, as a menu or a
 //! password prompt does, until a file `$XDG_RUNTIME_DIR/quit-NAME` is there. Prints `keyboard
-//! enter|leave`. As a `panel` it has the keyboard on demand, with `field` typed in as well.
+//! enter|leave`. As a `panel` it has the keyboard on demand.
 //!
 //! `game-desktop-check show-desktop`: sets the windows aside, as the taskbar does.
 //!
@@ -66,7 +66,6 @@ use wayland_protocols::{
             ext_workspace_group_handle_v1, ext_workspace_handle_v1, ext_workspace_manager_v1,
         },
     },
-    wp::text_input::zv3::client::{zwp_text_input_manager_v3, zwp_text_input_v3},
     xdg::{
         activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1},
         shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
@@ -708,11 +707,6 @@ impl Client {
 
     fn prompt(mut self, name: &str, how: &[&str]) {
         self.app.talks = true;
-        let _field = how.contains(&"field").then(|| {
-            let fields: zwp_text_input_manager_v3::ZwpTextInputManagerV3 =
-                self.globals.bind(&self.qh, 1..=1, ()).expect("text input");
-            fields.get_text_input(&self.seat, &self.qh, ())
-        });
         let _shown = self.overlay(
             name,
             if how.is_empty() {
@@ -841,17 +835,6 @@ on!(wl_keyboard::WlKeyboard, (), |app, _, event, _| {
         _ => {}
     }
 });
-on!(
-    zwp_text_input_v3::ZwpTextInputV3,
-    (),
-    |_, field, event, _| {
-        if let zwp_text_input_v3::Event::Enter { .. } = event {
-            field.enable();
-            field.commit();
-            say("typing");
-        }
-    }
-);
 on!(xdg_wm_base::XdgWmBase, (), |_, base, event, _| {
     if let xdg_wm_base::Event::Ping { serial } = event {
         base.pong(serial);
@@ -950,7 +933,6 @@ delegate_noop!(App: wl_compositor::WlCompositor);
 delegate_noop!(App: wl_shm_pool::WlShmPool);
 delegate_noop!(App: xdg_activation_v1::XdgActivationV1);
 delegate_noop!(App: zwlr_layer_shell_v1::ZwlrLayerShellV1);
-delegate_noop!(App: zwp_text_input_manager_v3::ZwpTextInputManagerV3);
 delegate_noop!(App: layer_auto_hide_manager_v1::LayerAutoHideManagerV1);
 delegate_noop!(App: ignore layer_auto_hide_v1::LayerAutoHideV1);
 delegate_noop!(App: ignore wl_buffer::WlBuffer);
