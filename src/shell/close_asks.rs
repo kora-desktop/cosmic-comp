@@ -582,7 +582,7 @@ impl State {
         game: &CosmicSurface,
         comes: Comes,
     ) {
-        let (desktop, here) = {
+        let (desktop, here, shown) = {
             let shell = self.common.shell.read();
             let on_screen = (shell.realm_and_desktop_of(game))
                 .is_none_or(|(_, desktop)| shell.workspaces().output_showing(&desktop).is_some());
@@ -592,9 +592,14 @@ impl State {
             let Some((realm, desktop)) = shell.realm_and_desktop_of(&launcher) else {
                 return;
             };
-            (desktop, realm == shell.active_realm())
+            let here = realm == shell.active_realm();
+            let shown = here && shell.workspaces().output_showing(&desktop).is_some();
+            (desktop, here, shown)
         };
         if !here || comes == Comes::Marked {
+            if shown {
+                return;
+            }
             let mut update = self.common.workspace_state.update();
             update.add_workspace_state(&desktop, WState::Urgent);
             return;
