@@ -29,8 +29,9 @@ use crate::{
     wayland::protocols::workspace::{State as WState, WorkspaceHandle},
 };
 
-/// How long a window waits for the launcher's answer.
-const ANSWER_WAIT: Duration = Duration::from_secs(2);
+/// How long a window waits for the launcher's answer. Without a graphics card it may take a second
+/// for each of its frames.
+const ANSWER_WAIT: Duration = Duration::from_secs(5);
 
 /// How long after its answer the launcher may take to open the window it asks in. It gives its
 /// question up after ten seconds itself, and would come forward without one.
