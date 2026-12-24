@@ -23,7 +23,6 @@ use smithay::{
         selection::{data_device::set_data_device_focus, primary_selection::set_primary_focus},
         session_lock::LockSurface,
         shell::wlr_layer::{KeyboardInteractivity, Layer},
-        text_input::TextInputSeat,
     },
 };
 use std::{borrow::Cow, hash::Hash, mem, sync::Mutex};
@@ -1245,6 +1244,16 @@ pub(crate) fn update_pointer_focus(state: &mut State, seat: &Seat<State>) {
     }
 }
 
+/// The surface with the keyboard, once the person pressed a key in it.
+#[derive(Default)]
+struct TypedIn(Mutex<Option<ObjectId>>);
+
+/// The person pressed a key in `surface`; with `None` the keyboard moved on.
+pub fn note_typing(seat: &Seat<State>, surface: Option<&WlSurface>) {
+    let typed = seat.user_data().get_or_insert_threadsafe(TypedIn::default);
+    *typed.0.lock().unwrap() = surface.map(Resource::id);
+}
+
 // Get the top-most layer, if any, with at least one surface with exclusive keyboard interactivity,
 // and whether it is a sandboxed app's: the session's own win over any app's, on any layer, so an
 // app in a workspace never holds the keyboard over a prompt of the shell's.
@@ -1304,14 +1313,16 @@ impl Shell {
         holders
     }
 
-    /// The panel with the text field the person types in. Its hold on the keyboard is on demand,
-    /// so it loses it for good to a window that takes it.
+    /// The panel the person types in. Its hold on the keyboard is on demand, so it loses it for
+    /// good to a window that takes it.
     pub fn field_in_use(&self) -> Option<ObjectId> {
         let seat = self.seats.last_active();
-        let mut typing = false;
-        seat.text_input()
-            .with_active_text_input(|_, _| typing = true);
-        let panel = match seat.get_keyboard()?.current_focus()? {
+        let focus = seat.get_keyboard()?.current_focus()?;
+        let typing = seat.user_data().get::<TypedIn>().is_some_and(|typed| {
+            let typed = typed.0.lock().unwrap();
+            typed.is_some() && *typed == focus.wl_surface().map(|surface| surface.id())
+        });
+        let panel = match focus {
             KeyboardFocusTarget::LayerSurface(layer) => layer.wl_surface().clone(),
             KeyboardFocusTarget::Popup(popup) => find_popup_root_surface(&popup).ok()?,
             _ => return None,

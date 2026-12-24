@@ -121,6 +121,12 @@ edge() {
 	"$hl" move 642 "$1"
 }
 
+# typed NAME: a panel opens and the person types in it.
+typed() {
+	start "keyboard enter" prompt "$1" panel
+	"$hl" key a
+}
+
 asker_log() { grep -lx "asker up" "$CC_STATE"/client-game-desktop-check-*.log | sort | tail -n1; }
 # leave: the launcher's connection goes.
 leave() {
@@ -213,6 +219,7 @@ for kind in x11 wayland; do
 		leave
 		start "asker up" asker silent
 		start "asked to close" close game
+		sleep 3
 		window_open game || FAIL "the game closed without waiting for the launcher"
 		sleep 2
 		! window_open game || FAIL "the game stays though the launcher never answered"
@@ -305,7 +312,7 @@ for kind in x11 wayland; do
 		saw "$(asker_log)" "asked about 4242" || FAIL "the launcher is not asked"
 		case $how in
 		question | both) start "keyboard enter" prompt question ;;
-		field) start typing prompt question field ;;
+		field) typed question ;;
 		esac
 		[ "$how" = menu ] || top=$log
 		touch "$(cat "$CC_STATE/runtime")/asker-window"
@@ -324,7 +331,7 @@ for kind in x11 wayland; do
 		end
 	done
 
-	# A panel without a field that is typed in, such as the taskbar's menus, gives way.
+	# A panel that nothing was typed in gives way.
 	if wanted "$kind-close-under-panel"; then
 		begin "$kind-close-under-panel"
 		start "keyboard enter" window start.app
@@ -342,7 +349,7 @@ for kind in x11 wayland; do
 	fi
 
 	# With no window but the game's, the launcher's opens on the empty desktop on screen, where a
-	# new window has the keyboard at once: not from a question, and not from a field.
+	# new window has the keyboard at once: not from a question, and not from what is typed in.
 	for how in question field; do
 		wanted "$kind-close-empty-$how" || continue
 		begin "$kind-close-empty-$how"
@@ -354,7 +361,7 @@ for kind in x11 wayland; do
 		start "asked to close" close game
 		saw "$(asker_log)" "asked about 4242" || FAIL "the launcher is not asked"
 		if [ "$how" = field ]; then
-			start typing prompt question field
+			typed question
 		else
 			start "keyboard enter" prompt question
 		fi

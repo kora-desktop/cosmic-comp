@@ -17,7 +17,7 @@ use crate::{
         LastModifierChange, SeatExt, Trigger,
         element::window::{begin_pointer_hover_check, finalize_pointer_hover},
         focus::{
-            Stage,
+            Stage, note_typing,
             order::ScaledPopup,
             render_input_order,
             target::{KeyboardFocusTarget, PointerFocusTarget},
@@ -598,6 +598,9 @@ impl State {
                                     && !sym.is_modifier_key()
                                     && !is_virtual_keyboard::<B>(&event.device())
                                 {
+                                    let typed_in =
+                                        current_focus.as_ref().and_then(WaylandFocus::wl_surface);
+                                    note_typing(&seat, typed_in.as_deref());
                                     report_press(data, keyed_target(current_focus));
                                 }
 
