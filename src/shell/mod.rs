@@ -9652,8 +9652,8 @@ impl Shell {
         takes_keyboard: bool,
         seat: &Seat<State>,
     ) -> Option<Output> {
-        let launcher = crate::dbus::game_mode::launcher_client(self)?;
-        if !takes_keyboard || client != Some(&launcher) {
+        let launcher = crate::dbus::game_mode::Launcher::of(self, &self.game_mode);
+        if !takes_keyboard || !client.is_some_and(|client| launcher.is(client)) {
             return None;
         }
         launcher_screen(&seat.focused_or_active_output(), self.outputs(), |output| {

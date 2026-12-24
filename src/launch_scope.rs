@@ -42,6 +42,20 @@ fn of_unit(unit: &str) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
+/// The app id in `app-kora-<id>-<random>.scope`, the scope kora-launch starts an app in.
+/// `None` for any other unit, such as the scope a game runs in.
+pub fn of_app_scope(unit: &str) -> Option<String> {
+    let (id, random) = unit
+        .strip_prefix("app-kora-")?
+        .strip_suffix(".scope")?
+        .rsplit_once('-')?;
+    let random = !random.is_empty() && random.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    if !random || id.is_empty() || id.contains('-') {
+        return None;
+    }
+    unescape(id)
+}
+
 /// Undo `systemd-escape`: `\x2d` back to `-`.
 fn unescape(part: &str) -> Option<String> {
     let bytes = part.as_bytes();
@@ -61,7 +75,29 @@ fn unescape(part: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::of_cgroup;
+    use super::{of_app_scope, of_cgroup};
+
+    #[test]
+    fn only_the_scope_of_an_app_s_own_start_names_it() {
+        let app = of_app_scope("app-kora-org.example.Notes-1a2b.scope");
+        assert_eq!(app.as_deref(), Some("org.example.Notes"));
+        let app = of_app_scope(r"app-kora-google\x2dchrome-1a2b.scope");
+        assert_eq!(app.as_deref(), Some("google-chrome"));
+        for unit in [
+            "",
+            "play-game-3.scope",
+            "org.example.Notes",
+            "app-kora-org.example.Notes.scope",
+            "app-kora-org.example.Notes-.scope",
+            "app-kora--1a2b.scope",
+            "app-kora-org.example.Notes-1a2b.service",
+            "app-kora-org.example.Notes-1a/2b.scope",
+            "app-kora-org.example.Notes-extra-1a2b.scope",
+            "app-org.example.Notes-1a2b.scope",
+        ] {
+            assert_eq!(of_app_scope(unit), None, "{unit:?}");
+        }
+    }
 
     fn cgroup(unit: &str) -> String {
         format!(

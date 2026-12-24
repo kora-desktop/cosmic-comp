@@ -12,6 +12,10 @@
 //! The binding is also an app shortcut (Ctrl+Space completes in editors), so a press is
 //! a hold only once it has lasted `HOLD_AFTER`. Until then it waits, and a shorter one
 //! goes to the focused app as the press and release it was.
+//!
+//! A second binding asks by voice instead (`inc.kora.AskByVoice1`): its words are a
+//! question for the desktop, not text for the focused app. Its holds go to the host that
+//! takes them and never to an app's claim, and start on the press, since no app wants it.
 
 use std::time::Duration;
 
@@ -22,7 +26,9 @@ use calloop::{
 use cosmic_settings_config::shortcuts;
 use futures_executor::ThreadPool;
 use futures_util::StreamExt;
-use kora_stt_client::{Announcer, BUS_NAME, HOST_NAME, Hold, Inline, InlineClaims, OBJECT_PATH};
+use kora_stt_client::{
+    Announcer, AskAnnouncer, BUS_NAME, Hold, Inline, InlineClaims, OBJECT_PATH, Purpose,
+};
 use smithay::{
     backend::input::{InputTime, KeyState},
     input::{
@@ -80,6 +86,7 @@ pub enum KeyOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Held {
     session: u32,
+    purpose: Purpose,
     /// Over an app that claimed its holds.
     inline: bool,
     key: Keysym,
@@ -95,23 +102,27 @@ pub struct SpeechToText {
     last_session: u32,
     /// Whether a dictation host owns its name, so the binding is ours to take.
     host: bool,
+    /// Whether a host takes the holds that ask, so that binding is ours too.
+    ask_host: bool,
     claims: InlineClaims,
 }
 
-/// A hold's step, and whether it goes to the app that claimed the window instead.
+/// A hold's step, what the hold is for, and whether it goes to the app that claimed the
+/// window instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Step {
     hold: Hold,
+    purpose: Purpose,
     inline: bool,
 }
 
 impl SpeechToText {
     /// Owns `inc.kora.SpeechToText1`, emits each hold in turn and follows the host.
     pub fn init(handle: &LoopHandle<'static, State>, executor: &ThreadPool) -> Self {
-        let (presence, heard) = calloop::channel::channel::<bool>();
+        let (presence, heard) = calloop::channel::channel::<(Purpose, bool)>();
         if let Err(err) = handle.insert_source(heard, |event, _, state| {
-            if let calloop::channel::Event::Msg(present) = event {
-                state.common.speech_to_text.set_host(present);
+            if let calloop::channel::Event::Msg((purpose, present)) = event {
+                state.common.speech_to_text.set_host(purpose, present);
             }
         }) {
             warn!(?err, "Failed to follow the dictation host");
@@ -133,18 +144,31 @@ impl SpeechToText {
                 }
             };
             debug!("Serving {BUS_NAME}");
-            follower.spawn_ok(follow_host(conn.clone(), presence));
-            while let Some(Step { hold, inline }) = queue.next().await {
+            for purpose in [Purpose::Dictate, Purpose::Ask] {
+                follower.spawn_ok(follow_host(conn.clone(), purpose, presence.clone()));
+            }
+            while let Some(step) = queue.next().await {
+                let Step {
+                    hold,
+                    purpose,
+                    inline,
+                } = step;
                 let Ok(emitter) = SignalEmitter::new(&conn, OBJECT_PATH) else {
                     continue;
                 };
                 let sent = if inline {
                     hold.emit_inline(&emitter).await
                 } else {
-                    hold.emit(&emitter).await
+                    hold.emit_as(purpose, &emitter).await
                 };
                 if let Err(err) = sent {
-                    warn!(?err, ?hold, inline, "Failed to signal Speech to Text");
+                    warn!(
+                        ?err,
+                        ?hold,
+                        ?purpose,
+                        inline,
+                        "Failed to signal Speech to Text"
+                    );
                 }
             }
         });
@@ -162,19 +186,30 @@ impl SpeechToText {
             hold: None,
             last_session: 0,
             host: false,
+            ask_host: false,
             claims,
         }
     }
 
     /// Whether the keyboard filter leaves `action`'s binding to the focused app.
     pub fn passes_through(&self, action: &shortcuts::Action) -> bool {
-        *action == shortcuts::Action::SpeechToText && !self.host
+        match action {
+            shortcuts::Action::SpeechToText => !self.host,
+            shortcuts::Action::AskKoraByVoice => !self.ask_host,
+            _ => false,
+        }
     }
 
-    /// A host came or went. One leaving mid-hold calls the hold off.
-    pub fn set_host(&mut self, present: bool) {
-        self.host = present;
-        if !present && let Some(hold) = &self.hold {
+    /// A host came or went. One leaving mid-hold calls its hold off.
+    pub fn set_host(&mut self, purpose: Purpose, present: bool) {
+        match purpose {
+            Purpose::Dictate => self.host = present,
+            Purpose::Ask => self.ask_host = present,
+        }
+        if !present
+            && let Some(hold) = &self.hold
+            && hold.purpose == purpose
+        {
             let session = hold.session;
             self.end(Hold::Cancelled(session));
         }
@@ -241,16 +276,37 @@ impl SpeechToText {
     /// A hold starts over `app_id`. A binding without a key cannot be held, and nothing
     /// is held without a host, even over an app that claimed its holds.
     pub fn start(&mut self, binding: &shortcuts::Binding, app_id: String) {
+        let inline = self.claims.claimed(&app_id);
+        self.begin(binding, app_id, Purpose::Dictate, inline);
+    }
+
+    /// A hold that asks starts, on the press. It is no app's, even over one that claimed
+    /// its holds: a question is never typed.
+    pub fn ask(&mut self, binding: &shortcuts::Binding, app_id: String) {
+        self.begin(binding, app_id, Purpose::Ask, false);
+    }
+
+    fn begin(
+        &mut self,
+        binding: &shortcuts::Binding,
+        app_id: String,
+        purpose: Purpose,
+        inline: bool,
+    ) {
         let Some(key) = binding.key else {
             return;
         };
-        if self.hold.is_some() || !self.host {
+        let host = match purpose {
+            Purpose::Dictate => self.host,
+            Purpose::Ask => self.ask_host,
+        };
+        if self.hold.is_some() || !host {
             return;
         }
         self.last_session = self.last_session.wrapping_add(1);
-        let inline = self.claims.claimed(&app_id);
         self.hold = Some(Held {
             session: self.last_session,
+            purpose,
             inline,
             key,
             modifiers: binding.modifiers.clone(),
@@ -318,8 +374,14 @@ impl SpeechToText {
 
     /// Every step of a hold goes where its start went.
     fn send(&self, hold: Hold) {
-        let inline = self.hold.as_ref().is_some_and(|held| held.inline);
-        let _ = self.events.unbounded_send(Step { hold, inline });
+        let Some(held) = &self.hold else {
+            return;
+        };
+        let _ = self.events.unbounded_send(Step {
+            hold,
+            purpose: held.purpose,
+            inline: held.inline,
+        });
     }
 }
 
@@ -332,11 +394,7 @@ impl State {
         time: InputTime,
     ) {
         let keyboard = seat.get_keyboard().unwrap();
-        let app_id = match keyboard.current_focus() {
-            Some(KeyboardFocusTarget::Element(mapped)) => mapped.active_window().app_id(),
-            Some(KeyboardFocusTarget::Fullscreen(surface)) => surface.app_id(),
-            _ => String::new(),
-        };
+        let app_id = focused_app(seat);
         // The key that matched the binding, as the keyboard filter matches it.
         let code = binding.key.and_then(|key| {
             keyboard.with_pressed_keysyms(|keys| {
@@ -373,6 +431,11 @@ impl State {
         }
     }
 
+    /// The binding that asks by voice went down: listening starts with it.
+    pub fn ask_binding_pressed(&mut self, seat: &Seat<State>, binding: &shortcuts::Binding) {
+        self.common.speech_to_text.ask(binding, focused_app(seat));
+    }
+
     /// A key arrived: a press still waiting was a tap, and reaches the app ahead of it.
     pub fn end_speech_wait(&mut self, seat: &Seat<State>, code: Keycode, pressed: bool) {
         if let Waited::Tap(press) = self.common.speech_to_text.waiting_key(code, pressed) {
@@ -397,30 +460,56 @@ impl State {
     }
 }
 
+/// The app id of the window with the keyboard, empty without one.
+fn focused_app(seat: &Seat<State>) -> String {
+    match seat
+        .get_keyboard()
+        .and_then(|keyboard| keyboard.current_focus())
+    {
+        Some(KeyboardFocusTarget::Element(mapped)) => mapped.active_window().app_id(),
+        Some(KeyboardFocusTarget::Fullscreen(surface)) => surface.app_id(),
+        _ => String::new(),
+    }
+}
+
 async fn serve(claims: InlineClaims) -> zbus::Result<zbus::Connection> {
     zbus::connection::Builder::session()?
         .serve_at(OBJECT_PATH, Announcer)?
+        .serve_at(OBJECT_PATH, AskAnnouncer)?
         .serve_at(OBJECT_PATH, Inline::new(claims))?
         .name(BUS_NAME)?
         .build()
         .await
 }
 
-/// Tells the loop whenever a dictation host comes or goes.
-async fn follow_host(conn: zbus::Connection, presence: calloop::channel::Sender<bool>) {
-    let mut present = match kora_stt_client::host_present(&conn).await {
-        Ok(present) => Box::pin(present),
+/// Tells the loop whenever a host for `purpose` comes or goes.
+async fn follow_host(
+    conn: zbus::Connection,
+    purpose: Purpose,
+    presence: calloop::channel::Sender<(Purpose, bool)>,
+) {
+    let present = match purpose {
+        Purpose::Dictate => kora_stt_client::host_present(&conn)
+            .await
+            .map(StreamExt::boxed),
+        Purpose::Ask => kora_stt_client::ask_host_present(&conn)
+            .await
+            .map(StreamExt::boxed),
+    };
+    let mut present = match present {
+        Ok(present) => present,
         Err(err) => {
             warn!(
                 ?err,
-                "Failed to follow {HOST_NAME}; the binding stays with apps"
+                "Failed to follow {}; the binding stays with apps",
+                purpose.host_name()
             );
             return;
         }
     };
     while let Some(now) = present.next().await {
-        debug!(present = now, "Dictation host");
-        if presence.send(now).is_err() {
+        debug!(present = now, ?purpose, "Voice host");
+        if presence.send((purpose, now)).is_err() {
             return;
         }
     }
@@ -442,7 +531,7 @@ mod tests {
 
     fn speech() -> (SpeechToText, Queue) {
         let (mut speech, queue) = without_host();
-        speech.set_host(true);
+        speech.set_host(Purpose::Dictate, true);
         (speech, queue)
     }
 
@@ -591,11 +680,11 @@ mod tests {
     #[test]
     fn the_host_coming_and_going_mid_session() {
         let (mut speech, mut queue) = without_host();
-        speech.set_host(true);
+        speech.set_host(Purpose::Dictate, true);
         speech.start(&ctrl_space(), String::new());
         assert!(speech.is_holding());
 
-        speech.set_host(false);
+        speech.set_host(Purpose::Dictate, false);
         assert!(!speech.is_holding());
         assert!(speech.passes_through(&shortcuts::Action::SpeechToText));
         assert_eq!(
@@ -613,7 +702,7 @@ mod tests {
             KeyOutcome::Pass
         );
 
-        speech.set_host(true);
+        speech.set_host(Purpose::Dictate, true);
         speech.start(&ctrl_space(), String::new());
         assert_eq!(
             sent(&mut queue),
@@ -627,7 +716,7 @@ mod tests {
     #[test]
     fn a_host_leaving_between_holds_announces_nothing() {
         let (mut speech, mut queue) = speech();
-        speech.set_host(false);
+        speech.set_host(Purpose::Dictate, false);
         assert!(sent(&mut queue).is_empty());
     }
 
@@ -639,7 +728,11 @@ mod tests {
         speech.key(false, true, Keysym::space, &ctrl(true));
         speech.start(&ctrl_space(), "inc.kora.Mail".into());
         speech.key(true, false, Keysym::Escape, &ctrl(true));
-        let step = |hold, inline| Step { hold, inline };
+        let step = |hold, inline| Step {
+            hold,
+            purpose: Purpose::Dictate,
+            inline,
+        };
         let started = |session, app_id: &str| Hold::Started {
             session,
             app_id: app_id.into(),
@@ -661,7 +754,7 @@ mod tests {
         let (mut speech, mut queue) = speech();
         speech.claims.add("inc.kora.Game", ":1.7");
         speech.start(&ctrl_space(), "inc.kora.Game".into());
-        speech.set_host(false);
+        speech.set_host(Purpose::Dictate, false);
         let inline: Vec<bool> = steps(&mut queue).iter().map(|s| s.inline).collect();
         assert_eq!(inline, [true, true]);
     }
@@ -804,7 +897,7 @@ mod tests {
         let wait = speech
             .press(&ctrl_space(), String::new(), space_down())
             .unwrap();
-        speech.set_host(false);
+        speech.set_host(Purpose::Dictate, false);
         assert_eq!(speech.held(wait), Waited::Tap(space_down()));
         assert!(!speech.is_holding());
         assert!(sent(&mut queue).is_empty());
@@ -817,12 +910,113 @@ mod tests {
             speech.press(&ctrl_space(), String::new(), space_down()),
             None
         );
-        speech.set_host(true);
+        speech.set_host(Purpose::Dictate, true);
         speech.start(&ctrl_space(), String::new());
         assert_eq!(
             speech.press(&ctrl_space(), String::new(), space_down()),
             None
         );
         assert_eq!(speech.waiting_key(key(SPACE), false), Waited::Kept);
+    }
+
+    fn asking() -> (SpeechToText, Queue) {
+        let (mut speech, queue) = without_host();
+        speech.set_host(Purpose::Ask, true);
+        (speech, queue)
+    }
+
+    fn super_alt_space() -> shortcuts::Binding {
+        shortcuts::Binding::from_str("Super+Alt+space").unwrap()
+    }
+
+    fn super_alt(logo: bool, alt: bool) -> ModifiersState {
+        ModifiersState {
+            logo,
+            alt,
+            ..Default::default()
+        }
+    }
+
+    /// Whichever key comes up first, the question is finished once.
+    #[test]
+    fn letting_go_of_any_key_finishes_a_question() {
+        for (binding_key, sym, left) in [
+            (true, Keysym::space, super_alt(true, true)),
+            (false, Keysym::Super_L, super_alt(false, true)),
+            (false, Keysym::Alt_L, super_alt(true, false)),
+        ] {
+            let (mut speech, mut queue) = asking();
+            speech.ask(&super_alt_space(), String::new());
+            assert!(speech.is_holding(), "listening starts on the press");
+            speech.key(false, binding_key, sym, &left);
+            speech.key(false, false, Keysym::Alt_L, &super_alt(false, false));
+            let steps = steps(&mut queue);
+            assert!(steps.iter().all(|step| step.purpose == Purpose::Ask));
+            assert_eq!(steps.len(), 2);
+            assert_eq!(steps[1].hold, Hold::Finished(1));
+        }
+    }
+
+    /// An app that dictates into its own field never gets a question.
+    #[test]
+    fn a_question_ignores_an_apps_claim() {
+        let (events, mut queue) = futures_channel::mpsc::unbounded();
+        let claims = InlineClaims::default();
+        let mut speech = SpeechToText::with_events(events, claims.clone());
+        speech.set_host(Purpose::Dictate, true);
+        speech.set_host(Purpose::Ask, true);
+        claims.add("inc.kora.Write", ":1.7");
+
+        speech.ask(&super_alt_space(), "inc.kora.Write".into());
+        speech.cancel();
+        speech.start(&ctrl_space(), "inc.kora.Write".into());
+        let went: Vec<_> = steps(&mut queue)
+            .iter()
+            .map(|step| (step.purpose, step.inline))
+            .collect();
+        assert_eq!(
+            went,
+            [
+                (Purpose::Ask, false),
+                (Purpose::Ask, false),
+                (Purpose::Dictate, true)
+            ]
+        );
+    }
+
+    /// Each binding is ours only while its own host is there.
+    #[test]
+    fn each_binding_waits_for_its_own_host() {
+        let (mut speech, mut queue) = speech();
+        assert!(!speech.passes_through(&shortcuts::Action::SpeechToText));
+        assert!(speech.passes_through(&shortcuts::Action::AskKoraByVoice));
+        speech.ask(&super_alt_space(), String::new());
+        assert!(!speech.is_holding());
+
+        speech.set_host(Purpose::Ask, true);
+        assert!(!speech.passes_through(&shortcuts::Action::AskKoraByVoice));
+        speech.ask(&super_alt_space(), String::new());
+        speech.set_host(Purpose::Dictate, false);
+        assert!(speech.is_holding(), "dictation leaving is not its end");
+        speech.set_host(Purpose::Ask, false);
+        assert!(!speech.is_holding());
+        assert_eq!(sent(&mut queue).last(), Some(&Hold::Cancelled(1)));
+    }
+
+    #[test]
+    fn escape_calls_a_question_off_and_a_repeat_does_not() {
+        let (mut speech, mut queue) = asking();
+        speech.ask(&super_alt_space(), String::new());
+        let held = super_alt(true, true);
+        assert_eq!(
+            speech.key(true, true, Keysym::space, &held),
+            KeyOutcome::Swallow
+        );
+        assert!(speech.is_holding());
+        assert_eq!(
+            speech.key(true, false, Keysym::Escape, &held),
+            KeyOutcome::Swallow
+        );
+        assert_eq!(sent(&mut queue).last(), Some(&Hold::Cancelled(1)));
     }
 }

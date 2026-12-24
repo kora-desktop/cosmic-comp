@@ -123,6 +123,7 @@ mod tests {
             ("Super+Shift+m", shortcuts::Action::MoveToDesktop),
             ("Super+F10", shortcuts::Action::FocusHalo),
             ("Ctrl+space", shortcuts::Action::SpeechToText),
+            ("Super+Alt+space", shortcuts::Action::AskKoraByVoice),
             (
                 "Super+Ctrl+Up",
                 shortcuts::Action::Focus(shortcuts::action::FocusDirection::Up),

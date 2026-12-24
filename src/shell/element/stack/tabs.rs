@@ -15,6 +15,7 @@ use iced_core::{
 
 use crate::comp_theme::CompTheme;
 use crate::utils::iced::CompElement;
+use icetron_p::icetron_themes::icons::{CHEVRON_LEFT, CHEVRON_RIGHT};
 use icetron_p::prelude::{ButtonIconSize, ButtonIconType, IconButton, Source};
 
 use keyframe::{ease, functions::EaseInOutCubic};
@@ -113,8 +114,7 @@ where
     pub fn new(
         tabs: impl ExactSizeIterator<Item = Tab<Message>>,
         active: usize,
-        _activated: bool,
-        _group_focused: bool,
+        in_use: bool,
         theme: &'a CompTheme,
     ) -> Self {
         let tabs = tabs.into_iter().enumerate().map(|(i, tab)| {
@@ -123,18 +123,18 @@ where
             } else {
                 tab.non_active()
             };
-            Element::new(tab.internal(i, theme))
+            Element::new(tab.internal(i, in_use, theme))
         });
 
         let prev_button: CompElement<'_, Message> =
-            IconButton::new(Source::named("go-previous-symbolic", 16.0), &**theme)
+            IconButton::new(Source::Memory(CHEVRON_LEFT.bytes), &**theme)
                 .on_press(Message::scroll_back())
                 .button_type(ButtonIconType::Ghost)
                 .size(ButtonIconSize::Small)
                 .into();
 
         let next_button: CompElement<'_, Message> =
-            IconButton::new(Source::named("go-next-symbolic", 16.0), &**theme)
+            IconButton::new(Source::Memory(CHEVRON_RIGHT.bytes), &**theme)
                 .on_press(Message::scroll_further())
                 .button_type(ButtonIconType::Ghost)
                 .size(ButtonIconSize::Small)
@@ -781,7 +781,7 @@ mod tests {
         let dot = iced_core::image::Handle::from_rgba(1, 1, vec![255; 4]);
         let icon = |i| (i % 2 == 0).then(|| AppIcon::Image(dot.clone()));
         let tabs = (0..tabs).map(|i| Tab::new(format!("Tab {i}"), icon(i), Id::unique()));
-        let strip: CompElement<'_, Message> = Element::new(Tabs::new(tabs, 0, true, true, &theme));
+        let strip: CompElement<'_, Message> = Element::new(Tabs::new(tabs, 0, true, &theme));
         let cursor = mouse::Cursor::Available(Point::new(x, 20.0));
         let mut ui =
             UserInterface::build(strip, Size::new(width, 40.0), Cache::new(), &mut renderer);

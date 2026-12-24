@@ -1419,6 +1419,24 @@ impl Program for CosmicStackInternal {
     }
 }
 
+/// A control of the row. As in a window's own header it rests softer while the stack is not in
+/// use, and takes its full colour under the pointer.
+fn control_style<'a>(
+    theme: &'a CompTheme,
+    radius: f32,
+    rest: Color,
+) -> impl Fn(&iced_core::Theme, button::Status) -> button::Style + 'a {
+    let ghost = icetron_p::prelude::ghost_button_style(&**theme, radius);
+    let full = theme.text_secondary();
+    move |theme, status| button::Style {
+        text_color: match status {
+            button::Status::Hovered | button::Status::Pressed => full,
+            _ => rest,
+        },
+        ..ghost(theme, status)
+    }
+}
+
 #[derive(Debug)]
 pub struct DefaultDecorations;
 
@@ -1434,7 +1452,7 @@ impl Decorations<CosmicStackInternal, Message> for DefaultDecorations {
         };
         let active = stack.active.load(Ordering::SeqCst);
         let group_focused = stack.group_focused.load(Ordering::SeqCst);
-        let _activated = stack.activated.load(Ordering::SeqCst);
+        let in_use = group_focused || stack.activated.load(Ordering::SeqCst);
         let maximized = windows[active].is_maximized(false);
 
         // Build the tab strip
@@ -1453,8 +1471,7 @@ impl Decorations<CosmicStackInternal, Message> for DefaultDecorations {
                     .on_close(Message::Close(i))
                 }),
                 active,
-                windows[active].is_activated(false),
-                group_focused,
+                in_use,
                 theme,
             )
             .id(SCROLLABLE_ID.clone())
@@ -1473,17 +1490,18 @@ impl Decorations<CosmicStackInternal, Message> for DefaultDecorations {
         use icetron_p::icetron_themes::icons::{
             COPY as UNMAXIMIZE, MINUS as MINIMIZE, SQUARE as MAXIMIZE, X as CLOSE,
         };
-        use icetron_p::prelude::{ghost_button_style, icon_svg};
 
         let icon_size = theme.ui_size_icon_2xs();
         let btn_size = theme.ui_size_icon_2md();
         let btn_radius = theme.radii_max();
-        let icon_color = theme.text_secondary();
+        let rest_color = theme
+            .text_secondary()
+            .scale_alpha(theme.header_rest_opacity(in_use));
         let error_color = theme.feedback_error_primary();
         let error_bg = theme.feedback_error_tertiary();
 
         let minimize_btn: CompElement<'a, Message> = button(
-            container(icon_svg(MINIMIZE, icon_size, icon_color))
+            container(icon_svg_inherit(MINIMIZE, icon_size))
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
         )
@@ -1491,12 +1509,12 @@ impl Decorations<CosmicStackInternal, Message> for DefaultDecorations {
         .padding(0.0)
         .height(Length::Fixed(btn_size))
         .width(Length::Fixed(btn_size))
-        .style(ghost_button_style(&**theme, btn_radius))
+        .style(control_style(theme, btn_radius, rest_color))
         .into();
 
         let maximize_icon = if maximized { UNMAXIMIZE } else { MAXIMIZE };
         let maximize_btn: CompElement<'a, Message> = button(
-            container(icon_svg(maximize_icon, icon_size, icon_color))
+            container(icon_svg_inherit(maximize_icon, icon_size))
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
         )
@@ -1504,7 +1522,7 @@ impl Decorations<CosmicStackInternal, Message> for DefaultDecorations {
         .padding(0.0)
         .height(Length::Fixed(btn_size))
         .width(Length::Fixed(btn_size))
-        .style(ghost_button_style(&**theme, btn_radius))
+        .style(control_style(theme, btn_radius, rest_color))
         .into();
 
         let close_btn: CompElement<'a, Message> = button(
@@ -1526,7 +1544,7 @@ impl Decorations<CosmicStackInternal, Message> for DefaultDecorations {
             _ => button::Style {
                 background: None,
                 border: Border::default().rounded(btn_radius),
-                text_color: icon_color,
+                text_color: rest_color,
                 ..Default::default()
             },
         })

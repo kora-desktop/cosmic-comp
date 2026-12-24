@@ -3186,7 +3186,7 @@ impl State {
                     continue;
                 }
 
-                // Likewise Speech to Text, while no dictation host is listening.
+                // Likewise Speech to Text and asking by voice, while no host is listening.
                 if self.common.speech_to_text.passes_through(action) {
                     continue;
                 }

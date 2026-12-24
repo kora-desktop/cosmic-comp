@@ -25,7 +25,7 @@
 //!   a default rather than an allowlist, so nothing has to be enumerated, and
 //!   it means this changes no behaviour until workspaces are switched on.
 
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
 /// The workspace a client on this socket belongs to, or `None` for
@@ -114,6 +114,35 @@ pub(crate) fn peer_pid(stream: &UnixStream) -> Option<u32> {
     }
 }
 
+/// A pidfd of the process that connected `stream`; `None` once it is gone, or on a kernel
+/// that cannot say.
+pub(crate) fn peer_pidfd(stream: &UnixStream) -> Option<OwnedFd> {
+    let mut fd: libc::c_int = -1;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: the kernel writes one int, and the fd it names is new and ours alone.
+    unsafe {
+        let rc = libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERPIDFD,
+            (&raw mut fd).cast(),
+            &raw mut len,
+        );
+        (rc == 0 && fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
+    }
+}
+
+/// Whether the process behind `pidfd` still runs, so its pid cannot name another one yet.
+pub(crate) fn still_runs(pidfd: &OwnedFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, and no wait. A pidfd turns readable when its process exits.
+    unsafe { libc::poll(&raw mut poll, 1, 0) == 0 }
+}
+
 /// Is a client belonging to `client` visible while `active` is on screen?
 ///
 /// Either side being `None` shows it: a machine-plane client belongs to no
@@ -165,6 +194,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_s_process_runs_until_it_exits() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        assert!(still_runs(&peer_pidfd(&ours).unwrap()));
+
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = rustix::process::Pid::from_child(&child);
+        let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
+        assert!(still_runs(&pidfd));
+        // Its input closed, it ends.
+        child.wait().unwrap();
+        assert!(!still_runs(&pidfd));
+    }
 
     /// A cgroup nobody could read must not pass for the machine's.
     #[test]

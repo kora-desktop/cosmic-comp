@@ -105,12 +105,12 @@ xdg = "^3.0"
 xkbcommon = "0.9"
 zbus = "5.14.0"
 # Kora's D-Bus contracts, from the client crates in kora-sdk (MIT).
-kora-capture-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
-kora-notifications-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
-kora-stt-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
-kora-game-mode-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
-kora-workspaces-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "302e8df2556353c9b66bb694d4e448985bdf0dca" }
-kora-window-places-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a739baf795d2707388b804926686a259d3b8826f" }
+kora-capture-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
+kora-notifications-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
+kora-stt-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a941eca208d2518ba78fb33dd7bbe45c44bcc570" }
+kora-game-mode-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
+kora-workspaces-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
+kora-window-places-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
 memmap2 = "0.9"
 profiling = { version = "1.0" }
 rustix = { version = "1.1.4", features = ["fs", "process", "thread"] }
@@ -251,7 +251,7 @@ iced_renderer = { git = "https://github.com/playtron-os/iced.git" }
 iced_runtime = { git = "https://github.com/playtron-os/iced.git" }
 iced_widget = { git = "https://github.com/playtron-os/iced.git" }
 [patch."https://github.com/pop-os/cosmic-settings-daemon"]
-cosmic-settings-config = { git = "https://github.com/playtron-os/cosmic-settings-daemon", rev = "9f1cb97bb955527e1f06397faae74068cfe9503f" }
+cosmic-settings-config = { git = "https://github.com/playtron-os/cosmic-settings-daemon", rev = "c0103f7bf96e3460047f58457c1cffddce92431c" }
 [patch.crates-io]
 smithay-egui = { git = "https://github.com/Smithay/smithay-egui.git", rev = "6511552" }
 smithay = { git = "https://github.com/playtron-os/smithay.git", rev = "68313cacb5bd7e874fd10684ea2bdb9934367e9b" }

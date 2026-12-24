@@ -1142,7 +1142,7 @@ dependencies = [
 [[package]]
 name = "cosmic-settings-config"
 version = "0.1.0"
-source = "git+https://github.com/playtron-os/cosmic-settings-daemon?rev=9f1cb97bb955527e1f06397faae74068cfe9503f#9f1cb97bb955527e1f06397faae74068cfe9503f"
+source = "git+https://github.com/playtron-os/cosmic-settings-daemon?rev=c0103f7bf96e3460047f58457c1cffddce92431c#c0103f7bf96e3460047f58457c1cffddce92431c"
 dependencies = [
  "cosmic-config",
  "ron 0.11.0",
@@ -3824,9 +3824,10 @@ dependencies = [
 [[package]]
 name = "kora-capture-client"
 version = "0.1.0"
-source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=a739baf795d2707388b804926686a259d3b8826f#a739baf795d2707388b804926686a259d3b8826f"
+source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d#751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d"
 dependencies = [
  "futures-util",
+ "rustix 1.1.4",
  "serde",
  "zbus",
 ]
@@ -3834,7 +3835,7 @@ dependencies = [
 [[package]]
 name = "kora-game-mode-client"
 version = "1.0.0"
-source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=a739baf795d2707388b804926686a259d3b8826f#a739baf795d2707388b804926686a259d3b8826f"
+source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d#751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d"
 dependencies = [
  "futures-util",
  "zbus",
@@ -3843,7 +3844,7 @@ dependencies = [
 [[package]]
 name = "kora-notifications-client"
 version = "0.1.0"
-source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=a739baf795d2707388b804926686a259d3b8826f#a739baf795d2707388b804926686a259d3b8826f"
+source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d#751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d"
 dependencies = [
  "serde",
  "zbus",
@@ -3852,7 +3853,7 @@ dependencies = [
 [[package]]
 name = "kora-stt-client"
 version = "1.1.0"
-source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=a739baf795d2707388b804926686a259d3b8826f#a739baf795d2707388b804926686a259d3b8826f"
+source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=a941eca208d2518ba78fb33dd7bbe45c44bcc570#a941eca208d2518ba78fb33dd7bbe45c44bcc570"
 dependencies = [
  "futures-util",
  "zbus",
@@ -3861,7 +3862,7 @@ dependencies = [
 [[package]]
 name = "kora-window-places-client"
 version = "0.1.0"
-source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=a739baf795d2707388b804926686a259d3b8826f#a739baf795d2707388b804926686a259d3b8826f"
+source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d#751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d"
 dependencies = [
  "zbus",
 ]
@@ -3869,9 +3870,12 @@ dependencies = [
 [[package]]
 name = "kora-workspaces-client"
 version = "0.1.0"
-source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=302e8df2556353c9b66bb694d4e448985bdf0dca#302e8df2556353c9b66bb694d4e448985bdf0dca"
+source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d#751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d"
 dependencies = [
+ "async-io",
  "futures-util",
+ "serde",
+ "sha2 0.10.9",
  "zbus",
 ]
 

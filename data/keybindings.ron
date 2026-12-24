@@ -114,6 +114,7 @@
     (modifiers: [Super], key: "space"): System(Spotlight),
     (modifiers: [Super], key: "semicolon"): System(EmojiPicker),
     (modifiers: [Super, Shift], key: "space"): System(InputSourceSwitch),
+    (modifiers: [Super, Alt], key: "space"): AskKoraByVoice,
     (modifiers: [Super], key: "t"): System(Terminal),
 
     (modifiers: [Super]): System(AppLibrary),

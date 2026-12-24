@@ -305,17 +305,21 @@ fn encode(capture: &Capture) -> anyhow::Result<Vec<u8>> {
 /// Write `png` into `directory` as `stem`. A name that is taken gets a counter
 /// rather than replacing the earlier capture.
 fn save(directory: &Path, stem: &str, png: &[u8]) -> Option<PathBuf> {
-    if let Err(err) = std::fs::create_dir_all(directory) {
-        warn!(
-            ?err,
-            ?directory,
-            "Failed to create the screenshot directory"
-        );
-        return None;
-    }
+    let folder = match super::held::Folder::make(directory) {
+        Ok(folder) => folder,
+        Err(err) => {
+            warn!(
+                ?err,
+                ?directory,
+                "Failed to create the screenshot directory"
+            );
+            return None;
+        }
+    };
     let created = (0..NAME_ATTEMPTS).find_map(|attempt| {
-        let path = directory.join(file_name(stem, attempt));
-        match std::fs::File::create_new(&path) {
+        let name = file_name(stem, attempt);
+        let path = directory.join(&name);
+        match folder.create(&name) {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
             result => Some(result.map(|file| (file, path))),
         }

@@ -377,15 +377,17 @@ fn begin(
         report(state, Err("HOME is not set".into()));
         return;
     };
-    if let Err(err) = std::fs::create_dir_all(&destination.save_to) {
-        report(state, Err(err.to_string()));
-        return;
-    }
+    let path = match destination.partial(&jiff::Zoned::now()) {
+        Ok(path) => path,
+        Err(err) => {
+            report(state, Err(err.to_string()));
+            return;
+        }
+    };
     if caller == Caller::Game && short_of_space(&destination.save_to) {
         report(state, Err("No space left for a recording".into()));
         return;
     }
-    let path = destination.partial(&jiff::Zoned::now());
     write_poster(state, surface, &destination.poster_of(&path));
 
     surface.set_recording(Recording::Starting);

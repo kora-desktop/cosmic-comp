@@ -220,15 +220,14 @@ impl Shell {
         {
             return false;
         }
-        let over_game = self.outputs().any(|output| {
+        let covered_game = self.outputs().find_map(|output| {
             let gm = self.game_mode_for(output);
-            self.game_mode_on_screen(output)
+            (self.game_mode_on_screen(output)
                 && crate::shell::edge_reveal::game_mode_shows_game(gm.active, gm.app_id)
-                && layer_map_for_output(output).layers().any(|l| l == layer)
+                && layer_map_for_output(output).layers().any(|l| l == layer))
+            .then_some(gm)
         });
-        !over_game
-            || crate::dbus::game_mode::launcher_client(self)
-                .is_some_and(|launcher| launcher == client)
+        covered_game.is_none_or(|gm| crate::dbus::game_mode::Launcher::of(self, gm).is(&client))
     }
 
     /// Set the keyboard focus to the given target

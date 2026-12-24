@@ -48,6 +48,8 @@ const TEXT_BREAKPOINT: f32 = 44.0;
 pub(super) struct TabStyle {
     pub background: Option<Color>,
     pub text_color: Color,
+    /// The strength of what is not text, such as the app's icon.
+    pub rest: f32,
     pub radius: f32,
     pub title: TextStyle,
 }
@@ -57,6 +59,7 @@ impl TabStyle {
         TabStyle {
             background: Some(theme.surface_color()),
             text_color: theme.on_bg_color(),
+            rest: 1.0,
             radius: theme.radius_s()[0],
             title: title_style(theme, FRONT_TITLE_WEIGHT),
         }
@@ -66,8 +69,19 @@ impl TabStyle {
         TabStyle {
             background: None,
             text_color: theme.on_surface_color(),
+            rest: 1.0,
             radius: theme.radius_s()[0],
             title: title_style(theme, BACKGROUND_TITLE_WEIGHT),
+        }
+    }
+
+    /// The same tab while its stack is not in use, softened as a background window's header.
+    fn behind(self, theme: &CompTheme) -> Self {
+        TabStyle {
+            text_color: theme.text_tertiary(),
+            rest: theme.header_rest_opacity(false),
+            title: title_style(theme, BACKGROUND_TITLE_WEIGHT),
+            ..self
         }
     }
 }
@@ -128,12 +142,20 @@ impl<Message: TabMessage + 'static> Tab<Message> {
     }
 
     /// Convert into the internal widget with pre-computed style.
-    pub(super) fn internal(self, idx: usize, theme: &CompTheme) -> TabInternal<Message> {
-        let style = if self.active {
+    pub(super) fn internal(
+        self,
+        idx: usize,
+        in_use: bool,
+        theme: &CompTheme,
+    ) -> TabInternal<Message> {
+        let mut style = if self.active {
             TabStyle::active(theme)
         } else {
             TabStyle::inactive(theme)
         };
+        if !in_use {
+            style = style.behind(theme);
+        }
 
         TabInternal {
             id: self.id,
@@ -141,9 +163,14 @@ impl<Message: TabMessage + 'static> Tab<Message> {
                 AppIcon::Svg { bytes, symbolic } => {
                     let mut mark = svg::Svg::new(svg::Handle::from_memory(bytes));
                     mark.color = symbolic.then_some(style.text_color);
+                    if !symbolic {
+                        mark.opacity = style.rest;
+                    }
                     TabIcon::Vector(mark)
                 }
-                AppIcon::Image(handle) => TabIcon::Raster(handle),
+                AppIcon::Image(handle) => {
+                    TabIcon::Raster(image::Image::new(handle).opacity(style.rest))
+                }
             }),
             title: self.title,
             idx,
@@ -159,7 +186,7 @@ impl<Message: TabMessage + 'static> Tab<Message> {
 /// An app's icon, ready to draw.
 enum TabIcon {
     Vector(svg::Svg),
-    Raster(image::Handle),
+    Raster(image::Image),
 }
 
 /// Local widget state stored in the tree.
@@ -430,9 +457,7 @@ where
             };
             match icon {
                 TabIcon::Vector(mark) => renderer.draw_svg(mark.clone(), icon_bounds, bounds),
-                TabIcon::Raster(handle) => {
-                    renderer.draw_image(image::Image::new(handle.clone()), icon_bounds, bounds);
-                }
+                TabIcon::Raster(mark) => renderer.draw_image(mark.clone(), icon_bounds, bounds),
             }
             text_x = content_x + ICON_SIZE + ICON_GAP;
         }
@@ -468,10 +493,7 @@ where
         if bounds.width >= CLOSE_BREAKPOINT && self.close_message.is_some() {
             let close_x = bounds.x + bounds.width - H_PADDING - CLOSE_ICON_SIZE;
             let close_y = center_y - CLOSE_ICON_SIZE / 2.0;
-            let close_color = Color {
-                a: 0.6,
-                ..self.style.text_color
-            };
+            let close_color = self.style.text_color.scale_alpha(0.6);
             let close_bounds = Rectangle {
                 x: close_x,
                 y: close_y,
@@ -517,11 +539,25 @@ mod tests {
     use crate::shell::element::stack::Message;
 
     #[test]
+    fn a_tab_is_softer_while_its_stack_is_not_in_use() {
+        let theme = CompTheme::default();
+        let front = |in_use| {
+            let tab = Tab::<Message>::new("Notes", None, Id::unique()).active();
+            tab.internal(0, in_use, &theme).style
+        };
+        assert_eq!(front(true).text_color, theme.on_bg_color());
+        assert_eq!(front(true).rest, 1.0);
+        assert_eq!(front(false).text_color, theme.text_tertiary());
+        assert!(front(false).rest < 1.0);
+        assert_eq!(front(false).background, front(true).background);
+    }
+
+    #[test]
     fn a_name_that_does_not_fit_its_tab_is_cut() {
         let theme = CompTheme::default();
         let renderer = iced_tiny_skia::Renderer::new(iced_core::Font::DEFAULT, 16.0.into());
         let title = "Notes for the whole team, second draft with every comment";
-        let mut tab = Tab::<Message>::new(title, None, Id::unique()).internal(0, &theme);
+        let mut tab = Tab::<Message>::new(title, None, Id::unique()).internal(0, true, &theme);
         let mut tree = Tree::new(&tab as &dyn Widget<Message, _, _>);
         for (width, cut) in [(1000.0, false), (150.0, true), (1000.0, false)] {
             let size = Size::new(width, 40.0);
