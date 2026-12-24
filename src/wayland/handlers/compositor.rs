@@ -571,7 +571,7 @@ impl CompositorHandler for State {
         // to Exclusive on an already-visible surface would otherwise be
         // missed.  We track which surfaces already had focus granted to
         // avoid stealing focus on every subsequent frame commit.
-        let mut gave_up_keyboard = false;
+        let mut takes_no_keys = false;
         let layer_focus_target = layer_output.as_ref().and_then(|output| {
             let map = layer_map_for_output(output);
             let layer = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)?;
@@ -588,6 +588,7 @@ impl CompositorHandler for State {
                     current.keyboard_interactivity == KeyboardInteractivity::None,
                 )
             });
+            takes_no_keys = wants_none;
             if wants_exclusive {
                 // Only grant focus once per Exclusive transition
                 if shell.exclusive_focus_granted.insert(surface_id) {
@@ -597,7 +598,7 @@ impl CompositorHandler for State {
                 }
             } else {
                 // Interactivity dropped below Exclusive — clear tracking
-                gave_up_keyboard = shell.exclusive_focus_granted.remove(&surface_id) && wants_none;
+                shell.exclusive_focus_granted.remove(&surface_id);
             }
             None
         });
@@ -626,8 +627,9 @@ impl CompositorHandler for State {
         }
         self.capture_committed(surface);
 
-        // One that stays up without the keyboard, as a screenshot's flash does, hands it on too.
-        if unmapped_layer || gave_up_keyboard {
+        // One that stays up but lets go of the keyboard, as a screenshot's flash or a panel
+        // folded to a pill does, hands it on too.
+        if unmapped_layer || takes_no_keys {
             Common::refocus_off_closed_surface(self, &surface.id());
         }
         if let Some((target, seat)) = layer_focus_target {

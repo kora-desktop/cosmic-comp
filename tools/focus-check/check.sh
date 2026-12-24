@@ -139,6 +139,22 @@ typed r
 saw "$window" "read 6" ||
 	{ echo "FAIL: a read of the replaced copy's offer gave '$(grep '^read' "$window")'" >&2; fail=1; }
 
+# A surface that took the keyboard on demand and stays up without it, as a panel does when it
+# folds to a pill. It covers the screen, so it goes before the next step.
+"$hl" run "$bin" overlay fold >"$CC_STATE/fold.pid"
+sleep 0.2
+fold=$(latest)
+saw "$fold" "keyboard enter" || { echo "focus-check: the folding surface never got the keyboard" >&2; exit 1; }
+typed Escape
+gone "$fold" folded || { echo "focus-check: the surface did not fold" >&2; exit 1; }
+t0=$(now)
+typed f
+t1=$(now)
+arrived 33 "the surface folded" $((t1 - t0))
+# Its group: the harness may run it inside bwrap.
+kill -TERM -- "-$(tail -n1 "$CC_STATE/fold.pid")"
+sleep 0.5
+
 # A bar on the first output; a click on it opens a popup with the keyboard.
 "$hl" move $((half / 4)) $((height / 2))
 "$hl" run "$bin" popup >/dev/null
