@@ -1732,7 +1732,7 @@ impl SpaceElement for CosmicStack {
         })
     }
     fn refresh(&self) {
-        let resized = self.0.with_program(|p| {
+        let (resized, icon_found) = self.0.with_program(|p| {
             let mut windows = p.windows.lock().unwrap();
             let count = windows.len();
             let active = drop_dead_tabs(&mut windows, p.active.load(Ordering::SeqCst));
@@ -1750,12 +1750,18 @@ impl SpaceElement for CosmicStack {
 
                 SpaceElement::refresh(w)
             });
-            resized
+            let news = windows
+                .iter()
+                .filter(|w| super::window::is_tab_icon_news(w));
+            (resized, news.count() > 0)
         });
-        // Only here: the program is locked inside `with_program`, and both lock it again.
+        // Only here: the program is locked inside `with_program`, and all lock it again.
         if let Some(size) = resized {
             self.0.resize(size);
             self.0.force_redraw();
+        }
+        if icon_found {
+            self.0.force_update();
         }
         SpaceElement::refresh(&self.0);
     }

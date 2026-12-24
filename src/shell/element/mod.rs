@@ -148,6 +148,7 @@ pub use self::stack::CosmicStack;
 pub mod window;
 pub use self::window::CosmicWindow;
 pub mod header_bar;
+pub(crate) mod looks;
 pub mod resize_indicator;
 pub mod stack_hover;
 pub mod swap_indicator;

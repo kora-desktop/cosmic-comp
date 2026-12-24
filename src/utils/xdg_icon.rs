@@ -1,25 +1,39 @@
 //! XDG icon resolution — delegates to `icetron_p::utils::icons`.
 //!
 //! Provides convenience wrappers that produce iced `Svg` widgets from
-//! freedesktop icon names. The underlying `lookup_icon` caches resolved paths,
-//! so a repeated lookup costs a file check.
+//! freedesktop icon names.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+};
 
 use iced_core::{Color, Length, svg};
 use iced_widget::Svg;
 
-/// Resolve a symbolic icon name to a filesystem path (cached inside `lookup_icon`).
+use crate::shell::element::{header_bar::AppIcon, looks::Looks};
+
+/// Resolve a symbolic icon name to a filesystem path (cached inside `lookup_icon`). A name
+/// that is not cached reads the disk, so never on the main thread.
 pub fn resolve_icon_path(name: &str, size: f32) -> Option<std::path::PathBuf> {
     icetron_p::utils::icons::lookup_icon(name, size)
 }
 
-/// Create an SVG handle for a named icon. Not cached by name: `lookup_icon` already caches
-/// and finds an app installed or moved since, which a name cache would hide.
-pub fn icon_handle(name: &str) -> Option<svg::Handle> {
-    icetron_p::utils::icons::lookup_icon(name, 48.0).map(svg::Handle::from_path)
+/// Create an SVG handle for one of the compositor's own glyphs, once another thread found it.
+fn icon_handle(name: &str) -> Option<svg::Handle> {
+    static GLYPHS: LazyLock<Mutex<HashMap<String, Arc<Looks>>>> = LazyLock::new(Default::default);
+    let mut glyphs = GLYPHS.lock().unwrap();
+    let looks = glyphs
+        .entry(name.to_owned())
+        .or_insert_with(|| Looks::of_icon(name));
+    match looks.icon()? {
+        AppIcon::Svg { bytes, .. } => Some(svg::Handle::from_memory(bytes)),
+        AppIcon::Image(_) => None,
+    }
 }
 
 /// Create an Svg widget for a named icon at the given size.
-/// If the icon is not found, returns a placeholder empty widget.
+/// Until the icon is found, returns a placeholder empty widget.
 pub fn named_icon<'a>(name: &str, size: impl Into<Length>) -> Svg<'a, iced_core::Theme> {
     let size = size.into();
     match icon_handle(name) {
