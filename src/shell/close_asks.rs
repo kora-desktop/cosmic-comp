@@ -147,10 +147,11 @@ impl<W, K> Default for CloseAsks<W, K> {
 }
 
 impl<W: Clone + PartialEq, K: Clone + PartialEq> CloseAsks<W, K> {
-    /// The newest connection to register in a workspace is the one asked. Whether it is new.
+    /// The newest connection to register in a workspace is the one asked, and once it leaves the
+    /// one before. Whether it is new.
     pub fn add_asker(&mut self, name: String, pid: u32, workspace: Option<String>) -> bool {
         let new = self.askers.iter().all(|asker| asker.name != name);
-        self.askers.retain(|asker| asker.workspace != workspace);
+        self.askers.retain(|asker| asker.name != name);
         self.askers.push(Asker {
             name,
             pid,
@@ -211,7 +212,7 @@ impl<W: Clone + PartialEq, K: Clone + PartialEq> CloseAsks<W, K> {
         // One outside every workspace answers for all of them, one inside only for its own.
         let asker = [&game.workspace, &None]
             .into_iter()
-            .find_map(|workspace| self.askers.iter().find(|a| a.workspace == *workspace));
+            .find_map(|workspace| (self.askers.iter().rev()).find(|a| a.workspace == *workspace));
         let Some(asker) = asker.filter(|_| stands_for_game) else {
             return Press::Close;
         };
@@ -715,6 +716,19 @@ mod tests {
         assert_eq!(asks.drop_asker(PLAY), [1]);
         assert_eq!(asks.give_up(open), None);
         assert_eq!(asks.press(&1, one, even), Press::Close);
+    }
+
+    #[test]
+    fn once_the_newest_launcher_leaves_the_one_before_is_asked() {
+        let mut asks = asks();
+        assert!(asks.add_asker(":1.9".into(), 91, home()));
+        let asker = |press| match press {
+            Press::Ask(ask) => ask.asker,
+            press => panic!("no launcher is asked: {press:?}"),
+        };
+        assert_eq!(asker(asks.press(&1, one, even)), ":1.9");
+        assert_eq!(asks.drop_asker(":1.9"), [1]);
+        assert_eq!(asker(asks.press(&1, one, even)), PLAY);
     }
 
     #[test]
