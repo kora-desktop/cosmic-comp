@@ -85,6 +85,11 @@ pub fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
     process.alive().then_some(process.pid)
 }
 
+/// The game that last had the keyboard: `focused` now, else the one `before` while it `runs`.
+fn last_game(focused: Option<u32>, before: u32, runs: impl Fn(u32) -> bool) -> u32 {
+    focused.unwrap_or(if runs(before) { before } else { 0 })
+}
+
 /// The registered process that is `pid` or its nearest ancestor and still runs.
 pub fn nearest_registered(
     processes: &[Arc<RegisteredGameProcess>],
@@ -512,6 +517,8 @@ pub struct GameModeShared {
     pub active_app_id: u32,
     /// The app currently focused (the game, the launcher shell, or 0).
     pub focused_app_id: u32,
+    /// The registered process of the game whose window last had the keyboard, for `LastGameProcess`.
+    pub last_game_process: u32,
     /// Whether game mode's desktop is the one its output shows.
     pub on_screen: bool,
     pub overlay_visible: bool,
@@ -1322,6 +1329,22 @@ impl GameModeBridge {
         });
     }
 
+    pub fn notify_last_game_changed(&self) {
+        let Some(conn) = self.conn.get().cloned() else {
+            return;
+        };
+        self.spawn(async move {
+            if let Ok(iref) = conn
+                .object_server()
+                .interface::<_, GameModeInterface>(OBJECT_PATH)
+                .await
+            {
+                let e = iref.signal_emitter().clone();
+                let _ = iref.get().await.last_game_process_changed(&e).await;
+            }
+        });
+    }
+
     /// Property changes for the tunables (fps limit / tearing / vrr / scaling).
     pub fn notify_tunables_changed(&self) {
         let Some(conn) = self.conn.get().cloned() else {
@@ -1687,6 +1710,13 @@ impl GameModeInterface {
     #[zbus(property)]
     async fn focused_app_id(&self) -> u32 {
         self.io.with_shared(|s| s.focused_app_id)
+    }
+
+    /// The registered process of the game whose window last had the keyboard, 0 once it ended.
+    /// Tells games apart that share an app id, as those of most stores do.
+    #[zbus(property)]
+    async fn last_game_process(&self) -> u32 {
+        self.io.with_shared(|s| s.last_game_process)
     }
 
     /// Whether a session's launcher may put quick access over its game in a window named for
@@ -2344,19 +2374,24 @@ impl State {
 
         // Focused app id: the `STEAM_GAME` app id of the focused window (0 if it
         // is untagged — e.g. a native Wayland toplevel; see `LAUNCHER_APP_ID`).
-        let focused_app_id = shell
+        let focused = shell
             .seats
             .last_active()
             .get_keyboard()
             .and_then(|kbd| kbd.current_focus())
-            .map(|target| match target {
+            .and_then(|target| match target {
                 // A fullscreen game's focus target is `Fullscreen`, which
                 // `focused_element` can't resolve — read the app id directly.
-                KeyboardFocusTarget::Fullscreen(surface) => app_id_of(&surface),
-                KeyboardFocusTarget::Element(mapped) => app_id_of(&mapped.active_window()),
-                _ => 0,
-            })
-            .unwrap_or(0);
+                KeyboardFocusTarget::Fullscreen(surface) => Some(surface),
+                KeyboardFocusTarget::Element(mapped) => Some(mapped.active_window()),
+                _ => None,
+            });
+        let focused_app_id = focused.as_ref().map_or(0, app_id_of);
+        let last_game_process = last_game(
+            focused.as_ref().and_then(registered_game_pid),
+            bridge.with(|s| s.last_game_process),
+            |pid| shell.game_processes.iter().any(|game| game.pid == pid),
+        );
         let overlay_visible = shell.game_mode.overlay_active;
         let on_screen = active
             && shell
@@ -2407,7 +2442,14 @@ impl State {
         // HDR has no output pipeline yet, so it is never supported.
         let hdr_supported = false;
 
-        let (state_changed, focus_changed, caps_changed, games_changed, launchers_changed) = {
+        let (
+            state_changed,
+            focus_changed,
+            caps_changed,
+            games_changed,
+            launchers_changed,
+            last_game_changed,
+        ) = {
             let mut s = bridge.shared().lock().unwrap();
             let state_changed = s.active != active || s.active_app_id != active_app_id;
             let focus_changed = s.focused_app_id != focused_app_id
@@ -2435,6 +2477,8 @@ impl State {
             s.games = games;
             let launchers_changed = s.launchers != launchers;
             s.launchers = launchers;
+            let last_game_changed = s.last_game_process != last_game_process;
+            s.last_game_process = last_game_process;
 
             (
                 state_changed,
@@ -2442,6 +2486,7 @@ impl State {
                 caps_changed,
                 games_changed,
                 launchers_changed,
+                last_game_changed,
             )
         };
 
@@ -2459,6 +2504,9 @@ impl State {
         }
         if launchers_changed {
             bridge.notify_launchers_changed();
+        }
+        if last_game_changed {
+            bridge.notify_last_game_changed();
         }
     }
 
@@ -5166,6 +5214,14 @@ mod tests {
         assert!(key.update(false));
     }
 
+    #[test]
+    fn the_last_game_is_the_one_the_person_came_from() {
+        let runs = |pid| [700, 800].contains(&pid);
+        assert_eq!(last_game(Some(800), 700, runs), 800);
+        assert_eq!(last_game(None, 800, runs), 800, "another app is in front");
+        assert_eq!(last_game(None, 900, runs), 0, "it ended");
+    }
+
     /// Address the test server directly so it cannot replace a live compositor's bus name.
     #[test]
     fn interface_over_bus() {
@@ -5228,6 +5284,7 @@ mod tests {
                 "Active",
                 "ActiveAppId",
                 "FocusedAppId",
+                "LastGameProcess",
                 "OnScreen",
                 "FpsLimit",
                 "Tearing",

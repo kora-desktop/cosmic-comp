@@ -121,6 +121,16 @@ edge() {
 	"$hl" move 642 "$1"
 }
 
+game_process() { sed -n 's/^game process //p' "$log"; }
+# last_is PROCESS: that of the game that last had the keyboard, in the log $last.
+last_is() {
+	for _ in $(seq 50); do
+		[ "$(tail -n1 "$last")" != "last game $1" ] || return 0
+		sleep 0.1
+	done
+	return 1
+}
+
 asker_log() { grep -lx "asker up" "$CC_STATE"/client-game-desktop-check-*.log | sort | tail -n1; }
 # leave: the launcher's connection goes.
 leave() {
@@ -340,6 +350,34 @@ for kind in x11 wayland; do
 		end
 	fi
 
+	# Three games, two with one id: game mode says which of them the person came from.
+	if wanted "$kind-last-game"; then
+		begin "$kind-last-game"
+		start "keyboard enter" window start.app grey
+		start "last game 0" last-game
+		last=$log
+		for game in 2:first 2:second 480:third; do
+			start "game mode" play "$kind" "$game"
+			game=${game#*:}
+			saw "$log" "game mapped" || FAIL "the $game game never started"
+			declare "$game=$(game_process)"
+			last_is "${!game}" || FAIL "the $game game is not the last one once it started"
+		done
+		for how in activate:first switcher:second activate:third switcher:first; do
+			game=${how#*:}
+			"$hl" run "$bin" "${how%:*}" "$game" >/dev/null
+			last_is "${!game}" || FAIL "the $game game is not the last one after ${how%:*}"
+		done
+		start activated activate start.app
+		sleep 1
+		last_is "$first" || FAIL "the game is forgotten once another window is in front"
+		start "asked to close" close first
+		for _ in $(seq 50); do window_open first || break; sleep 0.1; done
+		sleep 1
+		! last_is "$first" || FAIL "a game that ended is still the last one"
+		end
+	fi
+
 	# A small window the game opened later closes directly, the game itself still asks.
 	if wanted "$kind-close-two-windows"; then
 		begin "$kind-close-two-windows"
@@ -485,6 +523,32 @@ if wanted close-windowed; then
 	"$hl" key super+q
 	asked 2 || FAIL "the launcher is not asked about a game kept on every desktop"
 	window_open windowed.app || FAIL "the game closed though the launcher asks"
+	end
+fi
+
+# Two games in ordinary windows: with a click too. One that ends behind the other changes nothing.
+if wanted last-game-windows; then
+	begin last-game-windows
+	start "last game 0" last-game
+	last=$log
+	for game in first second; do
+		start "keyboard enter" window "$game.app" game
+		declare "$game=$(game_process)"
+		last_is "${!game}" || FAIL "the $game game is not the last one once it started"
+		start windowed windowed
+	done
+	start activated activate first.app
+	start activated activate second.app
+	last_is "$second" || FAIL "the second game is not the last one"
+	"$hl" click 300 100
+	last_is "$first" || FAIL "the first game is not the last one after a click on it"
+	start activated activate second.app
+	last_is "$second" || FAIL "the second game is not the last one again"
+	touch "$(cat "$CC_STATE/runtime")/quit-first.app"
+	sleep 1
+	last_is "$second" || FAIL "the end of the first game changed the last one"
+	touch "$(cat "$CC_STATE/runtime")/quit-second.app"
+	last_is 0 || FAIL "a game that ended is still the last one"
 	end
 fi
 
