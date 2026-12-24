@@ -457,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn a_link_that_leads_nowhere_keeps_its_name() {
+    fn a_taken_name_is_never_used_again() {
         let dir =
             std::env::temp_dir().join(format!("cosmic-comp-file-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -517,7 +517,7 @@ mod tests {
         let first = dest.partial(&at(14, 25, 30)).unwrap();
         std::os::unix::fs::symlink(own.join("new.mp4"), &first).unwrap();
         let second = dest.partial(&at(14, 25, 30)).unwrap();
-        assert_ne!(first, second, "a link that leads nowhere keeps its name");
+        assert_ne!(first, second, "a taken name is not used again");
 
         std::fs::remove_dir_all(&dest.save_to).unwrap();
         std::os::unix::fs::symlink(&own, &dest.save_to).unwrap();

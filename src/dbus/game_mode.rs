@@ -127,9 +127,9 @@ pub struct RenderSizeRequest {
     pub reconciled: bool,
 }
 
-/// Wayland `app_id`s (xdg_toplevel app_id, or X11 WM_CLASS) recognized as the
-/// launcher shell, matched case-insensitively as a fallback when a focused
-/// window has no `STEAM_GAME` atom. This keeps `FocusedAppId == LAUNCHER_APP_ID`
+/// Wayland `app_id`s recognized as the launcher shell, matched
+/// case-insensitively as a fallback when a focused window has no `STEAM_GAME`
+/// atom. This keeps `FocusedAppId == LAUNCHER_APP_ID`
 /// working for a native-Wayland launcher (which can't carry `STEAM_GAME`).
 /// Add the launcher's `app_id` here if it ships under a different one.
 /// The `one.playtron.*` ids stay until every image ships the grid with its new id.
@@ -148,7 +148,13 @@ const FIRST_WINDOW_WAIT: Duration = Duration::from_secs(30);
 
 /// Whether `window` is the launcher's own.
 pub fn is_launcher_window(window: &CosmicSurface) -> bool {
-    LAUNCHER_APP_IDS.contains(&window.app_id().to_lowercase().as_str())
+    names_launcher(window.x11_surface().is_some(), &window.app_id())
+}
+
+/// Whether a window named `app_id` is the launcher by that name. The launcher is a Wayland
+/// app, so an X11 window's class never names it.
+fn names_launcher(x11: bool, app_id: &str) -> bool {
+    !x11 && LAUNCHER_APP_IDS.contains(&app_id.to_lowercase().as_str())
 }
 
 /// Whether `window` is the launcher's quick-access menu.
@@ -243,10 +249,14 @@ fn quick_access_from_launcher<C: PartialEq>(
 pub fn is_session_launcher_window(shell: &Shell, window: &CosmicSurface) -> bool {
     is_launcher_window(window)
         && shell.in_game_mode_workspace(window)
-        && window
-            .wl_surface()
-            .and_then(|surface| surface.client())
-            .is_some_and(|client| client_may_be_launcher(&client))
+        && launcher_client_of(window).is_some()
+}
+
+/// The client of `window`, if it may draw the launcher.
+fn launcher_client_of(
+    window: &CosmicSurface,
+) -> Option<smithay::reexports::wayland_server::Client> {
+    (window.wl_surface()?.client()).filter(client_may_be_launcher)
 }
 
 /// Whether `client` may draw the launcher: unboxed, or boxed by the workspace registry as
@@ -533,11 +543,7 @@ fn launcher_rows(shell: &Shell) -> Vec<LauncherRow> {
         let windows =
             (space.mapped()).flat_map(|mapped| mapped.windows().map(|(window, _)| window));
         for window in fullscreen.chain(windows) {
-            let allowed = || {
-                let client = window.wl_surface().and_then(|surface| surface.client());
-                client.is_some_and(|client| client_may_be_launcher(&client))
-            };
-            if is_launcher_window(&window) && allowed() {
+            if is_launcher_window(&window) && launcher_client_of(&window).is_some() {
                 let on = shell.active_space(space.output()).map(|ws| ws.handle);
                 rows.push(launcher_row(
                     shell.client_workspace(&window),
@@ -3857,8 +3863,7 @@ pub fn app_id_of(surface: &CosmicSurface) -> u32 {
     if is_big_picture(surface.is_steam_client(), surface.fixed_size()) {
         return LAUNCHER_APP_ID;
     }
-    let app_id = surface.app_id().to_lowercase();
-    if LAUNCHER_APP_IDS.contains(&app_id.as_str()) {
+    if is_launcher_window(surface) {
         return LAUNCHER_APP_ID;
     }
     0
@@ -3992,14 +3997,12 @@ fn launcher_by_tag(
         && workspace == session_workspace
 }
 
-/// The client of the launcher's window.
-/// A boxed app that names a window after the launcher's is not it.
+/// The client of the launcher's window, looked for among its own windows only: another app's
+/// window by that name neither is it nor stands in its way.
 fn launcher_client(shell: &Shell) -> Option<smithay::reexports::wayland_server::Client> {
-    let (launcher, ..) = find_game_surface(shell, LAUNCHER_APP_ID)?;
-    launcher
-        .wl_surface()?
-        .client()
-        .filter(client_may_be_launcher)
+    let own = |window: &CosmicSurface| launcher_client_of(window).is_some();
+    let (launcher, ..) = find_game_surface_where(shell, LAUNCHER_APP_ID, own)?;
+    launcher_client_of(&launcher)
 }
 
 /// Whether the launcher has quick settings up on a layer surface of its own,
@@ -4495,6 +4498,13 @@ mod tests {
             assert!(!client_may_be_launcher(client));
         }
 
+        // Xwayland's client, behind every X11 window, carries no app's state.
+        let (_socket, server) = UnixStream::pair().unwrap();
+        let x11 = (clients.display.handle())
+            .insert_client(server, Arc::new(()))
+            .unwrap();
+        assert!(!client_may_be_launcher(&x11));
+
         // With its window open, only that window's client is.
         let open = Launcher {
             window: Some(launcher.clone()),
@@ -4761,6 +4771,16 @@ mod tests {
             !draws_over_game(false, false, None, Some(0)),
             "an unrelated window"
         );
+    }
+
+    #[test]
+    fn an_x11_class_never_names_the_launcher() {
+        for id in LAUNCHER_APP_IDS {
+            assert!(names_launcher(false, id));
+            assert!(names_launcher(false, &id.to_uppercase()));
+            assert!(!names_launcher(true, id), "{id}");
+        }
+        assert!(!names_launcher(false, "org.example.Notes"));
     }
 
     #[test]

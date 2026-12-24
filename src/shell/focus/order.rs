@@ -188,6 +188,39 @@ pub struct ScaledPopup {
     pub filter: Option<GameFilter>,
 }
 
+/// How a game session holds the desktop being drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GameHold {
+    None,
+    Desktop,
+    /// Its picture still fades to or from this desktop.
+    Dissolve,
+}
+
+struct GameHoldFacts {
+    /// The session is on this output.
+    session_here: bool,
+    /// The desktop is the session's own.
+    game_desktop: bool,
+    /// The desktop has a fullscreen window, the launcher's or any other.
+    fullscreen: bool,
+    dissolving: bool,
+}
+
+/// A fullscreen window beside the game's desktop is the game's only until the dissolve ends:
+/// after it the shell's layers come over it as without a game.
+fn game_hold(facts: GameHoldFacts) -> GameHold {
+    if !facts.session_here || !(facts.game_desktop || facts.fullscreen) {
+        GameHold::None
+    } else if facts.dissolving {
+        GameHold::Dissolve
+    } else if facts.game_desktop {
+        GameHold::Desktop
+    } else {
+        GameHold::None
+    }
+}
+
 /// Where game mode draws `or`, one of the game's menus or tooltips, while it scales the game.
 fn game_popup(
     shell: &Shell,
@@ -285,26 +318,28 @@ fn render_input_order_internal<R: 'static>(
 
     // Ownership survives fullscreen animations and gaps between client windows.
     // Other desktop workspaces and outputs remain available.
-    let game_mode_exclusive = gm.active
-        && gm.output.as_ref() == Some(output)
-        && (gm.workspace == Some(current.0)
-            || shell
-                .workspaces()
-                .sets
-                .get(output)
-                .and_then(|set| set.workspaces.iter().find(|w| w.handle == current.0))
-                .is_some_and(|w| !w.fullscreen_surfaces.is_empty()));
+    let hold = game_hold(GameHoldFacts {
+        session_here: gm.active && gm.output.as_ref() == Some(output),
+        game_desktop: gm.workspace == Some(current.0),
+        fullscreen: shell
+            .workspaces()
+            .sets
+            .get(output)
+            .and_then(|set| set.workspaces.iter().find(|w| w.handle == current.0))
+            .is_some_and(|w| !w.fullscreen_surfaces.is_empty()),
+        dissolving: gm.presentation.has_backdrop()
+            && previous
+                .as_ref()
+                .is_some_and(|(_, _, delta)| matches!(delta, WorkspaceDelta::Crossfade(_))),
+    });
+    let game_mode_exclusive = hold != GameHold::None;
     if gm.active {
         trace!(target: GAMING_TARGET, output = %output.name(), game_mode_exclusive, "gm: exclusivity resolved");
     }
     // Over the launcher the shell's layers behave as over any fullscreen app.
     let game_owns_screen = game_mode_exclusive
         && crate::shell::edge_reveal::game_mode_shows_game(gm.active, gm.app_id);
-    let gaming_crossfade = game_mode_exclusive
-        && gm.presentation.has_backdrop()
-        && previous
-            .as_ref()
-            .is_some_and(|(_, _, delta)| matches!(delta, WorkspaceDelta::Crossfade(_)));
+    let gaming_crossfade = hold == GameHold::Dissolve;
 
     // Keep unrelated windows hidden even after the controlled surface unmaps.
     let game_mode_controlled: Option<GameModeView<'_>> = (gm.active
@@ -1166,6 +1201,41 @@ mod tests {
             ..OverGame::default()
         };
         assert!(shows_over_game(summoned));
+    }
+
+    /// The taskbar never showed over the fullscreen launcher while a game ran behind it.
+    #[test]
+    fn a_game_holds_its_own_desktop_and_another_only_while_it_dissolves() {
+        let hold = |game_desktop, fullscreen, dissolving| {
+            game_hold(GameHoldFacts {
+                session_here: true,
+                game_desktop,
+                fullscreen,
+                dissolving,
+            })
+        };
+        assert_eq!(hold(true, true, false), GameHold::Desktop, "the game shows");
+        assert_eq!(
+            hold(true, false, false),
+            GameHold::Desktop,
+            "between windows"
+        );
+        assert_eq!(
+            hold(false, true, false),
+            GameHold::None,
+            "the launcher does"
+        );
+        assert_eq!(hold(false, false, false), GameHold::None, "a desktop does");
+        assert_eq!(hold(false, true, true), GameHold::Dissolve);
+        assert_eq!(hold(true, true, true), GameHold::Dissolve);
+        assert_eq!(hold(false, false, true), GameHold::None);
+        let elsewhere = GameHoldFacts {
+            session_here: false,
+            game_desktop: true,
+            fullscreen: true,
+            dissolving: true,
+        };
+        assert_eq!(game_hold(elsewhere), GameHold::None);
     }
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Global> {

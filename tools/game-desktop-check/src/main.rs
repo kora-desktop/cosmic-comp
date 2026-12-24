@@ -17,6 +17,9 @@
 //! `game-desktop-check launcher`: asks game mode for the launcher, as its "return to the desktop"
 //! does. `game-desktop-check window inc.kora.grid fullscreen` stands in for the launcher's window.
 //!
+//! `game-desktop-check bar`: a violet taskbar that hides while a window fills the screen and comes
+//! up at the bottom edge.
+//!
 //! `game-desktop-check together APP_ID APP_ID`: whether two windows are on one desktop, `yes` or `no`.
 //!
 //! `game-desktop-check count FILE RRGGBB`: how many pixels of a capture (PPM) have that colour.
@@ -65,10 +68,25 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
+#[allow(non_upper_case_globals, non_camel_case_types, clippy::all)]
+mod auto_hide {
+    use wayland_client;
+    use wayland_client::protocol::*;
+    pub mod __interfaces {
+        use wayland_client::backend as wayland_backend;
+        use wayland_client::protocol::__interfaces::*;
+        wayland_scanner::generate_interfaces!("../../resources/protocols/layer-auto-hide.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_client_code!("../../resources/protocols/layer-auto-hide.xml");
+}
+use auto_hide::{layer_auto_hide_manager_v1, layer_auto_hide_v1};
+
 /// Game mode's id for the launcher itself.
 const LAUNCHER: u32 = 769;
 const RED: [u8; 3] = [0xe0, 0x20, 0x20];
 const GREEN: [u8; 3] = [0x20, 0xc0, 0x40];
+const VIOLET: [u8; 3] = [0x90, 0x30, 0xd0];
 const BLUE: [u8; 3] = [0x20, 0x50, 0xe0];
 const GREY: [u8; 3] = [0x80, 0x80, 0x80];
 
@@ -88,11 +106,12 @@ fn main() {
         ["activate", app_id] => Client::new().activate(app_id),
         ["switcher", app_id] => Client::new().switcher(app_id),
         ["launcher"] => ask_for_launcher(),
+        ["bar"] => Client::new().bar(),
         ["together", a, b] => Client::new().together(a, b),
         ["count", file, colour] => count(file, colour),
         _ => {
             eprintln!(
-                "usage: game-desktop-check play | window | activate | switcher | launcher | together | count"
+                "usage: game-desktop-check play | window | activate | switcher | launcher | bar | together | count"
             );
             exit(2);
         }
@@ -525,6 +544,42 @@ impl Client {
         say("activated");
     }
 
+    fn bar(mut self) {
+        let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 =
+            self.globals.bind(&self.qh, 1..=4, ()).expect("layer shell");
+        let hides: layer_auto_hide_manager_v1::LayerAutoHideManagerV1 =
+            self.globals.bind(&self.qh, 2..=2, ()).expect("auto-hide");
+        let (id, surface) = self.surface(VIOLET, (1, 48));
+        let layer = shell.get_layer_surface(
+            &surface,
+            None,
+            zwlr_layer_shell_v1::Layer::Overlay,
+            "taskbar".into(),
+            &self.qh,
+            id,
+        );
+        layer.set_anchor(
+            zwlr_layer_surface_v1::Anchor::Bottom
+                | zwlr_layer_surface_v1::Anchor::Left
+                | zwlr_layer_surface_v1::Anchor::Right,
+        );
+        layer.set_size(0, 48);
+        surface.commit();
+        self.turn();
+        let hide = hides.get_auto_hide(&surface, &self.qh, ());
+        hide.set_auto_hide(
+            layer_auto_hide_v1::Edge::Bottom,
+            4,
+            layer_auto_hide_v1::Mode::OnFullscreen,
+        );
+        surface.commit();
+        self.turn();
+        say("bar up");
+        loop {
+            self.turn();
+        }
+    }
+
     fn switcher(mut self, app_id: &str) {
         let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 =
             self.globals.bind(&self.qh, 1..=4, ()).expect("layer shell");
@@ -738,6 +793,8 @@ delegate_noop!(App: wl_compositor::WlCompositor);
 delegate_noop!(App: wl_shm_pool::WlShmPool);
 delegate_noop!(App: xdg_activation_v1::XdgActivationV1);
 delegate_noop!(App: zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(App: layer_auto_hide_manager_v1::LayerAutoHideManagerV1);
+delegate_noop!(App: ignore layer_auto_hide_v1::LayerAutoHideV1);
 delegate_noop!(App: ignore wl_buffer::WlBuffer);
 delegate_noop!(App: ignore wl_seat::WlSeat);
 delegate_noop!(App: ignore wl_shm::WlShm);
