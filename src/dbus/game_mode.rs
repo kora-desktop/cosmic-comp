@@ -351,7 +351,12 @@ pub fn overlay_offset(surface: &CosmicSurface, output: &Output) -> Point<i32, Lo
 pub struct LauncherKey {
     held: bool,
     chorded: bool,
+    /// When a tap was forwarded that nobody has said they did not hear.
+    tapped: Option<Instant>,
 }
+
+/// How long after a tap somebody may still say that no launcher heard it.
+const UNHEARD: Duration = Duration::from_secs(3);
 
 impl LauncherKey {
     /// Super went down or up. True when the release completes a tap.
@@ -360,8 +365,14 @@ impl LauncherKey {
         *self = Self {
             held: pressed,
             chorded: false,
+            tapped: tap.then(Instant::now),
         };
         tap
+    }
+
+    /// No launcher heard the last tap. True once for each, and soon after it.
+    pub fn unheard(&mut self) -> bool {
+        self.tapped.take().is_some_and(|at| at.elapsed() < UNHEARD)
     }
 
     /// Another key went down while Super was held.
@@ -1021,6 +1032,8 @@ pub enum GameModeCommand {
     },
     /// The connection asked before a close left the bus.
     CloseAskerGone(String),
+    /// No launcher runs that hears the launcher key.
+    LauncherKeyUnheard,
 }
 
 /// Where a recording request is answered; `Err` carries a failure code.
@@ -1430,6 +1443,15 @@ impl GameModeInterface {
             taken,
         };
         self.io.send_from(cmd, Some(name)).await;
+    }
+
+    /// `LauncherKeyPressed` reached no launcher: the tap opens over the game what it opens on the
+    /// desktop.
+    async fn launcher_key_unheard(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
+        let sender = header.sender().map(|name| name.to_string());
+        self.io
+            .send_from(GameModeCommand::LauncherKeyUnheard, sender)
+            .await;
     }
 
     /// Leave game mode in one session of `Games`.
@@ -1843,7 +1865,8 @@ impl GameModeInterface {
     async fn capabilities_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
     /// Bare Super was tapped in game mode; `pressed` gives the edge, and both are sent on
-    /// release. For the launcher (`LAUNCHER_APP_IDS`); the compositor does nothing else.
+    /// release. For the launcher (`LAUNCHER_APP_IDS`); the compositor does nothing else, unless
+    /// `LauncherKeyUnheard` says that none is there.
     #[zbus(signal)]
     async fn launcher_key_pressed(emitter: &SignalEmitter<'_>, pressed: bool) -> zbus::Result<()>;
 
@@ -1982,7 +2005,9 @@ impl State {
                 }
                 if matches!(
                     *cmd,
-                    GameModeCommand::SetCloseAsker { .. } | GameModeCommand::AnswerAppClose { .. }
+                    GameModeCommand::SetCloseAsker { .. }
+                        | GameModeCommand::AnswerAppClose { .. }
+                        | GameModeCommand::LauncherKeyUnheard
                 ) {
                     self.handle_game_mode_command(*cmd);
                     return;
@@ -2051,6 +2076,11 @@ impl State {
                 taken,
             } => self.answer_app_close(&name, request, taken),
             GameModeCommand::CloseAskerGone(name) => self.drop_close_asker(&name),
+            GameModeCommand::LauncherKeyUnheard => {
+                if self.common.launcher_key.unheard() {
+                    self.tap_super_on_desktop();
+                }
+            }
             GameModeCommand::ExitSession(id) => {
                 self.with_game_session(
                     |shell, _| shell.game_session_by_id(id),
@@ -5164,6 +5194,27 @@ mod tests {
         key.chord();
         assert!(!key.update(true));
         assert!(key.update(false));
+    }
+
+    #[test]
+    fn only_a_tap_can_be_unheard_and_only_once() {
+        let mut key = LauncherKey::default();
+        assert!(!key.unheard(), "never tapped");
+        key.update(true);
+        assert!(!key.unheard(), "still down");
+        key.update(false);
+        assert!(key.unheard());
+        assert!(!key.unheard(), "said twice");
+
+        key.update(true);
+        key.chord();
+        key.update(false);
+        assert!(!key.unheard(), "a chord");
+
+        key.update(true);
+        key.update(false);
+        key.tapped = Instant::now().checked_sub(UNHEARD);
+        assert!(!key.unheard(), "too late to open anything");
     }
 
     /// Address the test server directly so it cannot replace a live compositor's bus name.

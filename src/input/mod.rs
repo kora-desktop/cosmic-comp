@@ -225,6 +225,81 @@ fn is_super_only(modifiers: &shortcuts::Modifiers) -> bool {
 }
 
 impl State {
+    /// A press of the special key asks the receiver for its caret, and a caret is
+    /// worthless on a surface the keystrokes never reach — so hand it
+    /// the keyboard as well. The compositor deliberately does nothing
+    /// else: no minimizing, no home mode. What to show is the
+    /// receiver's business.
+    fn focus_key_receiver(
+        &mut self,
+        receiver: &WlSurface,
+        focus: Option<&KeyboardFocusTarget>,
+        seat: &Seat<State>,
+    ) {
+        // Already focused (the usual chat-ui case) means the keyboard
+        // is where it needs to be; moving it would be a no-op at best.
+        let already_focused =
+            (focus.and_then(WaylandFocus::wl_surface)).is_some_and(|focused| *focused == *receiver);
+        let target = (!already_focused)
+            .then(|| {
+                let shell = self.common.shell.read();
+                shell
+                    .find_layer_surface_by_wl_surface(receiver)
+                    .map(KeyboardFocusTarget::from)
+                    .or_else(|| {
+                        shell
+                            .element_for_surface(receiver)
+                            .cloned()
+                            .map(KeyboardFocusTarget::from)
+                    })
+            })
+            .flatten();
+        if let Some(target) = target {
+            Shell::set_focus(self, Some(&target), seat, None, false);
+        }
+        tracing::info!(
+            already_focused,
+            "Special key pressed and released - activated the routed receiver"
+        );
+    }
+
+    /// What a tap of Super opens on the desktop, for one that a game's desktop kept: the special
+    /// key's receiver, else what is bound to Super alone.
+    pub fn tap_super_on_desktop(&mut self) {
+        if self.is_locked() {
+            return;
+        }
+        let seat = self.common.shell.read().seats.last_active().clone();
+        let focus = seat.get_keyboard().and_then(|k| k.current_focus());
+        let config = &self.common.config;
+        if config.voice_config.matches_key_only(Keysym::Super_L) {
+            let focused = focus.as_ref().and_then(WaylandFocus::wl_surface);
+            let receiver = self.common.special_action_state.tap(focused.as_deref());
+            drop(focused);
+            if let Some(receiver) = receiver {
+                self.focus_key_receiver(&receiver, focus.as_ref(), &seat);
+                return;
+            }
+        }
+        let bound = config.shortcuts.iter().find(|(binding, action)| {
+            binding.key.is_none()
+                && is_super_only(&binding.modifiers)
+                && **action != shortcuts::Action::Disable
+        });
+        let Some((binding, action)) = bound.map(|(b, a)| (b.clone(), a.clone())) else {
+            tracing::info!("Nothing opens with Super alone");
+            return;
+        };
+        self.handle_action(
+            Action::Shortcut(action),
+            &seat,
+            SERIAL_COUNTER.next_serial(),
+            InputTime::now(),
+            binding,
+            None,
+        );
+    }
+
     /// A bare Super still held after the tap threshold shows every Halo, and
     /// its release no longer fires the Super binding.
     fn arm_halo_overview(&self, seat: &Seat<State>, binding: shortcuts::Binding) {
@@ -2675,40 +2750,9 @@ impl State {
                     drop(shell);
                     return FilterResult::Intercept(None);
                 }
-                // A press asks the receiver for its caret, and a caret is
-                // worthless on a surface the keystrokes never reach — so hand it
-                // the keyboard as well. The compositor deliberately does nothing
-                // else: no minimizing, no home mode. What to show is the
-                // receiver's business.
                 KeyOutcome::Pressed(target_surface) => {
-                    let focused_surface: Option<WlSurface> = current_focus
-                        .as_ref()
-                        .and_then(|f| f.wl_surface().map(|cow| cow.into_owned()));
-                    // Already focused (the usual chat-ui case) means the keyboard
-                    // is where it needs to be; moving it would be a no-op at best.
-                    let already_focused = focused_surface.as_ref() == Some(&target_surface);
-                    let focus_target = (!already_focused)
-                        .then(|| {
-                            shell
-                                .find_layer_surface_by_wl_surface(&target_surface)
-                                .map(KeyboardFocusTarget::from)
-                                .or_else(|| {
-                                    shell
-                                        .element_for_surface(&target_surface)
-                                        .cloned()
-                                        .map(KeyboardFocusTarget::from)
-                                })
-                        })
-                        .flatten();
                     drop(shell);
-
-                    if let Some(target) = focus_target {
-                        Shell::set_focus(self, Some(&target), seat, None, false);
-                    }
-                    tracing::info!(
-                        already_focused,
-                        "Special key pressed and released - activated the routed receiver"
-                    );
+                    self.focus_key_receiver(&target_surface, current_focus.as_ref(), seat);
                     return FilterResult::Intercept(None);
                 }
             }
