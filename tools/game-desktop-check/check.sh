@@ -544,7 +544,7 @@ if wanted last-game-windows; then
 	start activated activate second.app
 	last_is "$second" || FAIL "the second game is not the last one"
 	# Beside the second window, which covers the rest of the first.
-	"$hl" click 150 330
+	"$hl" click 240 330
 	last_is "$first" || FAIL "the first game is not the last one after a click on it"
 	start activated activate second.app
 	last_is "$second" || FAIL "the second game is not the last one again"
