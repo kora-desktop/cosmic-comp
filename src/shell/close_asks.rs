@@ -16,8 +16,8 @@ use smithay::{
 use tracing::{info, warn};
 
 use super::{
-    CosmicMapped, CosmicSurface, Shell, Workspace, WorkspaceDelta, Workspaces, focus::FocusTarget,
-    seats::SeatExt,
+    CosmicMapped, CosmicSurface, Shell, Workspace, WorkspaceDelta, WorkspaceSet, Workspaces,
+    focus::FocusTarget, seats::SeatExt,
 };
 use crate::{
     dbus::game_mode::{
@@ -376,16 +376,21 @@ fn windows_on(desktop: &Workspace) -> impl Iterator<Item = CosmicSurface> + '_ {
 pub(super) fn windows_in(
     desktops: &Workspaces,
 ) -> impl Iterator<Item = (CosmicSurface, WorkspaceHandle)> + '_ {
-    desktops.sets.values().flat_map(|set| {
-        let shown = set.workspaces.get(set.active).map(|desktop| desktop.handle);
-        let kept = (set.sticky_layer.mapped())
-            .flat_map(|mapped| mapped.windows().map(|(window, _)| window))
-            .chain(set.minimized_windows.iter().flat_map(|m| m.windows()))
-            .filter_map(move |window| Some((window, shown?)));
-        (set.workspaces.iter())
-            .flat_map(|desktop| windows_on(desktop).map(|window| (window, desktop.handle)))
-            .chain(kept)
-    })
+    desktops.sets.values().flat_map(windows_of)
+}
+
+/// [`windows_in`], on one output.
+pub(super) fn windows_of(
+    set: &WorkspaceSet,
+) -> impl Iterator<Item = (CosmicSurface, WorkspaceHandle)> + '_ {
+    let shown = set.workspaces.get(set.active).map(|desktop| desktop.handle);
+    let kept = (set.sticky_layer.mapped())
+        .flat_map(|mapped| mapped.windows().map(|(window, _)| window))
+        .chain(set.minimized_windows.iter().flat_map(|m| m.windows()))
+        .filter_map(move |window| Some((window, shown?)));
+    (set.workspaces.iter())
+        .flat_map(|desktop| windows_on(desktop).map(|window| (window, desktop.handle)))
+        .chain(kept)
 }
 
 impl Shell {

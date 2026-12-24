@@ -131,6 +131,17 @@ last_is() {
 	return 1
 }
 
+# on_screen PROCESS...: the running games that are on screen are these, in the log $running.
+on_screen() {
+	local shown
+	shown=$(printf '%s\n' "$@" | sort -n | paste -sd ' ')
+	for _ in $(seq 50); do
+		[ "$(tail -n1 "$running")" != "on screen: $shown" ] || return 0
+		sleep 0.1
+	done
+	return 1
+}
+
 asker_log() { grep -lx "asker up" "$CC_STATE"/client-game-desktop-check-*.log | sort | tail -n1; }
 # leave: the launcher's connection goes.
 leave() {
@@ -380,6 +391,29 @@ for kind in x11 wayland; do
 		end
 	fi
 
+	# Two games with one id: each is shown by its own process, from the desktop too.
+	if wanted "$kind-show-game"; then
+		begin "$kind-show-game"
+		start "keyboard enter" window start.app grey
+		start "on screen: " running-games
+		running=$log
+		for game in first second; do
+			start "game mode" play "$kind" "2:$game"
+			saw "$log" "game mapped" || FAIL "the $game game never started"
+			declare "$game=$(game_process)"
+			on_screen "${!game}" || FAIL "the $game game is not the one on screen once it started"
+		done
+		for game in first second first; do
+			start "asked to show" show-game "${!game}"
+			on_screen "${!game}" || FAIL "the $game game does not come when it is asked for"
+		done
+		start activated activate start.app
+		on_screen "" || FAIL "a game counts as on screen behind the desktop"
+		start "asked to show" show-game "$second"
+		on_screen "$second" || FAIL "the second game does not come back to the screen"
+		end
+	fi
+
 	# A small window the game opened later closes directly, the game itself still asks.
 	if wanted "$kind-close-two-windows"; then
 		begin "$kind-close-two-windows"
@@ -553,6 +587,29 @@ if wanted last-game-windows; then
 	last_is "$second" || FAIL "the end of the first game changed the last one"
 	touch "$(cat "$CC_STATE/runtime")/quit-second.app"
 	last_is 0 || FAIL "a game that ended is still the last one"
+	end
+fi
+
+# Two games in ordinary windows of one desktop are both on screen, though game mode is on neither.
+if wanted show-game-windows; then
+	begin show-game-windows
+	start "on screen: " running-games
+	running=$log
+	start "last game 0" last-game
+	last=$log
+	for game in first second; do
+		start "keyboard enter" window "$game.app" game
+		declare "$game=$(game_process)"
+		start windowed windowed
+	done
+	on_screen "$first" "$second" || FAIL "both games are on screen"
+	start "asked to show" show-game "$first"
+	last_is "$first" || FAIL "the first game does not get the keyboard when it is asked for"
+	start "keyboard enter" window other.app fullscreen
+	on_screen "" || FAIL "a game counts as on screen on a desktop nobody sees"
+	start "asked to show" show-game "$second"
+	on_screen "$first" "$second" || FAIL "the desktop of the second game does not come back"
+	last_is "$second" || FAIL "the second game does not get the keyboard when it is asked for"
 	end
 fi
 

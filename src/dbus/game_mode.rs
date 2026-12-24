@@ -43,7 +43,9 @@ use crate::shell::focus::target::KeyboardFocusTarget;
 use crate::shell::{CosmicSurface, GameMode, SeatExt, Shell, WorkspaceDelta};
 use crate::state::State;
 use crate::utils::prelude::{Local, OutputExt};
-use crate::wayland::protocols::workspace::WorkspaceHandle;
+use crate::wayland::protocols::{
+    toplevel_management::ToplevelManagementHandler, workspace::WorkspaceHandle,
+};
 
 // The contract's names, shared with its readers in `game-mode-client`.
 pub use kora_game_mode_client::{BUS_NAME, LAUNCHER_APP_ID, OBJECT_PATH};
@@ -554,6 +556,8 @@ pub struct GameModeShared {
     pub games: Vec<GameSessionRow>,
     /// Every launcher window that is not minimized, for `Launchers`.
     pub launchers: Vec<LauncherRow>,
+    /// Every registered game with a window, for `RunningGames`.
+    pub running_games: Vec<RunningGameRow>,
 }
 
 /// A `Games` entry: session id, workspace ("" for none), app id, output name, whether its
@@ -563,6 +567,50 @@ pub type GameSessionRow = (u32, String, u32, String, bool, bool);
 /// A `Launchers` entry: workspace ("" for none), output name, and whether that output shows
 /// the desktop the window is on.
 pub type LauncherRow = (String, String, bool);
+
+/// A `RunningGames` entry: registered process, app id, the id in `Games` of the session that is
+/// on it (0 for none), workspace ("" for none), output name, and whether that shows a window of it.
+pub type RunningGameRow = (u32, u32, u32, String, String, bool);
+
+fn running_game_rows(shell: &Shell) -> Vec<RunningGameRow> {
+    if shell.game_processes.is_empty() {
+        return Vec::new();
+    }
+    let sessions: Vec<_> = std::iter::once(&shell.game_mode)
+        .chain(shell.game_sessions.parked.iter().map(|parked| &parked.mode))
+        .filter(|mode| mode.active)
+        .collect();
+    one_row_a_game(shell.every_window().filter_map(|(window, output)| {
+        let process = registered_game_pid(&window)?;
+        let game = (shell.game_processes.iter()).find(|game| game.pid == process)?;
+        let session = (sessions.iter()).find(|mode| mode.game_surface.as_ref() == Some(&window));
+        let seen = shell.toplevel_visibility(&window);
+        Some((
+            process,
+            game.app_id,
+            session.map_or(0, |mode| mode.session_id),
+            (game.workspace.clone())
+                .or_else(|| shell.client_workspace(&window))
+                .unwrap_or_default(),
+            output.name(),
+            seen.active_workspace && !seen.minimized,
+        ))
+    }))
+}
+
+/// Of a game's windows, the one game mode is on says where the game is, else one that shows.
+fn one_row_a_game(windows: impl Iterator<Item = RunningGameRow>) -> Vec<RunningGameRow> {
+    let mut games = std::collections::BTreeMap::<u32, RunningGameRow>::new();
+    for window in windows {
+        let game = games.entry(window.0).or_insert_with(|| window.clone());
+        let shown = game.5 || window.5;
+        if (window.2 != 0, window.5) > (game.2 != 0, game.5) {
+            *game = window;
+        }
+        game.5 = shown;
+    }
+    games.into_values().collect()
+}
 
 fn launcher_rows(shell: &Shell) -> Vec<LauncherRow> {
     let mut rows = Vec::new();
@@ -1028,6 +1076,10 @@ pub enum GameModeCommand {
     },
     /// The connection asked before a close left the bus.
     CloseAskerGone(String),
+    /// Bring the game of this registered process to the front.
+    ShowGame {
+        process: u32,
+    },
 }
 
 /// Where a recording request is answered; `Err` carries a failure code.
@@ -1329,6 +1381,23 @@ impl GameModeBridge {
         });
     }
 
+    /// `RunningGames` changed.
+    pub fn notify_running_games_changed(&self) {
+        let Some(conn) = self.conn.get().cloned() else {
+            return;
+        };
+        self.spawn(async move {
+            if let Ok(iref) = conn
+                .object_server()
+                .interface::<_, GameModeInterface>(OBJECT_PATH)
+                .await
+            {
+                let e = iref.signal_emitter().clone();
+                let _ = iref.get().await.running_games_changed(&e).await;
+            }
+        });
+    }
+
     pub fn notify_last_game_changed(&self) {
         let Some(conn) = self.conn.get().cloned() else {
             return;
@@ -1453,6 +1522,23 @@ impl GameModeInterface {
             taken,
         };
         self.io.send_from(cmd, Some(name)).await;
+    }
+
+    /// Every registered game with a window: (process, app id, the session in `Games` that is on it
+    /// or 0, workspace, output, whether that shows it). Games of one workspace share its session,
+    /// and one in an ordinary window has none.
+    #[zbus(property)]
+    async fn running_games(&self) -> Vec<RunningGameRow> {
+        self.io.with_shared(|s| s.running_games.clone())
+    }
+
+    /// Bring the game registered with `process` to the front, where its window is. `EnterGameMode`
+    /// cannot tell games apart that share an app id. Without a window of it nothing happens.
+    async fn show_game(&self, process: u32, #[zbus(header)] header: zbus::message::Header<'_>) {
+        let sender = header.sender().map(|name| name.to_string());
+        self.io
+            .send_from(GameModeCommand::ShowGame { process }, sender)
+            .await;
     }
 
     /// Leave game mode in one session of `Games`.
@@ -2012,7 +2098,9 @@ impl State {
                 }
                 if matches!(
                     *cmd,
-                    GameModeCommand::SetCloseAsker { .. } | GameModeCommand::AnswerAppClose { .. }
+                    GameModeCommand::SetCloseAsker { .. }
+                        | GameModeCommand::AnswerAppClose { .. }
+                        | GameModeCommand::ShowGame { .. }
                 ) {
                     self.handle_game_mode_command(*cmd);
                     return;
@@ -2081,6 +2169,7 @@ impl State {
                 taken,
             } => self.answer_app_close(&name, request, taken),
             GameModeCommand::CloseAskerGone(name) => self.drop_close_asker(&name),
+            GameModeCommand::ShowGame { process } => self.show_game(process),
             GameModeCommand::ExitSession(id) => {
                 self.with_game_session(
                     |shell, _| shell.game_session_by_id(id),
@@ -2401,6 +2490,7 @@ impl State {
                 .is_some_and(|output| shell.game_session_shown(&shell.game_mode, output));
         let games = game_session_rows(&shell);
         let launchers = launcher_rows(&shell);
+        let running_games = running_game_rows(&shell);
         let shown_app_id = shell
             .game_mode
             .input_grab
@@ -2449,6 +2539,7 @@ impl State {
             games_changed,
             launchers_changed,
             last_game_changed,
+            running_games_changed,
         ) = {
             let mut s = bridge.shared().lock().unwrap();
             let state_changed = s.active != active || s.active_app_id != active_app_id;
@@ -2479,6 +2570,8 @@ impl State {
             s.launchers = launchers;
             let last_game_changed = s.last_game_process != last_game_process;
             s.last_game_process = last_game_process;
+            let running_games_changed = s.running_games != running_games;
+            s.running_games = running_games;
 
             (
                 state_changed,
@@ -2487,6 +2580,7 @@ impl State {
                 games_changed,
                 launchers_changed,
                 last_game_changed,
+                running_games_changed,
             )
         };
 
@@ -2507,6 +2601,9 @@ impl State {
         }
         if last_game_changed {
             bridge.notify_last_game_changed();
+        }
+        if running_games_changed {
+            bridge.notify_running_games_changed();
         }
     }
 
@@ -3743,6 +3840,38 @@ impl State {
         if shell.game_mode.active && shell.show_game_after_realm_switch(id, &ws) {
             info!(target: GAMING_TARGET, id, "game shown once its workspace is on screen");
         }
+    }
+
+    /// Bring the game registered with `process` to the front: its session's desktop, or its window
+    /// as a press in the taskbar does. Game mode follows there.
+    fn show_game(&mut self, process: u32) {
+        let (window, session) = {
+            let shell = self.common.shell.read();
+            let windows = (shell.every_window().map(|(window, _)| window))
+                .filter(|window| registered_game_pid(window) == Some(process))
+                .filter(|window| !window.has_parent());
+            let Some(window) = windows.max_by_key(base_candidate_rank) else {
+                debug!(target: GAMING_TARGET, process, "no window of the game to show");
+                return;
+            };
+            let game = running_game_rows(&shell)
+                .into_iter()
+                .find(|(game, ..)| *game == process);
+            (window, game.map_or(0, |(_, _, session, ..)| session))
+        };
+        info!(target: GAMING_TARGET, process, session, "showing the game asked for");
+        if session != 0 {
+            self.with_game_session(
+                |shell, _| shell.game_session_by_id(session),
+                |state| {
+                    state.show_game_mode_workspace();
+                    state.show_game_after_realm_switch();
+                },
+            );
+            return;
+        }
+        let dh = self.common.display_handle.clone();
+        ToplevelManagementHandler::activate(self, &dh, &window, None);
     }
 
     /// Bring game session `id`'s desktop on screen, now that its workspace is.
@@ -5243,6 +5372,25 @@ mod tests {
         assert_eq!(last_game(None, 900, runs), 0, "it ended");
     }
 
+    #[test]
+    fn a_game_with_several_windows_is_listed_once() {
+        let window = |process, session, output: &str, shown| -> RunningGameRow {
+            (process, 2, session, "atlas".into(), output.into(), shown)
+        };
+        let rows = one_row_a_game(
+            [
+                window(800, 0, "eDP-1", false),
+                window(700, 0, "eDP-1", false),
+                window(700, 3, "DP-1", false),
+                window(700, 0, "eDP-1", true),
+            ]
+            .into_iter(),
+        );
+        // Where game mode is on it, and on screen through any window of its.
+        let expected = [window(700, 3, "DP-1", true), window(800, 0, "eDP-1", false)];
+        assert_eq!(rows, expected);
+    }
+
     /// Address the test server directly so it cannot replace a live compositor's bus name.
     #[test]
     fn interface_over_bus() {
@@ -5318,6 +5466,8 @@ mod tests {
                 "FocusChanged",
                 "CapabilitiesChanged",
                 "<property name=\"Launchers\" type=\"a(ssb)\"",
+                "<property name=\"RunningGames\" type=\"a(uuussb)\"",
+                "ShowGame",
             ] {
                 assert!(xml.contains(member), "interface missing `{member}`:\n{xml}");
             }

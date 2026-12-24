@@ -29,6 +29,9 @@
 //! `game-desktop-check last-game`: prints `last game PROCESS` for the game that last had the keyboard,
 //! now and with each change.
 //!
+//! `game-desktop-check running-games`: prints `on screen: PROCESS...` for the running games that are
+//! on screen, now and with each change. `game-desktop-check show-game PROCESS` asks for one.
+//!
 //! `game-desktop-check bar`: a violet taskbar that hides while a window fills the screen and comes
 //! up at the bottom edge.
 //!
@@ -97,6 +100,8 @@ use auto_hide::{layer_auto_hide_manager_v1, layer_auto_hide_v1};
 /// Game mode's id for the launcher itself.
 const LAUNCHER: u32 = 769;
 const WINDOWED_GAME: u32 = 77;
+/// A `RunningGames` entry: process, app id, session, workspace, output, on screen.
+type RunningGame = (u32, u32, u32, String, String, bool);
 const RED: [u8; 3] = [0xe0, 0x20, 0x20];
 const GREEN: [u8; 3] = [0x20, 0xc0, 0x40];
 const VIOLET: [u8; 3] = [0x90, 0x30, 0xd0];
@@ -124,6 +129,8 @@ fn main() {
         ["open", app_id] => Client::new().open(app_id),
         ["launcher"] => ask_for_launcher(),
         ["last-game"] => last_game(),
+        ["running-games"] => running_games(),
+        ["show-game", process] => show_game(process.parse().expect("a process")),
         ["windowed"] => windowed(),
         ["asker", how] => asker(how),
         ["bar"] => Client::new().bar(),
@@ -131,7 +138,7 @@ fn main() {
         ["count", file, colour] => count(file, colour),
         _ => {
             eprintln!(
-                "usage: game-desktop-check play | window | activate | switcher | prompt | sticky | close | open | launcher | last-game | windowed | asker | bar | together | count"
+                "usage: game-desktop-check play | window | activate | switcher | prompt | sticky | close | open | launcher | last-game | running-games | show-game | windowed | asker | bar | together | count"
             );
             exit(2);
         }
@@ -166,6 +173,29 @@ fn last_game() {
     for change in changes {
         say(&format!("last game {}", change.get().expect("a process")));
     }
+}
+
+fn running_games() {
+    let proxy = game_mode();
+    let on_screen = |games: Vec<RunningGame>| {
+        let shown = (games.iter()).filter(|(.., shown)| *shown);
+        let mut shown: Vec<_> = shown.map(|(process, ..)| *process).collect();
+        shown.sort_unstable();
+        let shown: Vec<_> = shown.iter().map(u32::to_string).collect();
+        say(&format!("on screen: {}", shown.join(" ")));
+    };
+    let changes = proxy.receive_property_changed::<Vec<RunningGame>>("RunningGames");
+    on_screen(proxy.get_property("RunningGames").expect("RunningGames"));
+    for change in changes {
+        on_screen(change.get().expect("the running games"));
+    }
+}
+
+fn show_game(process: u32) {
+    game_mode()
+        .call_method("ShowGame", &(process,))
+        .expect("show the game");
+    say("asked to show");
 }
 
 fn ask_for_launcher() {
