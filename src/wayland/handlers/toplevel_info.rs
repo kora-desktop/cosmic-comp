@@ -32,6 +32,7 @@ impl Window for CosmicSurface {
     fn app_id(&self) -> String {
         reported_app_id(
             CosmicSurface::app_id(self),
+            crate::dbus::game_mode::registered_desktop_id(self),
             crate::dbus::game_mode::is_registered_game(self),
             || self.launched_app(),
         )
@@ -90,13 +91,18 @@ fn listed_active(activated: bool, minimized: bool, off_screen: bool) -> bool {
     activated && !minimized && !off_screen
 }
 
-/// A window's own app id, else the app its client was launched as. A game borrows its
+/// The desktop id a game was registered with, when no installed app claims its window; else the
+/// window's own app id, else the app its client was launched as. A game borrows its
 /// launcher's socket, not its identity: counted as the launcher, it hid that app's banners.
 fn reported_app_id(
     own: String,
+    game_desktop_id: Option<String>,
     registered_game: bool,
     launched: impl FnOnce() -> Option<String>,
 ) -> String {
+    if let Some(id) = game_desktop_id {
+        return id;
+    }
     if !own.is_empty() || registered_game {
         return own;
     }
@@ -112,9 +118,17 @@ mod tests {
     #[test]
     fn a_game_without_an_app_id_is_not_listed_as_its_launcher() {
         let play = || Some("inc.kora.grid".to_string());
-        assert_eq!(reported_app_id(String::new(), true, play), "");
-        assert_eq!(reported_app_id(String::new(), false, play), "inc.kora.grid");
-        assert_eq!(reported_app_id("vkcube".into(), true, play), "vkcube");
+        assert_eq!(reported_app_id(String::new(), None, true, play), "");
+        assert_eq!(
+            reported_app_id(String::new(), None, false, play),
+            "inc.kora.grid"
+        );
+        assert_eq!(reported_app_id("vkcube".into(), None, true, play), "vkcube");
+        let game = Some("org.example.Game".to_string());
+        assert_eq!(
+            reported_app_id("Game.x86_64".into(), game, true, play),
+            "org.example.Game"
+        );
     }
 
     /// Alt+Tab orders windows by when each was last listed active. A game kept activated on

@@ -53,11 +53,19 @@ pub struct RegisteredGameProcess {
     pub app_id: u32,
     pub pid: u32,
     pidfd: Arc<std::os::fd::OwnedFd>,
+    /// The desktop entry that starts the game.
+    desktop_id: Option<String>,
     /// The Kora workspace the game runs in, read from its cgroup at registration.
     pub workspace: Option<String>,
 }
 
-struct RegisteredGameTag(Mutex<std::sync::Weak<RegisteredGameProcess>>);
+#[derive(Default)]
+struct RegisteredGameTag {
+    process: Mutex<std::sync::Weak<RegisteredGameProcess>>,
+    /// The window's own app id when it was looked up, and the game's desktop id when no
+    /// installed app claims that app id.
+    named: Arc<Mutex<Option<(String, Option<String>)>>>,
+}
 
 impl RegisteredGameProcess {
     pub fn alive(&self) -> bool {
@@ -67,8 +75,11 @@ impl RegisteredGameProcess {
     pub fn tag(self: &Arc<Self>, surface: &CosmicSurface) {
         let tag = surface
             .user_data()
-            .get_or_insert(|| RegisteredGameTag(Mutex::default()));
-        *tag.0.lock().unwrap() = Arc::downgrade(self);
+            .get_or_insert_threadsafe(RegisteredGameTag::default);
+        *tag.process.lock().unwrap() = Arc::downgrade(self);
+        if let Some(id) = self.desktop_id.clone() {
+            tag.name_after(id, surface.app_id());
+        }
         // A game on the session's X server belongs to the workspace it runs in, not to
         // the server's client, which serves every workspace.
         if let (Some(x11), Some(workspace)) = (surface.x11_surface(), &self.workspace) {
@@ -78,10 +89,46 @@ impl RegisteredGameProcess {
     }
 }
 
+impl RegisteredGameTag {
+    /// Gives the window the game's desktop id unless an installed app claims its own app id, as
+    /// for a browser the game opened. Reads the desktop entries on a thread, once per app id.
+    fn name_after(&self, desktop_id: String, own: String) {
+        let mut named = self.named.lock().unwrap();
+        if named.as_ref().is_some_and(|(asked, _)| *asked == own) {
+            return;
+        }
+        *named = Some((own.clone(), None));
+        drop(named);
+        let named = self.named.clone();
+        std::thread::spawn(move || {
+            let claimed = crate::utils::desktop_action::for_app(&own).is_some_and(|app| app.entry);
+            if let Some((asked, id)) = named.lock().unwrap().as_mut()
+                && *asked == own
+                && !claimed
+            {
+                *id = Some(desktop_id);
+            }
+        });
+    }
+}
+
+/// The desktop id of the registered game `surface` belongs to, for a window whose own app id
+/// names no installed app. It stays after the game's process ends.
+pub fn registered_desktop_id(surface: &CosmicSurface) -> Option<String> {
+    let tag = surface.user_data().get::<RegisteredGameTag>()?;
+    let named = tag.named.lock().unwrap();
+    let (own, id) = named.as_ref()?;
+    id.clone().filter(|_| *own == surface.app_id())
+}
+
 /// The process id of the registered game `surface` belongs to, while it runs.
 fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
     let tag = surface.user_data().get::<RegisteredGameTag>()?;
-    tag.0.lock().unwrap().upgrade().map(|process| process.pid)
+    tag.process
+        .lock()
+        .unwrap()
+        .upgrade()
+        .map(|process| process.pid)
 }
 
 /// Whether `surface` was adopted as a registered game's window.
@@ -93,7 +140,7 @@ pub fn is_registered_game(surface: &CosmicSurface) -> bool {
 fn registered_game_running(surface: &CosmicSurface) -> Option<bool> {
     let tag = surface.user_data().get::<RegisteredGameTag>()?;
     Some(
-        tag.0
+        tag.process
             .lock()
             .unwrap()
             .upgrade()
@@ -949,6 +996,7 @@ pub enum GameModeCommand {
     RegisterGameProcess {
         app_id: u32,
         pidfd: Arc<std::os::fd::OwnedFd>,
+        desktop_id: Option<String>,
     },
     Exit,
     SetFpsLimit(u32),
@@ -1343,10 +1391,13 @@ impl GameModeInterface {
     }
 
     /// Register a launch root without depending on the client's window protocol or PID namespace.
+    /// `desktop_id` names the entry that starts the game, without `.desktop`, or is empty: the
+    /// game's windows that no installed app claims are listed under it.
     async fn register_game_process(
         &self,
         app_id: u32,
         pidfd: zbus::zvariant::OwnedFd,
+        desktop_id: String,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
         let pidfd: std::os::fd::OwnedFd = pidfd.into();
@@ -1361,11 +1412,14 @@ impl GameModeInterface {
                 "expected a game id and a process owned by this user".into(),
             ));
         }
+        let desktop_id =
+            Some(desktop_id).filter(|id| crate::utils::desktop_action::is_game_entry(id));
         self.io
             .send_from(
                 GameModeCommand::RegisterGameProcess {
                     app_id,
                     pidfd: Arc::new(pidfd),
+                    desktop_id,
                 },
                 header.sender().map(|name| name.to_string()),
             )
@@ -1820,7 +1874,11 @@ impl State {
     pub fn handle_game_mode_command(&mut self, cmd: GameModeCommand) {
         let bridge = self.common.game_mode_bridge.clone();
         match cmd {
-            GameModeCommand::RegisterGameProcess { app_id, pidfd } => {
+            GameModeCommand::RegisterGameProcess {
+                app_id,
+                pidfd,
+                desktop_id,
+            } => {
                 if let Some(pid) = pid_of_pidfd(&pidfd) {
                     {
                         let mut shell = self.common.shell.write();
@@ -1831,6 +1889,7 @@ impl State {
                             app_id,
                             pid,
                             pidfd,
+                            desktop_id,
                             workspace: crate::workspace_tag::of_pid(pid),
                         }));
                         shell.refresh_game_processes();
@@ -3850,7 +3909,7 @@ pub fn app_id_of(surface: &CosmicSurface) -> u32 {
         return appid;
     }
     if let Some(tag) = surface.user_data().get::<RegisteredGameTag>()
-        && let Some(process) = tag.0.lock().unwrap().upgrade()
+        && let Some(process) = tag.process.lock().unwrap().upgrade()
     {
         return process.app_id;
     }
