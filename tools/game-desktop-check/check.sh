@@ -4,7 +4,8 @@
 # switcher, with an X11 and a Wayland game. The game keeps its desktop, its dialog and its size.
 # An ordinary window does not come to a game's desktop at all: not when the game takes a desktop,
 # and not when it is sent there. A game sent off the screen stays off when the launcher's window
-# closes, until it is asked for. Runs CC_BIN in tools/headless; needs Xwayland.
+# closes, until it is asked for. The taskbar comes up at the edge over the launcher, not over the
+# game. Runs CC_BIN in tools/headless; needs Xwayland.
 #   check.sh [CASE...]   only these cases, named as in the output (default: all)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -111,7 +112,43 @@ game_off() {
 	shows $red 700000 || FAIL "the game does not come back when it is asked for"
 }
 
+# edge: the pointer comes to the last pixel row, from away.
+edge() {
+	"$hl" move 640 300
+	sleep 1
+	"$hl" move 640 "$1"
+	sleep 0.3
+	"$hl" move 642 "$1"
+}
+
 for kind in x11 wayland; do
+	# The taskbar comes up at the bottom edge over the fullscreen launcher, with the game off
+	# screen behind it, and not over the game itself.
+	if wanted "$kind-taskbar-edge"; then
+		begin "$kind-taskbar-edge"
+		violet=9030d0
+		start "keyboard enter" window start.app grey
+		start "bar up" bar
+		shows $violet 10000 || FAIL "the bar does not show on a desktop"
+		last=$(($(head -c 64 "$CC_STATE/shot.ppm" | LC_ALL=C sed -n '2s/.* //p') - 1))
+		start "keyboard enter" window inc.kora.grid fullscreen
+		edge "$last"
+		shows $violet 10000 || FAIL "the bar does not come up without a game"
+		start "game mode" play "$kind" 4242
+		saw "$log" "game mapped" || FAIL "the game never started"
+		shows $red 700000 || FAIL "the game does not fill the screen"
+		edge "$last"
+		hidden $violet || FAIL "the bar comes up over the game"
+		start "asked for the launcher" launcher
+		edge "$last"
+		shows $violet 10000 || FAIL "the bar does not come up over the launcher with a game behind"
+		start activated activate game
+		shows $red 700000 || FAIL "the game does not come back when it is asked for"
+		edge "$last"
+		hidden $violet || FAIL "the bar comes up over the game that came back"
+		end
+	fi
+
 	# The launcher fills the screen over a window that closes, the game starts, the person goes
 	# back to the launcher, and it closes.
 	if wanted "$kind-launcher-closes"; then

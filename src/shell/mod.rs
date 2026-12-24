@@ -7393,6 +7393,13 @@ impl Shell {
         edge_reveal::game_mode_shows_game(self.game_mode.active, self.game_mode.app_id)
     }
 
+    /// Whether `output` shows a game itself, not a desktop beside a running one.
+    fn game_shown_on(&self, output: &Output) -> bool {
+        let session = self.game_mode_for(output);
+        edge_reveal::game_mode_shows_game(session.active, session.app_id)
+            && self.game_session_shown(session, output)
+    }
+
     /// Whether both edge reveals hold back over the fullscreen window on `output`.
     pub fn reveals_held_back_on(&self, output: &Output) -> bool {
         let (Some(workspace), Some(seat)) =
@@ -7400,13 +7407,10 @@ impl Shell {
         else {
             return false;
         };
-        let game = self.game_mode_shows_game()
-            && self.game_mode.output.as_ref() == Some(output)
-            && self.game_mode.workspace == Some(workspace.handle);
         let constrained = workspace
             .get_fullscreen(seat)
             .is_some_and(|fullscreen| fullscreen.halo.pointer_constrained(Some(seat)));
-        edge_reveal::reveals_held_back(game, constrained)
+        edge_reveal::reveals_held_back(self.game_shown_on(output), constrained)
     }
 
     /// Whether a reveal waits at `edge` of `output` around `along`: a surface
@@ -7556,10 +7560,8 @@ impl Shell {
         let Some(workspace) = self.active_space(output) else {
             return false;
         };
-        if self.game_mode_shows_game()
-            && self.game_mode.output.as_ref() == Some(output)
-            && self.game_mode.workspace == Some(workspace.handle)
-        {
+        // A game holds its output whatever has focus.
+        if self.game_shown_on(output) {
             return true;
         }
         // Reachable from a client's auto-hide registration, which can arrive
@@ -7567,13 +7569,7 @@ impl Shell {
         let Some(seat) = self.seats.last_active_checked() else {
             return false;
         };
-        // A settled fullscreen game holds the output whatever has focus.
-        let game_mode_exclusive = self.game_mode_shows_game()
-            && workspace
-                .fullscreen_surfaces
-                .iter()
-                .any(|f| !f.is_animating());
-        fullscreen_holds_screen(workspace, seat, output, game_mode_exclusive)
+        fullscreen_holds_screen(workspace, seat, output, false)
     }
 
     /// The fullscreen window holding the screen on `output`, by its surface.
