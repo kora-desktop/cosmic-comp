@@ -550,13 +550,16 @@ for kind in x11 wayland; do
 	fi
 done
 
-# A game in an ordinary window, closed with the keyboard, also once it is kept on every desktop.
+# A game closed with the keyboard, in game mode and in an ordinary window kept on every desktop,
+# where the launcher cannot draw over it and comes forward.
 if wanted close-windowed; then
 	begin close-windowed
 	start "asker up" asker taken
 	start "keyboard enter" window windowed.app game
 	"$hl" key super+q
 	asked 1 || FAIL "the launcher is not asked"
+	start windowed windowed
+	start activated activate windowed.app
 	start sticky sticky windowed.app
 	sleep 0.5
 	"$hl" key super+q
