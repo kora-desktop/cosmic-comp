@@ -219,6 +219,7 @@ for kind in x11 wayland; do
 		leave
 		start "asker up" asker silent
 		start "asked to close" close game
+		sleep 3
 		window_open game || FAIL "the game closed without waiting for the launcher"
 		sleep 2
 		! window_open game || FAIL "the game stays though the launcher never answered"
