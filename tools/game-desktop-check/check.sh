@@ -138,7 +138,7 @@ volume_key() {
 	local config=$CC_STATE/home/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1 ran
 	ran=$(cat "$CC_STATE/runtime")/volume
 	mkdir -p "$config"
-	echo "{VolumeRaise: \"touch $ran\", Launcher: \"touch $ran-menu\"}" >"$config/system_actions"
+	echo "{VolumeRaise: \"touch $ran\", AppLibrary: \"touch $ran-menu\"}" >"$config/system_actions"
 	for _ in $(seq 50); do
 		"$hl" key XF86AudioRaiseVolume
 		[ ! -e "$ran" ] || return 0
