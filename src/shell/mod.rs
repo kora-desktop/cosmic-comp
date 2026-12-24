@@ -5497,32 +5497,26 @@ impl Shell {
     }
 
     /// Whether `pid` is `ancestor`, or descends from it.
+    fn process_descends_from(pid: u32, ancestor: u32) -> bool {
+        Self::process_and_ancestors(pid).any(|process| process == ancestor)
+    }
+
+    /// `pid`, its parent and so on upwards.
     ///
     /// Walks `/proc/<pid>/stat`'s parent field upward. Bounded so a malformed or
     /// cyclic chain cannot spin.
-    pub(crate) fn process_descends_from(pid: u32, ancestor: u32) -> bool {
-        let mut current = pid;
-        for _ in 0..32 {
-            if current == ancestor {
-                return true;
-            }
+    pub(crate) fn process_and_ancestors(pid: u32) -> impl Iterator<Item = u32> {
+        std::iter::successors(Some(pid), |&current| {
             if current <= 1 {
-                return false;
+                return None;
             }
             // Field 4 of /proc/<pid>/stat is the parent pid. The comm field (2) can
             // contain spaces and parentheses, so parse after the final ')'.
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{current}/stat")) else {
-                return false;
-            };
-            let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
-                return false;
-            };
-            let Some(ppid) = rest.split_whitespace().nth(1).and_then(|p| p.parse().ok()) else {
-                return false;
-            };
-            current = ppid;
-        }
-        false
+            let stat = std::fs::read_to_string(format!("/proc/{current}/stat")).ok()?;
+            let (_, rest) = stat.rsplit_once(')')?;
+            rest.split_whitespace().nth(1)?.parse().ok()
+        })
+        .take(32)
     }
 
     /// Whether `output` shows game mode, rather than a desktop workspace the user
@@ -5922,12 +5916,12 @@ impl Shell {
                 .is_some_and(|controlled| controlled == surface)
     }
 
-    /// The running process registered last that is `surface`'s or one of its ancestors.
+    /// `surface`'s process if it is registered, else the nearest registered one above it.
     fn game_process_of(
         &self,
         surface: &CosmicSurface,
     ) -> Option<&std::sync::Arc<crate::dbus::game_mode::RegisteredGameProcess>> {
-        crate::dbus::game_mode::registered_last(&self.game_processes, surface.pid()?)
+        crate::dbus::game_mode::nearest_registered(&self.game_processes, surface.pid()?)
     }
 
     /// The registered process `surface` belongs to. What it was tagged with goes first: a game

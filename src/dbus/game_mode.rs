@@ -85,12 +85,13 @@ pub fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
     process.alive().then_some(process.pid)
 }
 
-/// The running process registered last that is `pid` or one of its ancestors.
-pub fn registered_last(
+/// The registered process that is `pid` or its nearest ancestor and still runs.
+pub fn nearest_registered(
     processes: &[Arc<RegisteredGameProcess>],
     pid: u32,
 ) -> Option<&Arc<RegisteredGameProcess>> {
-    (processes.iter().rev()).find(|p| p.alive() && Shell::process_descends_from(pid, p.pid))
+    Shell::process_and_ancestors(pid)
+        .find_map(|pid| processes.iter().find(|p| p.pid == pid && p.alive()))
 }
 
 /// Whether `surface` was adopted as a registered game's window.
@@ -1839,8 +1840,8 @@ impl GameModeInterface {
     async fn app_force_quit(emitter: &SignalEmitter<'_>, app_id: u32) -> zbus::Result<()>;
 
     /// A person closes the window of `app_id`, a game of `workspace` as in `Games`; `process` is
-    /// the running one given to `RegisterGameProcess` last that is the window's or one of its
-    /// ancestors, 0 if none. Sent only to the connection that called `SetCloseAsker`; without
+    /// the one given to `RegisterGameProcess` that is the window's or its nearest ancestor and
+    /// still runs, 0 if none. Sent only to the connection that called `SetCloseAsker`; without
     /// its answer in 2 s the window closes.
     #[zbus(signal)]
     async fn app_close_requested(
@@ -4480,7 +4481,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_window_belongs_to_the_process_registered_last_above_it() {
+    fn a_window_belongs_to_the_nearest_registered_process() {
         let launcher = std::process::id();
         let mut child = (std::process::Command::new("sleep").arg("60").spawn()).unwrap();
         let game = child.id();
@@ -4494,18 +4495,16 @@ mod tests {
                 workspace: None,
             })
         };
-        let found = |processes: &[_], pid| registered_last(processes, pid).map(|p| p.pid);
+        let found = |processes: &[_], pid| nearest_registered(processes, pid).map(|p| p.pid);
         // A game started by a registered launcher, and the launcher's own window.
         let both = [register(launcher), register(game)];
         let game_only = [both[1].clone()];
         assert_eq!(found(&both, game), Some(game));
         assert_eq!(found(&both, launcher), Some(launcher));
         assert_eq!(found(&game_only, launcher), None);
-        // The launcher registered again, it is the last one above the game's window.
-        assert_eq!(
-            found(&[both[1].clone(), both[0].clone()], game),
-            Some(launcher)
-        );
+        // The launcher registered again after the game.
+        assert_eq!(found(&[both[1].clone(), both[0].clone()], game), Some(game));
+        assert_eq!(found(&both[..1], game), Some(launcher));
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(found(&game_only, game), None);
