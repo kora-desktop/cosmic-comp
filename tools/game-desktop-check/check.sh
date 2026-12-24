@@ -265,6 +265,38 @@ for kind in x11 wayland; do
 		end
 	fi
 
+	# Close is pressed in a menu that stays open: the launcher comes up behind it, and has the
+	# keyboard once it closes. A question that opened since is not disturbed, also over that menu.
+	for how in menu question both; do
+		wanted "$kind-close-under-$how" || continue
+		begin "$kind-close-under-$how"
+		start "keyboard enter" window start.app
+		start "game mode" play "$kind" 4242
+		saw "$log" "game mapped" || FAIL "the game never started"
+		start "asker up" asker taken
+		start activated activate start.app
+		shows $blue 200000 || FAIL "the other window does not show"
+		[ "$how" = question ] || start "keyboard enter" prompt menu
+		top=$log
+		start "asked to close" close game
+		saw "$(asker_log)" "asked about 4242" || FAIL "the launcher is not asked"
+		[ "$how" = menu ] || { start "keyboard enter" prompt question; top=$log; }
+		touch "$(cat "$CC_STATE/runtime")/asker-window"
+		for _ in $(seq 20); do window_open inc.kora.grid && break; done
+		sleep 1
+		window_open inc.kora.grid || FAIL "the launcher never opened its window"
+		! grep -qx "keyboard leave" "$top" || FAIL "what holds the keyboard lost it"
+		! grep -qx "keyboard enter" "$(asker_log)" || FAIL "the launcher took the keyboard"
+		if [ "$how" = menu ]; then
+			shows $red 200000 || FAIL "the launcher does not come up behind the menu"
+			quit menu "$top"
+			saw "$(asker_log)" "keyboard enter" || FAIL "the launcher does not get the keyboard from the menu"
+		else
+			hidden $red || FAIL "the launcher came up behind the question"
+		fi
+		end
+	done
+
 	# Two games with one id: each is asked about with its own process, also the one game mode is
 	# not on.
 	if wanted "$kind-close-two-games"; then

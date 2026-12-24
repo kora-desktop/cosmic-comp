@@ -738,8 +738,8 @@ impl State {
                         std::mem::drop(shell);
                         Shell::set_focus(self, Some(&target), &seat, None, true);
                     }
-                    if let Some((game, forward)) = asks_about {
-                        self.show_launcher_over_apps(window.clone(), &game, forward);
+                    if let Some((game, comes)) = asks_about {
+                        self.show_launcher_over_apps(window.clone(), &game, comes);
                     }
 
                     // This window just mapped its first buffer (first frame of

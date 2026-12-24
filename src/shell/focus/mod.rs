@@ -349,6 +349,13 @@ impl Shell {
         }
     }
 
+    /// The keyboard goes to `target` on `output` once the surface that holds it closes.
+    pub fn focus_next(&mut self, target: FocusTarget, seat: &Seat<State>, output: &Output) {
+        self.append_focus_stack(target, seat);
+        seat.set_window_output(Some(output));
+        self.update_active();
+    }
+
     fn update_active(&mut self) {
         // update activate status
         let focused_windows = self
@@ -1265,6 +1272,25 @@ fn game_overlay_grab(shell: &Shell, output: &Output) -> Option<CosmicSurface> {
     let grab = shell.game_mode.input_grab.as_ref()?;
     (shell.game_mode_on_screen(output) && grab.alive() && shell.is_surface_mapped(grab))
         .then(|| grab.clone())
+}
+
+impl Shell {
+    /// The surfaces that hold the keyboard exclusively, as a password prompt or an open menu does.
+    pub fn keyboard_holders(&self) -> Vec<ObjectId> {
+        let mut holders = Vec::new();
+        for output in self.outputs() {
+            for layer in layer_map_for_output(output).layers() {
+                let state = layer.cached_state();
+                if state.keyboard_interactivity == KeyboardInteractivity::Exclusive
+                    && matches!(state.layer, Layer::Top | Layer::Overlay)
+                    && self.is_layer_focusable(&layer.wl_surface().id())
+                {
+                    holders.push(layer.wl_surface().id());
+                }
+            }
+        }
+        holders
+    }
 }
 
 fn exclusive_layer_surface_layer(shell: &Shell) -> Option<(Layer, bool)> {

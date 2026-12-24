@@ -778,7 +778,7 @@ pub struct Shell {
     /// The game sessions not on the focused output (`game_sessions`).
     pub game_sessions: game_sessions::GameSessions,
     /// Closes a game's launcher is asked about first (`close_asks`).
-    pub close_asks: close_asks::CloseAsks<CosmicSurface>,
+    pub close_asks: close_asks::CloseAsks<CosmicSurface, ObjectId>,
     /// Where windows an app closed to reopen come back (`inc.kora.WindowPlaces1`).
     pub expected_places: crate::dbus::window_places::Expected,
     pub game_processes: Vec<std::sync::Arc<crate::dbus::game_mode::RegisteredGameProcess>>,
