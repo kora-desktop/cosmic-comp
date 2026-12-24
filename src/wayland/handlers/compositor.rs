@@ -718,6 +718,7 @@ impl State {
 
                     // Re-acquire shell lock for map_window
                     let mut shell = self.common.shell.write();
+                    let asks_about = shell.launcher_came(&window);
                     let res = shell.map_window(
                         &window,
                         &mut self.common.toplevel_info_state,
@@ -736,6 +737,9 @@ impl State {
                         let seat = shell.seats.last_active().clone();
                         std::mem::drop(shell);
                         Shell::set_focus(self, Some(&target), &seat, None, true);
+                    }
+                    if let Some((game, forward)) = asks_about {
+                        self.show_launcher_over_apps(window.clone(), &game, forward);
                     }
 
                     // This window just mapped its first buffer (first frame of

@@ -38,6 +38,14 @@ delegate_toplevel_visibility!(State);
 /// Tell the followers of the window behind `target` that the user pressed something in it.
 /// Called only for input a person's device sent and the window receives.
 pub fn report_press(state: &mut State, target: Option<PointerFocusTarget>) {
+    let moves_on = {
+        let shell = state.common.shell.read();
+        shell.close_asks.awaits_launcher()
+            && (target.as_ref()).is_some_and(|target| target.toplevel(&shell).is_some())
+    };
+    if moves_on {
+        state.common.shell.write().close_asks.person_moved_on();
+    }
     if !state.common.toplevel_visibility_state.follows_presses() {
         return;
     }

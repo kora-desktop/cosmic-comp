@@ -215,6 +215,56 @@ for kind in x11 wayland; do
 		end
 	done
 
+	# A launcher without a window opens it to ask, after its answer: it comes forward over the window
+	# in front, one that only names itself the launcher does not.
+	if wanted "$kind-close-window-comes"; then
+		begin "$kind-close-window-comes"
+		start "keyboard enter" window start.app
+		front=$log
+		start "game mode" play "$kind" 4242
+		saw "$log" "game mapped" || FAIL "the game never started"
+		start "asker up" asker taken
+		start activated activate start.app
+		shows $blue 200000 || FAIL "the other window does not show"
+		start "asked to close" close game
+		saw "$(asker_log)" "asked about 4242" || FAIL "the launcher is not asked"
+		sleep 1
+		"$hl" run "$bin" window inc.kora.grid grey >/dev/null
+		sleep 1
+		[ "$(grep keyboard "$front" | tail -n1)" = "keyboard enter" ] ||
+			FAIL "a window that names itself the launcher came forward"
+		touch "$(cat "$CC_STATE/runtime")/asker-window"
+		saw "$(asker_log)" "keyboard enter" || FAIL "the launcher's window does not have the keyboard"
+		shows $red 200000 || FAIL "the launcher's window does not show"
+		window_open game || FAIL "the game closed though the launcher asks"
+		end
+	fi
+
+	# The person went to another window before the launcher's opened: that one keeps the keyboard.
+	if wanted "$kind-close-window-late"; then
+		begin "$kind-close-window-late"
+		start "keyboard enter" window start.app grey
+		start "keyboard enter" window other.app
+		other=$log
+		start "game mode" play "$kind" 4242
+		saw "$log" "game mapped" || FAIL "the game never started"
+		start "asker up" asker taken
+		start activated activate start.app
+		start "asked to close" close game
+		saw "$(asker_log)" "asked about 4242" || FAIL "the launcher is not asked"
+		start activated activate other.app
+		sleep 0.5
+		[ "$(grep keyboard "$other" | tail -n1)" = "keyboard enter" ] ||
+			FAIL "the other window does not have the keyboard"
+		touch "$(cat "$CC_STATE/runtime")/asker-window"
+		sleep 2
+		window_open inc.kora.grid || FAIL "the launcher never opened its window"
+		! grep -qx "keyboard enter" "$(asker_log)" || FAIL "the launcher took the keyboard"
+		[ "$(grep keyboard "$other" | tail -n1)" = "keyboard enter" ] ||
+			FAIL "the window the person went to lost the keyboard"
+		end
+	fi
+
 	# Two games with one id: each is asked about with its own process, also the one game mode is
 	# not on.
 	if wanted "$kind-close-two-games"; then

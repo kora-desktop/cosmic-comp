@@ -263,10 +263,21 @@ pub fn is_session_launcher_window(shell: &Shell, window: &CosmicSurface) -> bool
 }
 
 /// The client of `window`, if it may draw the launcher.
-fn launcher_client_of(
+pub fn launcher_client_of(
     window: &CosmicSurface,
 ) -> Option<smithay::reexports::wayland_server::Client> {
     (window.wl_surface()?.client()).filter(client_may_be_launcher)
+}
+
+/// Whether `client` is the launcher itself: boxed by the registry as the launcher app, or outside
+/// a box the process `asker` or one started as that app.
+pub fn is_launchers_own(client: &smithay::reexports::wayland_server::Client, asker: u32) -> bool {
+    client_may_be_launcher(client)
+        && (client.get_data::<crate::state::ClientState>()).is_some_and(|state| {
+            state.security_context.is_some()
+                || state.pid == Some(asker)
+                || (state.launched_app.as_deref()).is_some_and(|app| names_launcher(false, app))
+        })
 }
 
 /// Whether `client` may draw the launcher: unboxed, or boxed by the workspace registry as
@@ -995,10 +1006,11 @@ pub enum GameModeCommand {
     StartRecording(RecordingReply),
     /// Finish every recording running.
     StopRecording(RecordingReply),
-    /// Ask this connection before a game's window closes, or no longer; its `workspace` is the
-    /// authorized caller's.
+    /// Ask this connection before a game's window closes, or no longer; its `pid` and `workspace`
+    /// are the authorized caller's.
     SetCloseAsker {
         name: String,
+        pid: u32,
         workspace: Option<String>,
         on: bool,
     },
@@ -1394,6 +1406,7 @@ impl GameModeInterface {
         };
         let cmd = GameModeCommand::SetCloseAsker {
             name: name.clone(),
+            pid: 0,
             workspace: None,
             on,
         };
@@ -1958,7 +1971,13 @@ impl State {
                 mut cmd,
             } => {
                 // Asking before a close is no session's.
-                if let GameModeCommand::SetCloseAsker { workspace, .. } = &mut *cmd {
+                if let GameModeCommand::SetCloseAsker {
+                    pid: asker,
+                    workspace,
+                    ..
+                } = &mut *cmd
+                {
+                    *asker = pid;
                     *workspace = caller.clone();
                 }
                 if matches!(
@@ -2022,9 +2041,10 @@ impl State {
             }
             GameModeCommand::SetCloseAsker {
                 name,
+                pid,
                 workspace,
                 on,
-            } => self.set_close_asker(name, workspace, on),
+            } => self.set_close_asker(name, pid, workspace, on),
             GameModeCommand::AnswerAppClose {
                 name,
                 request,
@@ -4659,6 +4679,12 @@ mod tests {
         }
         for client in games.iter().chain([&other_app]) {
             assert!(!client_may_be_launcher(client));
+        }
+
+        // Whose window it opens itself, asked for the launcher that runs as process 7.
+        assert!(is_launchers_own(&launcher, 7));
+        for client in games.iter().chain([&other_app, &untagged]) {
+            assert!(!is_launchers_own(client, 7));
         }
 
         // Xwayland's client, behind every X11 window, carries no app's state.

@@ -141,7 +141,7 @@ fn ask_for_launcher() {
 }
 
 /// Asked before a game's window closes, as its launcher is: `taken`, `refused` or `silent`, until
-/// the check wants it gone.
+/// the check wants it gone. Opens the launcher's window, a red one, when the check asks for it.
 fn asker(how: &str) {
     let proxy = game_mode();
     let requests = proxy
@@ -151,6 +151,12 @@ fn asker(how: &str) {
         .call_method("SetCloseAsker", &(true,))
         .expect("register");
     say("asker up");
+    std::thread::spawn(|| {
+        while std::fs::remove_file(runtime_file("asker-window")).is_err() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Client::new().window("inc.kora.grid", &["red"]);
+    });
     std::thread::spawn(|| {
         while std::fs::remove_file(runtime_file("asker-leave")).is_err() {
             std::thread::sleep(Duration::from_millis(50));
@@ -496,7 +502,7 @@ impl Client {
     fn window(mut self, app_id: &str, how: &[&str]) {
         self.app.talks = true;
         let fullscreen = how.contains(&"fullscreen");
-        let colour = if fullscreen {
+        let colour = if fullscreen || how.contains(&"red") {
             RED
         } else if how.contains(&"grey") {
             GREY

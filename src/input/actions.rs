@@ -1348,6 +1348,7 @@ impl State {
 
     pub fn spawn_command_with_env(&mut self, command: String, env: Option<(&str, &str)>) {
         let mut shell = self.common.shell.write();
+        shell.close_asks.person_moved_on();
 
         let (token, data) = self.common.xdg_activation_state.create_external_token(None);
         let (token, data) = (token.clone(), data.clone());
