@@ -272,6 +272,17 @@ impl SpecialActionState {
         true
     }
 
+    /// A press that is known as one from the start, for the surface that is then to have the
+    /// keyboard.
+    pub fn tap(&self, focused: Option<&WlSurface>) -> Option<WlSurface> {
+        let mut inner = self.inner.lock().unwrap();
+        Self::prune(&mut inner);
+        let resource = Self::target(&inner, focused)?;
+        resource.activate();
+        let receiver = inner.receivers.iter().find(|r| r.resource == resource);
+        receiver.map(|r| r.surface.clone())
+    }
+
     /// Record that the key came up, closing out whatever was in flight.
     ///
     /// A hold that lasted is ended. One that did not was a press: it is

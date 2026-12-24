@@ -154,12 +154,12 @@ leave() {
 	touch "$(cat "$CC_STATE/runtime")/asker-leave"
 	saw "$(asker_log)" "asker gone" || FAIL "the asker never left"
 }
-# volume_key: presses it until its command ran.
+# volume_key: presses it until its command ran. The desktop's menu then writes a file `volume-menu`.
 volume_key() {
 	local config=$CC_STATE/home/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1 ran
 	ran=$(cat "$CC_STATE/runtime")/volume
 	mkdir -p "$config"
-	echo "{VolumeRaise: \"touch $ran\"}" >"$config/system_actions"
+	echo "{VolumeRaise: \"touch $ran\", AppLibrary: \"touch $ran-menu\"}" >"$config/system_actions"
 	for _ in $(seq 50); do
 		"$hl" key XF86AudioRaiseVolume
 		[ ! -e "$ran" ] || return 0
@@ -589,6 +589,27 @@ for kind in x11 wayland; do
 		back_to_game
 		end
 	done
+
+	# Super over the game is its launcher's; with none there it opens the desktop's menu.
+	if wanted "$kind-super-alone"; then
+		begin "$kind-super-alone"
+		start "game mode" play "$kind" 4242
+		saw "$log" "game mapped" || FAIL "the game never started"
+		shows $red 700000 || FAIL "the game does not fill the screen"
+		volume_key
+		menu=$(cat "$CC_STATE/runtime")/volume-menu
+		start "hears the key" key
+		"$hl" key super
+		saw "$log" "launcher key" || FAIL "the launcher does not hear the key"
+		sleep 1
+		[ ! -e "$menu" ] || FAIL "the desktop's menu opens though the launcher heard the key"
+		start "hears the key" key nobody
+		"$hl" key super
+		saw "$log" "launcher key" || FAIL "nobody hears the key"
+		sleep 1
+		[ -e "$menu" ] || FAIL "Super leads nowhere over a game without its launcher"
+		end
+	fi
 
 	# Sent to the game's desktop, a window stays where it is.
 	if wanted "$kind-sent"; then

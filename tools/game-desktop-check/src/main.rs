@@ -35,6 +35,9 @@
 //! `game-desktop-check running-games`: prints `on screen: PROCESS...` for the running games that are
 //! on screen, now and with each change. `game-desktop-check show-game PROCESS` asks for one.
 //!
+//! `game-desktop-check key [nobody]`: hears the launcher key as a launcher does and prints
+//! `launcher key`. With `nobody` it answers that no launcher is there.
+//!
 //! `game-desktop-check bar`: a violet taskbar that hides while a window fills the screen and comes
 //! up at the bottom edge.
 //!
@@ -145,6 +148,8 @@ fn main() {
         ["show-game", process] => show_game(process.parse().expect("a process")),
         ["windowed"] => windowed(),
         ["asker", how] => asker(how),
+        ["key"] => key_hearer(false),
+        ["key", "nobody"] => key_hearer(true),
         ["bar"] => Client::new().bar(),
         ["together", a, b] => Client::new().together(a, b),
         ["count", file, colour] => count(file, colour),
@@ -223,6 +228,24 @@ fn ask_for_launcher() {
         .call_method("EnterGameMode", &(LAUNCHER,))
         .expect("ask for the launcher");
     say("asked for the launcher");
+}
+
+/// Hears the launcher key for launchers: with `nobody` it says that none is there.
+fn key_hearer(nobody: bool) {
+    let proxy = game_mode();
+    let keys = proxy
+        .receive_signal("LauncherKeyPressed")
+        .expect("LauncherKeyPressed");
+    say("hears the key");
+    for signal in keys {
+        let pressed: bool = signal.body().deserialize().expect("an edge");
+        if !pressed {
+            say("launcher key");
+            if nobody {
+                (proxy.call_method("LauncherKeyUnheard", &())).expect("say so");
+            }
+        }
+    }
 }
 
 /// Asked before a game's window closes, as its launcher is: `taken`, `refused` or `silent`, until
