@@ -32,8 +32,9 @@ use crate::{
 /// How long a window waits for the launcher's answer.
 const ANSWER_WAIT: Duration = Duration::from_secs(2);
 
-/// How long after its answer the launcher may take to open the window it asks in.
-const WINDOW_WAIT: Duration = Duration::from_secs(12);
+/// How long after its answer the launcher may take to open the window it asks in. It gives its
+/// question up after ten seconds itself, and would come forward without one.
+const WINDOW_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 struct Asker {
@@ -863,7 +864,7 @@ mod tests {
     #[test]
     fn a_launcher_that_takes_too_long_is_an_ordinary_window() {
         let (mut asks, now) = asking();
-        let late = now + Duration::from_secs(12);
+        let late = now + Duration::from_secs(10);
         assert_eq!(asks.launcher_came("home", Some(&5), &[], late, plays), None);
     }
 
