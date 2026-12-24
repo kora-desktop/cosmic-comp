@@ -477,6 +477,14 @@ impl Shell {
             |pid| is_launchers_own(&client, pid),
         )
     }
+
+    /// Whether the launcher draws its question over `game`: game mode has it on the screen.
+    /// Over one in an ordinary window, also one kept on every desktop, it has to come forward.
+    fn launcher_draws_over(&self, game: &CosmicSurface, desktop: &WorkspaceHandle) -> bool {
+        (self.game_mode_controls(game) || self.another_sessions_game(game))
+            && !game.is_minimized()
+            && self.workspaces().output_showing(desktop).is_some()
+    }
 }
 
 impl State {
@@ -569,7 +577,7 @@ impl State {
             let launcher = shell.launcher_in_realm(realm);
             let field = shell.field_in_use();
             let comes = Comes::past(&holders, &shell.keyboard_holders(), field.as_ref());
-            if launcher.is_none() && shell.workspaces().output_showing(&desktop).is_none() {
+            if launcher.is_none() && !shell.launcher_draws_over(game, &desktop) {
                 let (realm, front) = (realm.to_owned(), shell.window_in_front());
                 info!(target: GAMING_TARGET, realm, "the launcher that asks has no window yet");
                 (shell.close_asks).expect_launcher(
@@ -598,9 +606,9 @@ impl State {
     ) {
         let (desktop, here, shown) = {
             let shell = self.common.shell.read();
-            let on_screen = (shell.realm_and_desktop_of(game))
-                .is_none_or(|(_, desktop)| shell.workspaces().output_showing(&desktop).is_some());
-            if on_screen {
+            let drawn_over = (shell.realm_and_desktop_of(game))
+                .is_none_or(|(_, desktop)| shell.launcher_draws_over(game, &desktop));
+            if drawn_over {
                 return;
             }
             let Some((realm, desktop)) = shell.realm_and_desktop_of(&launcher) else {
