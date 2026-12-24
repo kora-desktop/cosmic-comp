@@ -1,5 +1,4 @@
-//! Files and folders a workspace holds, reached from outside it. A program in there can put a
-//! link in their place that leads to what it may not reach itself.
+//! Opens files and folders of a workspace inside its own folder only.
 
 use std::{
     ffi::OsStr,
@@ -21,8 +20,7 @@ const FOLDER: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEX
 pub struct Folder(OwnedFd);
 
 impl Folder {
-    /// Opens the folder at `path`, made if missing. Refused when a link leads it out of its
-    /// workspace.
+    /// Opens the folder at `path`, made if missing. Refused when it is not in its workspace.
     pub fn make(path: &Path) -> io::Result<Self> {
         Self::make_in(&homes(path), path)
     }
@@ -45,7 +43,7 @@ impl Folder {
                 Err(Errno::XDEV) => {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "a link leads out of the workspace",
+                        "not inside the workspace",
                     ));
                 }
                 opened => opened?,
@@ -54,7 +52,7 @@ impl Folder {
         Ok(Self(folder))
     }
 
-    /// Whether `name` is in here, a link that leads nowhere included.
+    /// Whether the name `name` is taken in here.
     pub fn has(&self, name: impl AsRef<OsStr>) -> bool {
         rustix::fs::statat(&self.0, name.as_ref(), AtFlags::SYMLINK_NOFOLLOW).is_ok()
     }
@@ -99,7 +97,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    /// A workspace `a` with a file, a link to it and links out, beside a file of the person's.
+    /// A workspace `a` beside a folder that is not part of it.
     fn scratch(name: &str) -> (PathBuf, PathBuf) {
         let root =
             std::env::temp_dir().join(format!("cosmic-comp-held-{name}-{}", std::process::id()));
