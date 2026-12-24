@@ -17,7 +17,7 @@ use super::{
     focus::target::KeyboardFocusTarget,
 };
 use crate::{
-    dbus::game_mode::{LAUNCHER_APP_ID, app_id_of},
+    dbus::game_mode::{LAUNCHER_APP_ID, app_id_of, base_candidate_rank},
     logger::GAMING_TARGET,
     state::State,
     wayland::protocols::workspace::{State as WState, WorkspaceHandle},
@@ -55,6 +55,8 @@ pub struct Ask {
     pub asker: String,
     pub workspace: Option<String>,
     pub app_id: u32,
+    /// The registered process the window belongs to.
+    pub process: Option<u32>,
 }
 
 /// What a person's Close on a window does.
@@ -71,7 +73,7 @@ pub enum Press {
 #[derive(Debug)]
 pub struct CloseAsks<W> {
     askers: Vec<Asker>,
-    /// The windows game mode took as a game's, the newest last.
+    /// The windows game mode took and those of registered games, the newest last.
     games: Vec<Game<W>>,
     open: Vec<Open<W>>,
     last_request: u32,
@@ -105,8 +107,13 @@ impl<W: Clone + PartialEq> CloseAsks<W> {
             .collect()
     }
 
+    /// A window known already keeps its place, and its workspace when none is known this time.
     pub fn add_game(&mut self, window: W, workspace: Option<String>, app_id: u32) {
-        self.games.retain(|game| game.window != window);
+        if let Some(game) = self.games.iter_mut().find(|game| game.window == window) {
+            game.workspace = workspace.or(game.workspace.take());
+            game.app_id = app_id;
+            return;
+        }
         self.games.push(Game {
             window,
             workspace,
@@ -114,23 +121,37 @@ impl<W: Clone + PartialEq> CloseAsks<W> {
         });
     }
 
-    /// Only a game's newest window asks, and never one with a parent: a launcher's small window
-    /// beside the game closes directly.
-    pub fn press(&mut self, window: &W, has_parent: bool) -> Press {
+    /// Only the window that stands for its game asks, the one with the highest `rank` and of
+    /// equals the newest. The game's others close directly, as does one without a rank.
+    /// Games of other stores share one app id, so windows with a registered `process` are told
+    /// apart by it alone.
+    pub fn press<R: Ord>(
+        &mut self,
+        window: &W,
+        process: impl Fn(&W) -> Option<u32>,
+        rank: impl Fn(&W) -> Option<R>,
+    ) -> Press {
         if self.open.iter().any(|open| open.window == *window) {
             return Press::Waits;
         }
-        let Some(at) = self.games.iter().position(|game| game.window == *window) else {
+        let Some(game) = self.games.iter().find(|game| game.window == *window) else {
             return Press::Close;
         };
-        let game = &self.games[at];
-        let newer = (self.games[at + 1..].iter())
-            .any(|other| other.app_id == game.app_id && other.workspace == game.workspace);
+        let own = process(window);
+        let same_game = |other: &&Game<W>| match (own, process(&other.window)) {
+            (None, None) => other.app_id == game.app_id && other.workspace == game.workspace,
+            (own, other) => own == other,
+        };
+        let stands_for_game = (self.games.iter())
+            .filter(same_game)
+            .filter_map(|other| Some((rank(&other.window)?, &other.window)))
+            .max_by(|(a, _), (b, _)| a.cmp(b))
+            .is_some_and(|(_, best)| best == window);
         // One outside every workspace answers for all of them, one inside only for its own.
         let asker = [&game.workspace, &None]
             .into_iter()
             .find_map(|workspace| self.askers.iter().find(|a| a.workspace == *workspace));
-        let Some(asker) = asker.filter(|_| !newer && !has_parent) else {
+        let Some(asker) = asker.filter(|_| stands_for_game) else {
             return Press::Close;
         };
         self.last_request += 1;
@@ -144,6 +165,7 @@ impl<W: Clone + PartialEq> CloseAsks<W> {
             asker: asker.name.clone(),
             workspace: game.workspace.clone(),
             app_id: game.app_id,
+            process: own,
         })
     }
 
@@ -202,7 +224,7 @@ impl From<CosmicMapped> for CloseTarget {
     }
 }
 
-fn windows_on(desktop: &Workspace) -> impl Iterator<Item = CosmicSurface> + '_ {
+pub(super) fn windows_on(desktop: &Workspace) -> impl Iterator<Item = CosmicSurface> + '_ {
     (desktop.get_fullscreen_surfaces().map(|f| f.surface.clone()))
         .chain(
             desktop
@@ -221,6 +243,29 @@ impl Shell {
         })
     }
 
+    /// How well `window` stands for its game: the one game mode controls first, then as game mode
+    /// picks a game's window. None for one with a parent or on no desktop.
+    fn game_window_rank(&self, window: &CosmicSurface) -> Option<impl Ord + use<>> {
+        if window.is_useless() || window.has_parent() || self.realm_and_desktop_of(window).is_none()
+        {
+            return None;
+        }
+        let controlled = self.game_mode_controls(window) || self.another_sessions_game(window);
+        Some((controlled, base_candidate_rank(window)))
+    }
+
+    /// What a person's Close on `window` does.
+    fn press_close(&mut self, window: &CosmicSurface) -> Press {
+        let mut asks = std::mem::take(&mut self.close_asks);
+        let press = asks.press(
+            window,
+            |window| self.registered_game_pid(window),
+            |window| self.game_window_rank(window),
+        );
+        self.close_asks = asks;
+        press
+    }
+
     fn launcher_in_realm(&self, realm: &str) -> Option<(CosmicSurface, WorkspaceHandle)> {
         self.realms.get(realm)?.spaces().find_map(|desktop| {
             let launcher = windows_on(desktop)
@@ -236,15 +281,14 @@ impl State {
     pub fn close_by_person(&mut self, target: impl Into<CloseTarget>) {
         let target = target.into();
         let window = target.surface();
-        let has_parent = window.has_parent();
-        let press = (self.common.shell.write().close_asks).press(&window, has_parent);
+        let press = self.common.shell.write().press_close(&window);
         let ask = match press {
             Press::Close => return target.send_close(),
             Press::Waits => return,
             Press::Ask(ask) => ask,
         };
         let request = ask.request;
-        info!(target: GAMING_TARGET, request, app_id = ask.app_id, "asking the launcher before closing the game");
+        info!(target: GAMING_TARGET, request, app_id = ask.app_id, process = ask.process, "asking the launcher before closing the game");
         self.common.game_mode_bridge.notify_app_close_requested(ask);
         let timer = self.common.event_loop_handle.insert_source(
             Timer::from_duration(ANSWER_WAIT),
@@ -358,6 +402,16 @@ mod tests {
 
     const PLAY: &str = ":1.7";
 
+    /// Every window of one process.
+    fn one(_: &u32) -> Option<u32> {
+        Some(700)
+    }
+
+    /// Every window as good as the next.
+    fn even(_: &u32) -> Option<u32> {
+        Some(0)
+    }
+
     fn home() -> Option<String> {
         Some("home".into())
     }
@@ -385,8 +439,9 @@ mod tests {
             asker: PLAY.into(),
             workspace: home(),
             app_id: 42,
+            process: Some(700),
         };
-        assert_eq!(asks.press(&1, false), Press::Ask(expected));
+        assert_eq!(asks.press(&1, one, even), Press::Ask(expected));
         assert_eq!(asks.answer(PLAY, 1), Some(1));
     }
 
@@ -394,17 +449,17 @@ mod tests {
     fn without_a_launcher_it_closes_at_once() {
         let mut asks = asks();
         assert!(asks.drop_asker(PLAY).is_empty());
-        assert_eq!(asks.press(&1, false), Press::Close);
+        assert_eq!(asks.press(&1, one, even), Press::Close);
     }
 
     #[test]
     fn a_silent_launcher_is_given_up_and_its_late_answer_does_nothing() {
         let mut asks = asks();
-        let first = request(asks.press(&1, false));
+        let first = request(asks.press(&1, one, even));
         assert_eq!(asks.give_up(first), Some(1));
         assert_eq!(asks.answer(PLAY, first), None);
         // Answered in time, the wait ends without a close, and the next press asks anew.
-        let second = request(asks.press(&1, false));
+        let second = request(asks.press(&1, one, even));
         assert_ne!(first, second);
         assert_eq!(asks.answer(PLAY, second), Some(1));
         assert_eq!(asks.give_up(second), None);
@@ -413,36 +468,88 @@ mod tests {
     #[test]
     fn a_launcher_that_leaves_the_bus_lets_go_of_what_waits_for_it() {
         let mut asks = asks();
-        let open = request(asks.press(&1, false));
+        let open = request(asks.press(&1, one, even));
         assert_eq!(asks.drop_asker(PLAY), [1]);
         assert_eq!(asks.give_up(open), None);
-        assert_eq!(asks.press(&1, false), Press::Close);
+        assert_eq!(asks.press(&1, one, even), Press::Close);
     }
 
     #[test]
     fn a_second_press_waits_for_the_first() {
         let mut asks = asks();
-        request(asks.press(&1, false));
-        assert_eq!(asks.press(&1, false), Press::Waits);
+        request(asks.press(&1, one, even));
+        assert_eq!(asks.press(&1, one, even), Press::Waits);
     }
 
     #[test]
-    fn only_a_games_newest_window_without_a_parent_asks() {
+    fn two_games_with_one_id_in_one_workspace_ask_apart() {
+        let mut asks = CloseAsks::default();
+        asks.add_asker(PLAY.into(), home());
+        asks.add_game(1, home(), 2);
+        asks.add_game(2, home(), 2);
+        for (window, process) in [(1, 700), (2, 800)] {
+            match asks.press(&window, |w| Some([700, 800][*w as usize - 1]), even) {
+                Press::Ask(ask) => assert_eq!((ask.app_id, ask.process), (2, Some(process))),
+                press => panic!("window {window} is not asked about: {press:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn of_one_processs_windows_only_the_one_that_stands_for_the_game_asks() {
+        // The game, a small window it opened later and a dialog, which has no rank.
+        let rank = |window: &u32| [None, Some(9), Some(1), None][*window as usize];
         let mut asks = asks();
         asks.add_game(2, home(), 42);
-        assert_eq!(asks.press(&1, false), Press::Close);
-        assert_eq!(asks.press(&2, true), Press::Close);
-        assert_eq!(asks.press(&9, false), Press::Close);
-        request(asks.press(&2, false));
-        // The newer one gone, the first is the game's again.
+        asks.add_game(3, home(), 42);
+        assert_eq!(asks.press(&2, one, rank), Press::Close);
+        assert_eq!(asks.press(&3, one, rank), Press::Close);
+        request(asks.press(&1, one, rank));
+        // With the game gone, the small one is what is left of it.
+        asks.retain(|window| *window != 1);
+        request(asks.press(&2, one, rank));
+    }
+
+    #[test]
+    fn of_equal_windows_the_newest_asks() {
+        let mut asks = asks();
+        asks.add_game(2, home(), 42);
+        // Seen again, the first keeps its place.
+        asks.add_game(1, home(), 42);
+        assert_eq!(asks.press(&1, one, even), Press::Close);
+        assert_eq!(asks.press(&9, one, even), Press::Close);
+        request(asks.press(&2, one, even));
         asks.retain(|window| *window != 2);
-        request(asks.press(&1, false));
+        request(asks.press(&1, one, even));
+    }
+
+    #[test]
+    fn without_a_process_the_id_and_the_workspace_tell_games_apart() {
+        let mut asks = CloseAsks::default();
+        asks.add_asker(PLAY.into(), None);
+        asks.add_game(1, home(), 42);
+        asks.add_game(2, home(), 42);
+        asks.add_game(3, home(), 43);
+        asks.add_game(4, Some("work".into()), 42);
+        assert_eq!(asks.press(&1, |_| None, even), Press::Close);
+        for window in [2, 3, 4] {
+            request(asks.press(&window, |_| None, even));
+        }
+    }
+
+    #[test]
+    fn a_window_with_a_process_and_one_without_are_two_games() {
+        let mut asks = asks();
+        asks.add_game(2, home(), 42);
+        let first = |window: &u32| (*window == 1).then_some(700);
+        request(asks.press(&1, first, even));
+        request(asks.press(&2, first, even));
     }
 
     #[test]
     fn a_window_that_went_away_is_forgotten() {
         let mut asks = asks();
-        let open = request(asks.press(&1, false));
+        let open = request(asks.press(&1, one, even));
         asks.retain(|window| *window != 1);
         assert_eq!(asks.answer(PLAY, open), None);
         assert_eq!(asks.give_up(open), None);
@@ -453,10 +560,10 @@ mod tests {
         let mut asks = asks();
         asks.add_game(2, Some("work".into()), 42);
         // Not the launcher of another workspace, but one outside all of them.
-        assert_eq!(asks.press(&2, false), Press::Close);
+        assert_eq!(asks.press(&2, |_| None, even), Press::Close);
         assert!(asks.add_asker(":1.9".into(), None));
-        let work = request(asks.press(&2, false));
-        let home = request(asks.press(&1, false));
+        let work = request(asks.press(&2, |_| None, even));
+        let home = request(asks.press(&1, |_| None, even));
         assert_eq!(asks.answer(PLAY, work), None);
         assert_eq!(asks.answer(":1.9", work), Some(2));
         assert_eq!(asks.answer(PLAY, home), Some(1));

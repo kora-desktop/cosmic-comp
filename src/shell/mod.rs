@@ -5500,7 +5500,7 @@ impl Shell {
     ///
     /// Walks `/proc/<pid>/stat`'s parent field upward. Bounded so a malformed or
     /// cyclic chain cannot spin.
-    fn process_descends_from(pid: u32, ancestor: u32) -> bool {
+    pub(crate) fn process_descends_from(pid: u32, ancestor: u32) -> bool {
         let mut current = pid;
         for _ in 0..32 {
             if current == ancestor {
@@ -5922,17 +5922,28 @@ impl Shell {
                 .is_some_and(|controlled| controlled == surface)
     }
 
-    pub fn tag_game_surface(&self, surface: &CosmicSurface) {
-        let Some(pid) = surface.pid() else {
-            return;
-        };
-        if let Some(process) = self
-            .game_processes
-            .iter()
-            .rev()
-            .find(|p| p.alive() && Self::process_descends_from(pid, p.pid))
-        {
+    /// The running process registered last that is `surface`'s or one of its ancestors.
+    fn game_process_of(
+        &self,
+        surface: &CosmicSurface,
+    ) -> Option<&std::sync::Arc<crate::dbus::game_mode::RegisteredGameProcess>> {
+        crate::dbus::game_mode::registered_last(&self.game_processes, surface.pid()?)
+    }
+
+    /// The registered process `surface` belongs to. What it was tagged with goes first: a game
+    /// can lose its parent, and with it the way up to that process.
+    pub fn registered_game_pid(&self, surface: &CosmicSurface) -> Option<u32> {
+        crate::dbus::game_mode::registered_game_pid(surface)
+            .or_else(|| Some(self.game_process_of(surface)?.pid))
+    }
+
+    pub fn tag_game_surface(&mut self, surface: &CosmicSurface) {
+        if let Some(process) = self.game_process_of(surface).cloned() {
             process.tag(surface);
+            // Asked about as a game also while game mode is on another one.
+            let workspace = (process.workspace.clone()).or_else(|| self.client_workspace(surface));
+            let app_id = crate::dbus::game_mode::app_id_of(surface);
+            (self.close_asks).add_game(surface.clone(), workspace, app_id);
         }
     }
 
@@ -5941,15 +5952,11 @@ impl Shell {
         if self.game_processes.is_empty() {
             return;
         }
-        for workspace in self.workspaces().spaces() {
-            for fullscreen in workspace.get_fullscreen_surfaces() {
-                self.tag_game_surface(&fullscreen.surface);
-            }
-            for mapped in workspace.mapped() {
-                for (surface, _) in mapped.windows() {
-                    self.tag_game_surface(&surface);
-                }
-            }
+        let windows: Vec<_> = (self.every_space())
+            .flat_map(close_asks::windows_on)
+            .collect();
+        for window in &windows {
+            self.tag_game_surface(window);
         }
     }
 

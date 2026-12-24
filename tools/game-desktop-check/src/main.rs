@@ -4,6 +4,7 @@
 //! launcher that pauses games does, it asks for the game again each time its desktop is shown, and
 //! when the game opens a window while game mode does not say it shows the game. The game opens one
 //! once a file `$XDG_RUNTIME_DIR/game-window` is there. Prints game mode's `state ACTIVE APP_ID`.
+//! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`.
 //!
 //! `game-desktop-check window APP_ID [fullscreen|grey]`: a blue window, red when fullscreen, that prints `keyboard
 //! enter|leave`. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
@@ -99,9 +100,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["play", kind, app_id, cmd @ ..] => play(kind, app_id.parse().expect("app id"), cmd),
-        ["game", "x11", app_id] => x11_game(app_id.parse().expect("app id")),
-        ["game", "wayland", _] => Client::new().game(),
+        ["play", kind, game, cmd @ ..] => play(kind, game, cmd),
+        ["game", "x11", game] => x11_game(named(game)),
+        ["game", "wayland", game] => Client::new().game(named(game).1),
         ["window", app_id, how @ ..] => Client::new().window(app_id, how),
         ["activate", app_id] => Client::new().activate(app_id),
         ["switcher", app_id] => Client::new().switcher(app_id),
@@ -158,9 +159,10 @@ fn asker(how: &str) {
         exit(0);
     });
     for signal in requests {
-        let (request, _workspace, app_id): (u32, String, u32) =
+        let (request, _workspace, app_id, process): (u32, String, u32, u32) =
             signal.body().deserialize().expect("request");
         say(&format!("asked about {app_id}"));
+        say(&format!("asked about process {process}"));
         if how != "silent" {
             proxy
                 .call_method("AnswerAppClose", &(request, how == "taken"))
@@ -169,12 +171,20 @@ fn asker(how: &str) {
     }
 }
 
-fn play(kind: &str, app_id: u32, cmd: &[&str]) {
+/// The id and the name of `APP_ID[:NAME]`.
+fn named(game: &str) -> (u32, &str) {
+    let (app_id, name) = game.split_once(':').unwrap_or((game, "game"));
+    (app_id.parse().expect("app id"), name)
+}
+
+fn play(kind: &str, name: &str, cmd: &[&str]) {
+    let app_id = named(name).0;
     let me = std::env::current_exe().expect("own path");
     let mut game = Command::new(me)
-        .args(["game", kind, &app_id.to_string()])
+        .args(["game", kind, name])
         .spawn()
         .expect("the game");
+    say(&format!("game process {}", game.id()));
     let pid = rustix::process::Pid::from_child(&game);
     let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
         .expect("the game's pidfd");
@@ -253,7 +263,8 @@ fn opened() {
     say("game window");
 }
 
-fn x11_game(app_id: u32) {
+fn x11_game((app_id, name): (u32, &str)) {
+    let class = |suffix: &str| format!("{name}{suffix}\0{name}{suffix}\0").into_bytes();
     let (conn, screen) = x11rb::connect(None).expect("no X display");
     let screen = &conn.setup().roots[screen];
     let atom = |name: &str| {
@@ -304,7 +315,7 @@ fn x11_game(app_id: u32) {
         RED,
         screen.width_in_pixels,
         screen.height_in_pixels,
-        b"game\0game\0",
+        &class(""),
     );
     conn.change_property32(
         PropMode::REPLACE,
@@ -340,7 +351,7 @@ fn x11_game(app_id: u32) {
     while !wants_window() {
         std::thread::sleep(Duration::from_millis(100));
     }
-    let second = window(RED, 640, 400, b"game\0game\0");
+    let second = window(RED, 640, 400, &class("-tool"));
     conn.change_property32(
         PropMode::REPLACE,
         second,
@@ -459,8 +470,8 @@ impl Client {
         std::thread::sleep(Duration::from_millis(30));
     }
 
-    fn game(mut self) {
-        let (surface, game) = self.toplevel(RED, (1280, 720), "game", None);
+    fn game(mut self, name: &str) {
+        let (surface, game) = self.toplevel(RED, (1280, 720), name, None);
         game.set_fullscreen(None);
         surface.commit();
         for _ in 0..60 {
@@ -472,7 +483,8 @@ impl Client {
         while !wants_window() {
             self.turn();
         }
-        let (surface, _second) = self.toplevel(RED, (640, 400), "game", None);
+        let tool = format!("{name}-tool");
+        let (surface, _second) = self.toplevel(RED, (640, 400), &tool, None);
         surface.commit();
         self.turn();
         opened();

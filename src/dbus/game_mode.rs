@@ -79,9 +79,18 @@ impl RegisteredGameProcess {
 }
 
 /// The process id of the registered game `surface` belongs to, while it runs.
-fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
+pub fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
     let tag = surface.user_data().get::<RegisteredGameTag>()?;
-    tag.0.lock().unwrap().upgrade().map(|process| process.pid)
+    let process = tag.0.lock().unwrap().upgrade()?;
+    process.alive().then_some(process.pid)
+}
+
+/// The running process registered last that is `pid` or one of its ancestors.
+pub fn registered_last(
+    processes: &[Arc<RegisteredGameProcess>],
+    pid: u32,
+) -> Option<&Arc<RegisteredGameProcess>> {
+    (processes.iter().rev()).find(|p| p.alive() && Shell::process_descends_from(pid, p.pid))
 }
 
 /// Whether `surface` was adopted as a registered game's window.
@@ -1245,6 +1254,7 @@ impl GameModeBridge {
                     ask.request,
                     &workspace,
                     ask.app_id,
+                    ask.process.unwrap_or_default(),
                 )
                 .await
             };
@@ -1828,14 +1838,17 @@ impl GameModeInterface {
     #[zbus(signal)]
     async fn app_force_quit(emitter: &SignalEmitter<'_>, app_id: u32) -> zbus::Result<()>;
 
-    /// A person closes the window of `app_id`, a game of `workspace` as in `Games`. Sent only to
-    /// the connection that called `SetCloseAsker`; without its answer in 2 s the window closes.
+    /// A person closes the window of `app_id`, a game of `workspace` as in `Games`; `process` is
+    /// the running one given to `RegisterGameProcess` last that is the window's or one of its
+    /// ancestors, 0 if none. Sent only to the connection that called `SetCloseAsker`; without
+    /// its answer in 2 s the window closes.
     #[zbus(signal)]
     async fn app_close_requested(
         emitter: &SignalEmitter<'_>,
         request: u32,
         workspace: &str,
         app_id: u32,
+        process: u32,
     ) -> zbus::Result<()>;
 }
 
@@ -4398,7 +4411,7 @@ fn resolve_game_children(shell: &Shell, base: &CosmicSurface, app_id: u32) -> Ve
 ///
 /// This is what keeps a game's loading banner from being adopted (and then
 /// fullscreened) in place of the real game window that maps a moment later.
-fn base_candidate_rank(surface: &CosmicSurface) -> (u8, u8, i64) {
+pub fn base_candidate_rank(surface: &CosmicSurface) -> (u8, u8, i64) {
     use smithay::desktop::space::SpaceElement as _;
 
     let substantial = u8::from(!surface.is_useless());
@@ -4465,6 +4478,38 @@ fn reported_focus(focused: u32, on_screen: bool, shown: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_belongs_to_the_process_registered_last_above_it() {
+        let launcher = std::process::id();
+        let mut child = (std::process::Command::new("sleep").arg("60").spawn()).unwrap();
+        let game = child.id();
+        let register = |pid: u32| {
+            let process = rustix::process::Pid::from_raw(pid as i32).unwrap();
+            let flags = rustix::process::PidfdFlags::empty();
+            Arc::new(RegisteredGameProcess {
+                app_id: 2,
+                pid,
+                pidfd: Arc::new(rustix::process::pidfd_open(process, flags).unwrap()),
+                workspace: None,
+            })
+        };
+        let found = |processes: &[_], pid| registered_last(processes, pid).map(|p| p.pid);
+        // A game started by a registered launcher, and the launcher's own window.
+        let both = [register(launcher), register(game)];
+        let game_only = [both[1].clone()];
+        assert_eq!(found(&both, game), Some(game));
+        assert_eq!(found(&both, launcher), Some(launcher));
+        assert_eq!(found(&game_only, launcher), None);
+        // The launcher registered again, it is the last one above the game's window.
+        assert_eq!(
+            found(&[both[1].clone(), both[0].clone()], game),
+            Some(launcher)
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found(&game_only, game), None);
+    }
     use crate::state::ClientState;
     use smithay::{
         reexports::{

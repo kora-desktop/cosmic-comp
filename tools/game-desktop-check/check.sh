@@ -18,7 +18,7 @@ bin=${GAME_DESKTOP_CHECK:-$here/target/debug/game-desktop-check}
 . "$here/../headless/in-workspace.sh"
 trap '"$hl" down' EXIT
 app=check.app
-fail=0 ran=0
+fail=0 ran=0 process=()
 only=("$@")
 
 wanted() { [ ${#only[@]} = 0 ] || [[ " ${only[*]} " == *" $1 "* ]]; }
@@ -214,6 +214,47 @@ for kind in x11 wayland; do
 		! window_open game || FAIL "the game does not close"
 		end
 	done
+
+	# Two games with one id: each is asked about with its own process, also the one game mode is
+	# not on.
+	if wanted "$kind-close-two-games"; then
+		begin "$kind-close-two-games"
+		start "keyboard enter" window start.app grey
+		start "asker up" asker taken
+		for game in first second; do
+			start "game mode" play "$kind" "2:$game"
+			saw "$log" "game mapped" || FAIL "the $game game never started"
+			process+=("$(sed -n 's/^game process //p' "$log")")
+		done
+		for game in first second; do
+			start "asked to close" close "$game"
+			saw "$(asker_log)" "asked about process ${process[0]}" || FAIL "the launcher is not asked about the $game game"
+			process=("${process[@]:1}")
+			window_open "$game" || FAIL "the $game game closed though the launcher asks"
+		done
+		end
+	fi
+
+	# A small window the game opened later closes directly, the game itself still asks.
+	if wanted "$kind-close-two-windows"; then
+		begin "$kind-close-two-windows"
+		start "keyboard enter" window start.app grey
+		start "asker up" asker taken
+		start "game mode" play "$kind" 2
+		saw "$log" "game mapped" || FAIL "the game never started"
+		touch "$(cat "$CC_STATE/runtime")/game-window"
+		saw "$log" "game window" || FAIL "the game never opened its window"
+		sleep 1
+		window_open game-tool || FAIL "the game's window is not listed"
+		start "asked to close" close game
+		saw "$(asker_log)" "asked about 2" || FAIL "the launcher is not asked about the game"
+		window_open game || FAIL "the game closed though the launcher asks"
+		start "asked to close" close game-tool
+		sleep 0.5
+		! window_open game-tool || FAIL "the game's small window does not close directly"
+		[ "$(grep -c "asked about 2" "$(asker_log)")" = 1 ] || FAIL "the launcher is asked about the small window"
+		end
+	fi
 
 	# The launcher fills the screen over a window that closes, the game starts, the person goes
 	# back to the launcher, and it closes.
