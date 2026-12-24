@@ -884,7 +884,7 @@ fn the_glyph_tooltip_names_the_palette_binding_over_the_identity_around_it() {
                 .app_name("Explorer")
                 .focused(true)
                 .on_commands(())
-                .palette_keys(Some("Home+K".into()))
+                .palette_keys(Some("Super+K".into()))
                 .on_close(())
                 .into_element()
         }
@@ -928,7 +928,7 @@ fn the_glyph_tooltip_names_the_palette_binding_over_the_identity_around_it() {
     let label = internal.tooltip.report.as_ref().unwrap().label.clone();
     assert_eq!(
         crate::dbus::notifications::plain(label),
-        "Explorer — commands (Home+K)"
+        "Explorer — commands (Super+K)"
     );
 }
 
