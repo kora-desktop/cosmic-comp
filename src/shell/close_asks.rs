@@ -424,7 +424,8 @@ impl Shell {
             .and_then(|keyboard| keyboard.current_focus())
             .and_then(|focus| focus.active_window());
         focused.or_else(|| {
-            let desktop = self.active_space(&seat.active_output())?;
+            // Not where the pointer is: a panel there leaves the window in front on its own screen.
+            let desktop = self.active_space(&seat.active_window_output())?;
             Some(match desktop.focus_stack.get(seat).last()? {
                 FocusTarget::Window(mapped) => mapped.active_window(),
                 FocusTarget::Fullscreen(window) => window.clone(),

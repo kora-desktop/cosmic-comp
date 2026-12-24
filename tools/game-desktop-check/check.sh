@@ -464,6 +464,28 @@ for kind in x11 wayland; do
 	fi
 done
 
+# Close is pressed in a menu on the other screen, which closes: the launcher still comes forward.
+if wanted close-two-screens; then
+	begin close-two-screens CC_OUTPUTS=2
+	"$hl" move 300 360
+	start "keyboard enter" window start.app
+	start "game mode" play wayland 4242
+	saw "$log" "game mapped" || FAIL "the game never started"
+	start "asker up" asker taken
+	start activated activate start.app
+	shows $blue 100000 || FAIL "the other window does not show"
+	"$hl" move 960 360
+	start "keyboard enter" prompt menu
+	menu=$log
+	start "asked to close" close game
+	saw "$(asker_log)" "asked about 4242" || FAIL "the launcher is not asked"
+	sleep 0.5
+	quit menu "$menu"
+	touch "$(cat "$CC_STATE/runtime")/asker-window"
+	saw "$(asker_log)" "keyboard enter" || FAIL "the launcher did not come forward"
+	end
+fi
+
 # Without game mode, a plain fullscreen window.
 if wanted fullscreen; then
 	begin fullscreen
