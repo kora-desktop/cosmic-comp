@@ -127,6 +127,18 @@ leave() {
 	touch "$(cat "$CC_STATE/runtime")/asker-leave"
 	saw "$(asker_log)" "asker gone" || FAIL "the asker never left"
 }
+# volume_key: presses it until its command ran.
+volume_key() {
+	local config=$CC_STATE/home/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1 ran
+	ran=$(cat "$CC_STATE/runtime")/volume
+	mkdir -p "$config"
+	echo "{VolumeRaise: \"touch $ran\"}" >"$config/system_actions"
+	for _ in $(seq 50); do
+		"$hl" key XF86AudioRaiseVolume
+		[ ! -e "$ran" ] || return 0
+	done
+	FAIL "the volume key does nothing"
+}
 window_open() {
 	"$hl" run "$bin" open "$1" >/dev/null
 	sleep 0.6
@@ -216,7 +228,8 @@ for kind in x11 wayland; do
 	done
 
 	# A launcher without a window opens it to ask, after its answer: it comes forward over the window
-	# in front, one that only names itself the launcher does not.
+	# in front, also when the person changes the volume meanwhile. One that only names itself the
+	# launcher does not.
 	if wanted "$kind-close-window-comes"; then
 		begin "$kind-close-window-comes"
 		start "keyboard enter" window start.app
@@ -233,6 +246,7 @@ for kind in x11 wayland; do
 		sleep 1
 		[ "$(grep keyboard "$front" | tail -n1)" = "keyboard enter" ] ||
 			FAIL "a window that names itself the launcher came forward"
+		volume_key
 		touch "$(cat "$CC_STATE/runtime")/asker-window"
 		saw "$(asker_log)" "keyboard enter" || FAIL "the launcher's window does not have the keyboard"
 		shows $red 200000 || FAIL "the launcher's window does not show"
