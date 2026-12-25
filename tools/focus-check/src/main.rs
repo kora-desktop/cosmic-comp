@@ -9,14 +9,15 @@
 //! devices only on L, when it already has the keyboard, then prints `late clipboard MIME` and
 //! `late primary MIME` as they are offered.
 //!
-//! `focus-check overlay [unmap|hide|flash]`: a clear overlay-layer surface on every output that takes
+//! `focus-check overlay [unmap|hide|flash|fold]`: a clear overlay-layer surface on every output that takes
 //! the keyboard, as a capture overlay does; prints the same keyboard lines plus `keyboard on N`
 //! (the surface that got it). On Esc it takes its surfaces down one at a time, the one with
 //! the keyboard first, and prints `exit`. With `unmap` it attaches no buffer instead, and with
 //! `hide` it hides them and gives up the keyboard as the launcher does; either way it then
 //! prints `unmapped` or `hidden` and stays connected. With `flash` it copies a picture, stays on
 //! screen without the keyboard as a screenshot's flash does, and prints `flashing`,
-//! and leaves a second later.
+//! and leaves a second later. With `fold` it takes the keyboard on demand only, then stays up
+//! without it and prints `folded`.
 //!
 //! `focus-check popup`: a bar at the bottom of the output that never takes the keyboard, as
 //! the panel is, printing `bar up` once drawn. A click on it opens a popup that grabs the
@@ -103,6 +104,8 @@ enum Close {
     Unmap,
     Hide,
     Flash,
+    /// It took the keyboard on demand, and stays up without it.
+    Fold,
 }
 
 /// The bar's popup: its surface and roles, destroyed together on Esc.
@@ -268,11 +271,12 @@ fn main() {
         ["overlay", "unmap"] => show(Mode::Overlay(Close::Unmap)),
         ["overlay", "hide"] => show(Mode::Overlay(Close::Hide)),
         ["overlay", "flash"] => show(Mode::Overlay(Close::Flash)),
+        ["overlay", "fold"] => show(Mode::Overlay(Close::Fold)),
         ["popup"] => show(Mode::Bar),
         ["diff", a, b, width] => diff(a, b, width),
         _ => {
             eprintln!(
-                "usage: focus-check window [late] | overlay [unmap|hide|flash] | popup | diff A B WIDTH"
+                "usage: focus-check window [late] | overlay [unmap|hide|flash|fold] | popup | diff A B WIDTH"
             );
             exit(2);
         }
@@ -293,7 +297,7 @@ fn show(mode: Mode) {
     let mut layers = Vec::new();
     let mut bar = None;
     match mode {
-        Mode::Overlay(_) => {
+        Mode::Overlay(close) => {
             let layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 =
                 globals.bind(&qh, 3..=4, ()).expect("layer shell");
             let outputs: Vec<wl_output::WlOutput> = globals.contents().with_list(|list| {
@@ -323,9 +327,11 @@ fn show(mode: Mode) {
                         | zwlr_layer_surface_v1::Anchor::Right,
                 );
                 layer.set_exclusive_zone(-1);
-                layer.set_keyboard_interactivity(
-                    zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
-                );
+                layer.set_keyboard_interactivity(if close == Close::Fold {
+                    zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand
+                } else {
+                    zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive
+                });
                 surface.commit();
                 surfaces.push(surface);
                 layers.push(layer);
@@ -465,6 +471,11 @@ fn show(mode: Mode) {
                     .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
                 app.surfaces[i].commit();
             }
+            Close::Fold => {
+                app.layers[i]
+                    .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+                surface.commit();
+            }
         }
         conn.roundtrip().expect("roundtrip");
     }
@@ -475,6 +486,7 @@ fn show(mode: Mode) {
     say(match close {
         Close::Unmap => "unmapped",
         Close::Flash => "flashing",
+        Close::Fold => "folded",
         _ => "hidden",
     });
     if close == Close::Flash {
