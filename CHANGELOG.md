@@ -1,3 +1,24 @@
+## [2.21.2](https://github.com/kora-desktop/cosmic-comp/compare/v2.21.1...v2.21.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **capture:** take a window's picture at its display's scale ([cf9bbc3](https://github.com/kora-desktop/cosmic-comp/commit/cf9bbc3ea595954fef0a3e43e0da506483018b24))
+* **dnd:** tell a program when its drag is refused ([e100b3a](https://github.com/kora-desktop/cosmic-comp/commit/e100b3a931c78e3b8126040b85507d357bd03d8d))
+* **game-mode:** bring game mode back when a game fills the screen again ([d5c1b4d](https://github.com/kora-desktop/cosmic-comp/commit/d5c1b4d7aa5060f20d6f1c14657d081f7f3c82de))
+* **game-mode:** fill the screen again with a game that left by itself ([8518f21](https://github.com/kora-desktop/cosmic-comp/commit/8518f21e177af75ce11b07630838562b12c84dd1))
+* **game-mode:** keep a person in the window they click under a question ([6095536](https://github.com/kora-desktop/cosmic-comp/commit/609553609d4b50d136ad293021f29c1578515b46))
+* **game-mode:** let a person take a game out of full screen ([eb4db24](https://github.com/kora-desktop/cosmic-comp/commit/eb4db24c3258187a8668fbcbcf222d06bba01636))
+* **game-mode:** show the next window of a game when it fills the screen ([f2b7004](https://github.com/kora-desktop/cosmic-comp/commit/f2b700458e821f19a010bb129e9802945a3be38e))
+* **icons:** read desktop entries apart from the icon searches ([393c85d](https://github.com/kora-desktop/cosmic-comp/commit/393c85d059c3b47e3b8197827b6d68bc4f1a9dfc))
+* **input:** end a menu with a finger elsewhere, as a click does ([b8253ac](https://github.com/kora-desktop/cosmic-comp/commit/b8253acddafe79fcd5fd586c0ce26e368d17983e))
+* **input:** find the press of a finger or button beside a resting finger ([9abaab0](https://github.com/kora-desktop/cosmic-comp/commit/9abaab05118eba18d2a48f9612e7961a5c1dae3a))
+* **input:** keep the keyboard with a menu opened after another ([20f83f5](https://github.com/kora-desktop/cosmic-comp/commit/20f83f5018b10d2a96c954b52d761192b3b39538))
+* **shell:** keep a window that is dragged when a second drag begins ([96c8e5a](https://github.com/kora-desktop/cosmic-comp/commit/96c8e5a7ee78e47408db92119a0a3aa1b9880f1c))
+* **shell:** move a window only by the very press that holds it ([23e25c8](https://github.com/kora-desktop/cosmic-comp/commit/23e25c86c1b1aca8450a2233314361de0285e1b2))
+* **shell:** move a window only while something holds it ([7ed1c9c](https://github.com/kora-desktop/cosmic-comp/commit/7ed1c9cf7b8dbeafbc6c0ef1b211185208525ada))
+* **shell:** resize windows when a bar gives back its room ([8ba238a](https://github.com/kora-desktop/cosmic-comp/commit/8ba238a088c1bd3c8bf42cc49ff6e388f30920b0))
+
 ## [2.21.1](https://github.com/kora-desktop/cosmic-comp/compare/v2.21.0...v2.21.1) (2026-12-25)
 
 
