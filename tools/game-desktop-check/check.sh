@@ -777,16 +777,15 @@ if wanted last-game-windows; then
 	begin last-game-windows
 	start "last game 0" last-game
 	last=$log
-	for game in first:wide second:beside; do
-		start "keyboard enter" window "${game%:*}.app" game "${game#*:}"
-		game=${game%:*}
-		declare "$game=$(game_process)"
-		last_is "${!game}" || FAIL "the $game game is not the last one once it started"
-		[ "$game" = second ] || start windowed windowed
-	done
+	start "keyboard enter" window first.app game wide
+	first=$(game_process)
+	last_is "$first" || FAIL "the first game is not the last one once it started"
+	start windowed windowed
+	# Back on its desktop, where the second opens beside it.
 	start activated activate first.app
-	start activated activate second.app
-	last_is "$second" || FAIL "the second game is not the last one"
+	start "keyboard enter" window second.app game beside
+	second=$(game_process)
+	last_is "$second" || FAIL "the second game is not the last one once it started"
 	# Beside the second window, which covers the rest of the first.
 	"$hl" click 240 330
 	last_is "$first" || FAIL "the first game is not the last one after a click on it"
@@ -810,6 +809,7 @@ if wanted show-game-windows; then
 	start "keyboard enter" window first.app game
 	first=$(game_process)
 	start windowed windowed
+	start activated activate first.app
 	start "keyboard enter" window second.app game beside
 	second=$(game_process)
 	on_screen "$first" "$second" || FAIL "both games are on screen"
