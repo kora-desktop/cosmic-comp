@@ -13,7 +13,7 @@ use smithay::{
 };
 use xkbcommon::xkb::Keysym;
 
-use super::{CosmicWindow, Message, halo};
+use super::{CosmicWindow, CosmicWindowInternal, Message, halo};
 use crate::{
     shell::{
         element::header_bar::HaloControl,
@@ -152,9 +152,7 @@ impl CosmicWindow {
         from: HaloControl,
     ) {
         let surface = self.surface();
-        let app = self
-            .0
-            .with_program(|p| p.desktop_app.lock().unwrap().clone());
+        let app = self.0.with_program(CosmicWindowInternal::desktop_app);
         let (seat, window) = (seat.clone(), self.clone());
         state.common.event_loop_handle.insert_idle(move |state| {
             let serial = SERIAL_COUNTER.next_serial();

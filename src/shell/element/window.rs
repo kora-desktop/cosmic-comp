@@ -70,7 +70,10 @@ use std::{
 };
 use wayland_backend::server::ObjectId;
 
-use super::CosmicSurface;
+use super::{
+    CosmicSurface,
+    looks::{Looks, Shown},
+};
 use crate::utils::desktop_action::{DesktopApp, NewWindowAction, glob_match};
 
 pub(crate) mod commands;
@@ -193,16 +196,12 @@ pub struct CosmicWindowInternal {
     /// A header-only wrapper anchored to an output, not to the fullscreen client geometry.
     fullscreen_output: Option<Mutex<Output>>,
     last_title: Mutex<String>,
-    /// Cached app icon handle, resolved once and refreshed when app_id changes.
-    cached_icon: Mutex<(String, Option<super::header_bar::AppIcon>)>,
+    /// The looks of the window's app, asked for again when its app_id changes.
+    looks: Mutex<Shown>,
     /// Client-set toplevel icon (xdg-toplevel-icon protocol), taking priority
-    /// over `cached_icon`. Tuple: (fingerprint of the committed icon, resolved
-    /// icon). Refreshed when the fingerprint changes.
-    client_icon: Mutex<(String, Option<super::header_bar::AppIcon>)>,
-    /// Desktop override from .desktop file with `X-Playtron-AppIdMatch`.
-    /// Tuple: (app_id used for lookup, optional override).
-    desktop_override: Mutex<(String, Option<DesktopOverride>)>,
-    desktop_app: Mutex<Option<DesktopApp>>,
+    /// over the one in `looks`. Tuple: (fingerprint of the committed icon, icon).
+    /// Refreshed when the fingerprint changes.
+    client_icon: Mutex<(String, Option<ClientIcon>)>,
     menu_open: Arc<AtomicBool>,
     /// The command palette, which the app glyph opens. Separate from
     /// `menu_open` so the glyph lights up and the chevron does not.
@@ -352,6 +351,22 @@ pub(crate) fn mouse_interaction_to_cursor_icon(interaction: MouseInteraction) ->
     }
 }
 
+/// An icon that a window sets itself.
+#[derive(Debug)]
+enum ClientIcon {
+    Named(Shown),
+    Pixels(super::header_bar::AppIcon),
+}
+
+impl ClientIcon {
+    fn icon(&self) -> Option<super::header_bar::AppIcon> {
+        match self {
+            Self::Named(shown) => shown.looks.icon(),
+            Self::Pixels(icon) => Some(icon.clone()),
+        }
+    }
+}
+
 /// Target size (in pixels) for pre-scaling raster icons.
 /// Set to 2× the SSD icon display size (18px in header_bar.rs) so that on
 /// HiDPI displays (scale 2.0) tiny_skia does a 1:1 blit, and on 1× displays
@@ -367,8 +382,8 @@ const ICON_PRESCALE_SIZE: u32 = 36;
 ///      data directory (`/usr/local/share:/usr/share` by default)
 ///
 /// For ALL raster icons (PNG from theme or pixmaps), the image is pre-scaled
-/// to ICON_PRESCALE_SIZE using Lanczos3 filtering.
-fn resolve_app_icon(app_id: &str) -> Option<super::header_bar::AppIcon> {
+/// to ICON_PRESCALE_SIZE using Lanczos3 filtering. Never on the main thread: see [`super::looks`].
+pub(super) fn resolve_app_icon(app_id: &str) -> Option<super::header_bar::AppIcon> {
     use crate::utils::xdg_icon::resolve_icon_path;
 
     let size = ICON_PRESCALE_SIZE as f32;
@@ -413,32 +428,35 @@ fn pixmap_in(dirs: &[std::path::PathBuf], name: &str) -> Option<std::path::PathB
 
 /// The icon a desktop entry names, for an app whose icon is not called after its app id, such
 /// as 1Password (`com.onepassword.OnePassword`, icon `1password`).
-fn entry_icon(
+pub(super) fn entry_icon(
     app: Option<&crate::utils::desktop_action::DesktopApp>,
 ) -> Option<super::header_bar::AppIcon> {
     resolve_app_icon(app?.icon.as_deref()?)
 }
 
-/// The icon of `window`'s app for its tab in a stack, by app id or desktop entry. Looked up
-/// once: the row is built again several times a second.
-pub(super) fn tab_icon(window: &CosmicSurface) -> Option<super::header_bar::AppIcon> {
+/// The looks of `window`'s app for its tab in a stack.
+fn with_tab_looks<T>(window: &CosmicSurface, then: impl FnOnce(&mut Shown) -> T) -> T {
     #[derive(Default)]
-    struct TabIcon(Mutex<Option<(String, Option<super::header_bar::AppIcon>)>>);
+    struct TabLooks(Mutex<Option<Shown>>);
 
     let app_id = window.app_id();
     let data = window.user_data();
-    data.insert_if_missing_threadsafe(TabIcon::default);
-    let mut cached = data.get::<TabIcon>().unwrap().0.lock().unwrap();
-    if let Some((of, icon)) = &*cached
-        && *of == app_id
-    {
-        return icon.clone();
+    data.insert_if_missing_threadsafe(TabLooks::default);
+    let mut shown = data.get::<TabLooks>().unwrap().0.lock().unwrap();
+    if shown.as_ref().is_none_or(|shown| !shown.is_of_app(&app_id)) {
+        *shown = Some(Shown::new(Looks::of_app(&app_id)));
     }
-    let forced = find_desktop_override(&app_id).and_then(|entry| entry.forced_icon);
-    let icon = resolve_app_icon(forced.as_deref().unwrap_or(&app_id))
-        .or_else(|| entry_icon(crate::utils::desktop_action::for_app(&app_id).as_ref()));
-    *cached = Some((app_id, icon.clone()));
-    icon
+    then(shown.as_mut().unwrap())
+}
+
+/// The icon of `window`'s app for its tab in a stack, by app id or desktop entry.
+pub(super) fn tab_icon(window: &CosmicSurface) -> Option<super::header_bar::AppIcon> {
+    with_tab_looks(window, |shown| shown.looks.icon())
+}
+
+/// Whether [`tab_icon`] may give another icon than when this was last asked.
+pub(super) fn is_tab_icon_news(window: &CosmicSurface) -> bool {
+    with_tab_looks(window, Shown::is_news)
 }
 
 /// Load an icon from a file path, applying Lanczos3 pre-scaling for raster
@@ -507,7 +525,7 @@ fn prescale_raster_icon(path: &str) -> Option<super::header_bar::AppIcon> {
 fn read_client_toplevel_icon(
     surface: &WlSurface,
     last_fingerprint: &str,
-) -> Option<(String, Option<super::header_bar::AppIcon>)> {
+) -> Option<(String, Option<ClientIcon>)> {
     use smithay::reexports::wayland_server::Resource;
     use smithay::wayland::compositor::with_states;
     use smithay::wayland::xdg_toplevel_icon::ToplevelIconCachedState;
@@ -522,8 +540,8 @@ fn read_client_toplevel_icon(
             if fingerprint == last_fingerprint {
                 return None;
             }
-            let icon = resolve_app_icon(name);
-            return Some((fingerprint, icon));
+            let icon = ClientIcon::Named(Shown::new(Looks::of_icon(name)));
+            return Some((fingerprint, Some(icon)));
         }
 
         // Pixel buffers: pick the largest square buffer and decode it.
@@ -537,7 +555,7 @@ fn read_client_toplevel_icon(
                 return None;
             }
             let icon = shm_buffer_to_app_icon(buffer);
-            return Some((fingerprint, icon));
+            return Some((fingerprint, icon.map(ClientIcon::Pixels)));
         }
 
         if last_fingerprint.is_empty() {
@@ -596,16 +614,16 @@ fn shm_buffer_to_app_icon(
 
 /// Override properties parsed from a .desktop file with `X-Playtron-AppIdMatch`.
 #[derive(Debug, Clone, Default)]
-struct DesktopOverride {
-    forced_title: Option<String>,
-    forced_icon: Option<String>,
-    app: Option<DesktopApp>,
+pub(super) struct DesktopOverride {
+    pub(super) forced_title: Option<String>,
+    pub(super) forced_icon: Option<String>,
+    pub(super) app: Option<DesktopApp>,
 }
 
 /// Scan XDG application directories for a .desktop file whose
 /// `X-Playtron-AppIdMatch` glob matches `app_id`, returning any
 /// `X-Playtron-ForcedTitle` / `X-Playtron-ForcedIcon` overrides.
-fn find_desktop_override(app_id: &str) -> Option<DesktopOverride> {
+pub(super) fn find_desktop_override(app_id: &str) -> Option<DesktopOverride> {
     if app_id.is_empty() {
         return None;
     }
@@ -685,11 +703,21 @@ fn parse_desktop_override(path: &std::path::Path, app_id: &str) -> Option<Deskto
 
 impl CosmicWindowInternal {
     fn new_window_action(&self) -> Option<NewWindowAction> {
-        self.desktop_app
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|app| app.new_window.clone())
+        self.desktop_app()?.new_window
+    }
+
+    /// The window's app, once its desktop entry is found.
+    fn desktop_app(&self) -> Option<DesktopApp> {
+        self.looks.lock().unwrap().looks.app().cloned()
+    }
+
+    /// The title the header shows, which a desktop entry may force.
+    fn shown_title(&self) -> String {
+        let looks = self.looks.lock().unwrap();
+        let forced = looks.looks.forced();
+        forced
+            .and_then(|forced| forced.forced_title.clone())
+            .unwrap_or_else(|| self.last_title.lock().unwrap().clone())
     }
 
     fn ssd_height(&self) -> i32 {
@@ -964,14 +992,7 @@ impl CosmicWindow {
     ) -> Self {
         let width = window.geometry().size.w;
         let last_title = window.title();
-        let app_id = window.app_id();
-        let desktop_ovr = find_desktop_override(&app_id);
-        let desktop_app = desktop_ovr.as_ref().and_then(|entry| entry.app.clone());
-        let icon_name = desktop_ovr
-            .as_ref()
-            .and_then(|o| o.forced_icon.as_deref())
-            .unwrap_or(&app_id)
-            .to_string();
+        let looks = Shown::new(Looks::of_app(&window.app_id()));
         // MERGE: upstream sets `theme.transparent = theme.cosmic().frosted_windows` here.
         // `CompTheme` has no `transparent`/`frosted_windows` equivalent, so it is dropped;
         // window frosting is driven by `WINDOW_BLUR_STRENGTH` below instead.
@@ -980,9 +1001,7 @@ impl CosmicWindow {
         // The tiled protocol state should only reflect actual tiling status,
         // not visual clipping preferences. Clipping is handled compositor-side.
 
-        // Create the window with no icon — resolve asynchronously to avoid
-        // blocking the compositor loop with XDG icon lookup + image I/O.
-        let cosmic_window = CosmicWindow(IcedElement::new(
+        CosmicWindow(IcedElement::new(
             CosmicWindowInternal {
                 window,
                 activated: AtomicBool::new(fullscreen_output.is_some()),
@@ -993,10 +1012,8 @@ impl CosmicWindow {
                 introduced: Mutex::new(None),
                 fullscreen_output: fullscreen_output.map(Mutex::new),
                 last_title: Mutex::new(last_title),
-                cached_icon: Mutex::new((app_id.clone(), None)),
+                looks: Mutex::new(looks),
                 client_icon: Mutex::new((String::new(), None)),
-                desktop_override: Mutex::new((app_id.clone(), desktop_ovr)),
-                desktop_app: Mutex::new(desktop_app),
                 menu_open: Arc::new(AtomicBool::new(false)),
                 commands_open: Arc::new(AtomicBool::new(false)),
                 halo_keyboard: Mutex::new(None),
@@ -1010,34 +1027,9 @@ impl CosmicWindow {
                 width,
                 super::header_bar::ssd_header_render_height(&theme) as i32,
             ),
-            handle.clone(),
+            handle,
             theme,
-        ));
-
-        // Resolve the app icon on a background thread so the expensive XDG
-        // lookup + Lanczos3 rescaling doesn't block the compositor event loop.
-        // The header bar gracefully shows just the title while icon is None.
-        let element = cosmic_window.0.clone();
-        let app_id_clone = app_id;
-        std::thread::spawn(move || {
-            let app = crate::utils::desktop_action::for_app(&app_id_clone);
-            let icon = resolve_app_icon(&icon_name).or_else(|| entry_icon(app.as_ref()));
-            element.with_program(|p| {
-                if p.window.app_id() != app_id_clone {
-                    return;
-                }
-                {
-                    let mut cached_app = p.desktop_app.lock().unwrap();
-                    if cached_app.is_none() {
-                        *cached_app = app;
-                    }
-                }
-                *p.cached_icon.lock().unwrap() = (app_id_clone, icon);
-            });
-            element.force_update();
-        });
-
-        cosmic_window
+        ))
     }
 
     pub fn pending_size(&self) -> Option<Size<i32, Logical>> {
@@ -1353,9 +1345,7 @@ impl CosmicWindow {
             return;
         }
         let surface = self.surface();
-        let app = self
-            .0
-            .with_program(|p| p.desktop_app.lock().unwrap().clone());
+        let app = self.0.with_program(CosmicWindowInternal::desktop_app);
         let seat = seat.clone();
         loop_handle.insert_idle(move |state| halo::open_move_dialog(state, &surface, &seat, app));
     }
@@ -1364,9 +1354,7 @@ impl CosmicWindow {
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         let query_input = halo::menu_input_query(seat.clone(), serial);
         let surface = self.surface();
-        let app = self
-            .0
-            .with_program(|p| p.desktop_app.lock().unwrap().clone());
+        let app = self.0.with_program(CosmicWindowInternal::desktop_app);
         let seat = seat.clone();
         loop_handle.insert_idle(move |state| {
             if let Some((start, position)) = query_input() {
@@ -2196,7 +2184,7 @@ impl Program for CosmicWindowInternal {
             }
             Message::Action(ref id) => {
                 let surface = self.window.clone();
-                let app = self.desktop_app.lock().unwrap().clone();
+                let app = self.desktop_app();
                 let seat = last_seat.map(|(seat, _)| seat.clone());
                 let id = format!("{}{id}", commands::ACTION_PREFIX);
                 loop_handle.insert_idle(move |state| {
@@ -2220,7 +2208,7 @@ impl Program for CosmicWindowInternal {
                 if let Some((seat, serial)) = last_seat.cloned() {
                     let query_input = halo::menu_input_query(seat.clone(), serial);
                     let surface = self.window.clone();
-                    let app = self.desktop_app.lock().unwrap().clone();
+                    let app = self.desktop_app();
                     loop_handle.insert_idle(move |state| {
                         if let Some((start, position)) = query_input() {
                             halo::open_commands(
@@ -2398,44 +2386,20 @@ impl CosmicWindowInternal {
         // except when the matched .desktop forces one. Chromium app windows
         // set the page favicon on every toplevel, which would otherwise always
         // beat the packaged icon a `ForcedIcon` entry explicitly asked for.
-        let win = self;
-        let forced_icon = win
-            .desktop_override
-            .lock()
-            .unwrap()
-            .1
-            .as_ref()
-            .is_some_and(|o| o.forced_icon.is_some());
-        if forced_icon {
-            win.cached_icon.lock().unwrap().1.clone()
-        } else {
-            win.client_icon
-                .lock()
-                .unwrap()
-                .1
-                .clone()
-                .or_else(|| win.cached_icon.lock().unwrap().1.clone())
+        let looks = self.looks.lock().unwrap().looks.clone();
+        if looks.forces_icon() {
+            return looks.icon();
         }
+        let client = self.client_icon.lock().unwrap();
+        let client = client.1.as_ref().and_then(ClientIcon::icon);
+        client.or_else(|| looks.icon())
     }
 
     /// What the overview names and marks this window with.
     fn badge(&self) -> crate::shell::overview::chrome::Badge {
-        let title = {
-            let ovr = self.desktop_override.lock().unwrap();
-            ovr.1
-                .as_ref()
-                .and_then(|o| o.forced_title.clone())
-                .unwrap_or_else(|| self.last_title.lock().unwrap().clone())
-        };
-        let app = self
-            .desktop_app
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|app| app.name.clone());
         crate::shell::overview::chrome::Badge {
-            title,
-            app,
+            title: self.shown_title(),
+            app: self.desktop_app().and_then(|app| app.name),
             icon: self.app_icon(),
             identity: icetron_p::icetron_themes::AppIdentityId::from_app_id(&self.window.app_id()),
         }
@@ -2444,15 +2408,6 @@ impl CosmicWindowInternal {
     /// The window's header as the decorations draw it, before a theme is chosen.
     fn halo_header<'b>(&self) -> super::header_bar::HeaderBar<'b, Message> {
         let win = self;
-        // Use forced title from .desktop override if available
-        let title = {
-            let ovr = win.desktop_override.lock().unwrap();
-            ovr.1
-                .as_ref()
-                .and_then(|o| o.forced_title.clone())
-                .unwrap_or_else(|| win.last_title.lock().unwrap().clone())
-        };
-
         let hovered = win.pointer_over_window.load(Ordering::SeqCst);
         let focused = win.activated.load(Ordering::SeqCst);
 
@@ -2465,7 +2420,7 @@ impl CosmicWindowInternal {
 
         let mut header = super::header_bar::header_bar()
             .compositor_outline(!is_surface_embedded(&win.window))
-            .title(title)
+            .title(win.shown_title())
             .on_drag(Message::DragStart)
             .on_close(Message::Close)
             .on_minimize(Message::Minimize)
@@ -2495,7 +2450,7 @@ impl CosmicWindowInternal {
             .app_identity(icetron_p::icetron_themes::AppIdentityId::from_app_id(
                 &win.window.app_id(),
             ));
-        let app = win.desktop_app.lock().unwrap().clone();
+        let app = win.desktop_app();
         if let Some(app) = app.as_ref() {
             if let Some(name) = &app.name {
                 header = header.app_name(name.clone());
@@ -2673,29 +2628,16 @@ impl SpaceElement for CosmicWindow {
                 false
             };
 
-            // Refresh cached icon and desktop override if app_id changed
             let mut needs_redraw = title_changed;
             let app_id = p.window.app_id();
-            let mut cached = p.cached_icon.lock().unwrap();
-            if cached.0 != app_id {
-                let new_ovr = find_desktop_override(&app_id);
-                let app = new_ovr
-                    .as_ref()
-                    .and_then(|entry| entry.app.clone())
-                    .or_else(|| crate::utils::desktop_action::for_app(&app_id));
-                let icon_name = new_ovr
-                    .as_ref()
-                    .and_then(|o| o.forced_icon.as_deref())
-                    .unwrap_or(&app_id);
-                cached.1 = resolve_app_icon(icon_name).or_else(|| entry_icon(app.as_ref()));
-                *p.desktop_app.lock().unwrap() = app;
-                cached.0 = app_id.clone();
-                drop(cached);
-                *p.desktop_override.lock().unwrap() = (app_id, new_ovr);
+            let mut looks = p.looks.lock().unwrap();
+            if !looks.is_of_app(&app_id) {
+                *looks = Shown::new(Looks::of_app(&app_id));
                 needs_redraw = true;
-            } else {
-                drop(cached);
+            } else if looks.is_news() {
+                needs_redraw = true;
             }
+            drop(looks);
 
             // Pick up a client-set toplevel icon (xdg-toplevel-icon protocol);
             // it takes priority over the app_id-based icon in the header.
@@ -2704,6 +2646,10 @@ impl SpaceElement for CosmicWindow {
                 if let Some((fingerprint, icon)) = read_client_toplevel_icon(&surface, &client.0) {
                     client.0 = fingerprint;
                     client.1 = icon;
+                    needs_redraw = true;
+                } else if let Some(ClientIcon::Named(shown)) = &mut client.1
+                    && shown.is_news()
+                {
                     needs_redraw = true;
                 }
             }

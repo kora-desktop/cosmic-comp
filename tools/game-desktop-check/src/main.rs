@@ -4,17 +4,25 @@
 //! launcher that pauses games does, it asks for the game again each time its desktop is shown, and
 //! when the game opens a window while game mode does not say it shows the game. The game opens one
 //! once a file `$XDG_RUNTIME_DIR/game-window` is there. Prints game mode's `state ACTIVE APP_ID`.
-//! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`.
+//! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`. A game named
+//! `violet` has that colour. It opens no window while a file `$XDG_RUNTIME_DIR/hold-NAME` is there.
+//! With a file `$XDG_RUNTIME_DIR/register-late` it fills the screen before game mode knows of it.
+//! Without CMD a Wayland game prints `keyboard enter|leave`.
 //!
-//! `game-desktop-check window APP_ID [fullscreen|grey|game|wide]`: a blue window, red when fullscreen, that prints `keyboard
-//! enter|leave`. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
+//! `game-desktop-check window APP_ID [fullscreen|grey|header|game|wide|busy]`: a blue window, red when fullscreen, that prints `keyboard
+//! enter|leave`. A `busy` one draws all the time. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
 //! and activates itself, as an app does when the shell starts it again. `quit-APP_ID` closes it.
-//! With `game` its process is a registered game's, so game mode takes the window.
+//! `rename-APP_ID` gives it another app id, renamed.APP_ID, and an icon by name. With `header` the
+//! compositor draws its header. With `game` its process is a registered game's, so game mode takes the window.
 //!
 //! `game-desktop-check windowed`: ends game mode, which makes its game an ordinary window again.
 //!
-//! `game-desktop-check prompt NAME`: an overlay that holds the keyboard, as a menu or a password
-//! prompt does, until a file `$XDG_RUNTIME_DIR/quit-NAME` is there. Prints `keyboard enter|leave`.
+//! `game-desktop-check prompt NAME [panel|leaves]`: an overlay that holds the keyboard, as a menu or a
+//! password prompt does, until a file `$XDG_RUNTIME_DIR/quit-NAME` is there. Prints `keyboard
+//! enter|leave`. As a `panel` it has the keyboard on demand. One that `leaves` quits once the
+//! keyboard goes elsewhere, as some launchers do.
+//!
+//! `game-desktop-check show-desktop`: sets the windows aside, as the taskbar does.
 //!
 //! `game-desktop-check sticky APP_ID`: keeps the window on every desktop.
 //!
@@ -29,6 +37,15 @@
 //! `game-desktop-check last-game`: prints `last game PROCESS` for the game that last had the keyboard,
 //! now and with each change.
 //!
+//! `game-desktop-check running-games`: prints `on screen: PROCESS...` for the running games that are
+//! on screen, now and with each change. `game-desktop-check show-game PROCESS` asks for one, and
+//! prints `shown true|false` as answered.
+//!
+//! `game-desktop-check mode`: prints `mode ACTIVE ON_SCREEN` of game mode, now and with each change.
+//!
+//! `game-desktop-check key [nobody]`: hears the launcher key as a launcher does and prints
+//! `launcher key`. With `nobody` it answers that no launcher is there.
+//!
 //! `game-desktop-check bar`: a violet taskbar that hides while a window fills the screen and comes
 //! up at the bottom edge.
 //!
@@ -42,6 +59,10 @@ use std::{
     io::Write,
     os::fd::AsFd,
     process::{Command, exit},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -70,10 +91,15 @@ use wayland_protocols::{
     },
     xdg::{
         activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1},
+        decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
         shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+        toplevel_icon::v1::client::{xdg_toplevel_icon_manager_v1, xdg_toplevel_icon_v1},
     },
 };
-use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1,
+    zwlr_layer_surface_v1::{self, KeyboardInteractivity},
+};
 use x11rb::{
     connection::Connection as _,
     protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass},
@@ -97,6 +123,8 @@ use auto_hide::{layer_auto_hide_manager_v1, layer_auto_hide_v1};
 /// Game mode's id for the launcher itself.
 const LAUNCHER: u32 = 769;
 const WINDOWED_GAME: u32 = 77;
+/// A `RunningGames` entry: process, app id, session, workspace, output, on screen.
+type RunningGame = (u32, u32, u32, String, String, bool);
 const RED: [u8; 3] = [0xe0, 0x20, 0x20];
 const GREEN: [u8; 3] = [0x20, 0xc0, 0x40];
 const VIOLET: [u8; 3] = [0x90, 0x30, 0xd0];
@@ -119,19 +147,25 @@ fn main() {
         ["activate", app_id] => Client::new().activate(app_id),
         ["switcher", app_id] => Client::new().switcher(app_id),
         ["close", app_id] => Client::new().close(app_id),
-        ["prompt", name] => Client::new().prompt(name),
+        ["prompt", name, how @ ..] => Client::new().prompt(name, how),
+        ["show-desktop"] => show_desktop(),
+        ["windowed"] => windowed(),
         ["sticky", app_id] => Client::new().sticky(app_id),
         ["open", app_id] => Client::new().open(app_id),
         ["launcher"] => ask_for_launcher(),
         ["last-game"] => last_game(),
-        ["windowed"] => windowed(),
+        ["running-games"] => running_games(),
+        ["show-game", process] => show_game(process.parse().expect("a process")),
+        ["mode"] => mode(),
         ["asker", how] => asker(how),
+        ["key"] => key_hearer(false),
+        ["key", "nobody"] => key_hearer(true),
         ["bar"] => Client::new().bar(),
         ["together", a, b] => Client::new().together(a, b),
         ["count", file, colour] => count(file, colour),
         _ => {
             eprintln!(
-                "usage: game-desktop-check play | window | activate | switcher | prompt | sticky | close | open | launcher | last-game | windowed | asker | bar | together | count"
+                "usage: game-desktop-check play | window | activate | switcher | prompt | show-desktop | sticky | close | open | launcher | last-game | running-games | show-game | mode | windowed | asker | bar | together | count | key"
             );
             exit(2);
         }
@@ -147,6 +181,14 @@ fn game_mode() -> zbus::blocking::Proxy<'static> {
         "inc.kora.GameMode",
     )
     .expect("game mode")
+}
+
+fn show_desktop() {
+    let bus = zbus::blocking::Connection::session().expect("the private bus");
+    let (name, path) = ("inc.kora.Overview1", "/inc/kora/Overview1");
+    bus.call_method(Some(name), path, Some(name), "ShowDesktop", &(true,))
+        .expect("show the desktop");
+    say("desktop");
 }
 
 fn windowed() {
@@ -168,6 +210,44 @@ fn last_game() {
     }
 }
 
+fn running_games() {
+    let proxy = game_mode();
+    let on_screen = |games: Vec<RunningGame>| {
+        let shown = (games.iter()).filter(|(.., shown)| *shown);
+        let mut shown: Vec<_> = shown.map(|(process, ..)| *process).collect();
+        shown.sort_unstable();
+        let shown: Vec<_> = shown.iter().map(u32::to_string).collect();
+        say(&format!("on screen: {}", shown.join(" ")));
+    };
+    let changes = proxy.receive_property_changed::<Vec<RunningGame>>("RunningGames");
+    on_screen(proxy.get_property("RunningGames").expect("RunningGames"));
+    for change in changes {
+        on_screen(change.get().expect("the running games"));
+    }
+}
+
+fn show_game(process: u32) {
+    let answer = game_mode()
+        .call_method("ShowGame", &(process,))
+        .expect("show the game");
+    say("asked to show");
+    let shown: bool = answer.body().deserialize().unwrap_or(false);
+    say(&format!("shown {shown}"));
+}
+
+fn mode() {
+    let proxy = game_mode();
+    let get = |name| proxy.get_property::<bool>(name).unwrap_or(false);
+    let mut last = None;
+    loop {
+        let now = (get("Active"), get("OnScreen"));
+        if last.replace(now) != Some(now) {
+            say(&format!("mode {} {}", now.0, now.1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn ask_for_launcher() {
     game_mode()
         .call_method("EnterGameMode", &(LAUNCHER,))
@@ -175,8 +255,27 @@ fn ask_for_launcher() {
     say("asked for the launcher");
 }
 
+/// Hears the launcher key for launchers: with `nobody` it says that none is there.
+fn key_hearer(nobody: bool) {
+    let proxy = game_mode();
+    let keys = proxy
+        .receive_signal("LauncherKeyPressed")
+        .expect("LauncherKeyPressed");
+    say("hears the key");
+    for signal in keys {
+        let pressed: bool = signal.body().deserialize().expect("an edge");
+        if !pressed {
+            say("launcher key");
+            if nobody {
+                (proxy.call_method("LauncherKeyUnheard", &())).expect("say so");
+            }
+        }
+    }
+}
+
 /// Asked before a game's window closes, as its launcher is: `taken`, `refused` or `silent`, until
-/// the check wants it gone. Opens the launcher's window, a red one, when the check asks for it.
+/// the check wants it gone, or `late`, which is `taken` once a file `asker-answers` is there.
+/// Opens the launcher's window, a red one, when the check asks for it.
 fn asker(how: &str) {
     let proxy = game_mode();
     let requests = proxy
@@ -199,15 +298,32 @@ fn asker(how: &str) {
         say("asker gone");
         exit(0);
     });
+    let last = Arc::new(AtomicU32::new(0));
+    std::thread::spawn({
+        let (proxy, last) = (proxy.clone(), last.clone());
+        move || loop {
+            std::thread::sleep(Duration::from_millis(50));
+            if std::fs::remove_file(runtime_file("asker-over")).is_ok() {
+                proxy
+                    .call_method("AnswerAppClose", &(last.load(Ordering::Relaxed), false))
+                    .expect("answer");
+            }
+        }
+    });
     for signal in requests {
         let (request, _workspace, app_id, process): (u32, String, u32, u32) =
             signal.body().deserialize().expect("request");
+        last.store(request, Ordering::Relaxed);
         say(&format!("asked about {app_id}"));
         say(&format!("asked about process {process}"));
+        while how == "late" && std::fs::remove_file(runtime_file("asker-answers")).is_err() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         if how != "silent" {
             proxy
-                .call_method("AnswerAppClose", &(request, how == "taken"))
+                .call_method("AnswerAppClose", &(request, how != "refused"))
                 .expect("answer");
+            say("answered");
         }
     }
 }
@@ -216,6 +332,10 @@ fn asker(how: &str) {
 fn named(game: &str) -> (u32, &str) {
     let (app_id, name) = game.split_once(':').unwrap_or((game, "game"));
     (app_id.parse().expect("app id"), name)
+}
+
+fn colour_of(name: &str) -> [u8; 3] {
+    if name == "violet" { VIOLET } else { RED }
 }
 
 fn register(proxy: &zbus::blocking::Proxy<'_>, app_id: u32, pid: rustix::process::Pid) {
@@ -229,15 +349,24 @@ fn register(proxy: &zbus::blocking::Proxy<'_>, app_id: u32, pid: rustix::process
         .expect("register the game");
 }
 
+/// Set for a game whose output no app of its launcher shares.
+const GAME_TALKS: &str = "GAME_TALKS";
+
 fn play(kind: &str, name: &str, cmd: &[&str]) {
     let app_id = named(name).0;
     let me = std::env::current_exe().expect("own path");
-    let mut game = Command::new(me)
-        .args(["game", kind, name])
-        .spawn()
-        .expect("the game");
+    let mut game = Command::new(me);
+    game.args(["game", kind, name]);
+    if cmd.is_empty() {
+        game.env(GAME_TALKS, "1");
+    }
+    let mut game = game.spawn().expect("the game");
     say(&format!("game process {}", game.id()));
     let proxy = game_mode();
+    // Its window can be there before game mode knows the game.
+    if std::fs::exists(runtime_file("register-late")).unwrap_or(false) {
+        std::thread::sleep(Duration::from_millis(1500));
+    }
     register(&proxy, app_id, rustix::process::Pid::from_child(&game));
     // Give the game's window time to be an ordinary one first, as one that starts slowly is.
     std::thread::sleep(Duration::from_millis(700));
@@ -297,6 +426,14 @@ fn runtime_file(name: &str) -> String {
     format!("{dir}/{name}")
 }
 
+/// The game loads for as long as the check wants.
+fn load(name: &str) {
+    let hold = runtime_file(&format!("hold-{name}"));
+    while std::fs::exists(&hold).unwrap_or(false) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Whether the check wants another window of the game; `opened` then tells the launcher.
 fn wants_window() -> bool {
     std::fs::remove_file(runtime_file("game-window")).is_ok()
@@ -308,6 +445,7 @@ fn opened() {
 }
 
 fn x11_game((app_id, name): (u32, &str)) {
+    load(name);
     let class = |suffix: &str| format!("{name}{suffix}\0{name}{suffix}\0").into_bytes();
     let (conn, screen) = x11rb::connect(None).expect("no X display");
     let screen = &conn.setup().roots[screen];
@@ -356,7 +494,7 @@ fn x11_game((app_id, name): (u32, &str)) {
         id
     };
     let game = window(
-        RED,
+        colour_of(name),
         screen.width_in_pixels,
         screen.height_in_pixels,
         &class(""),
@@ -431,6 +569,8 @@ struct App {
     token: Option<String>,
     /// Prints what happens to its windows; a game shares its output with the launcher's app.
     talks: bool,
+    /// Quits once the keyboard goes elsewhere.
+    leaves: bool,
     // The pools' files stay open until the compositor has their fds.
     files: Vec<File>,
 }
@@ -460,6 +600,7 @@ impl Client {
             desktops: HashMap::new(),
             token: None,
             talks: false,
+            leaves: false,
             files: Vec::new(),
         };
         Self {
@@ -515,7 +656,9 @@ impl Client {
     }
 
     fn game(mut self, name: &str) {
-        let (surface, game) = self.toplevel(RED, (1280, 720), name, None);
+        self.app.talks = std::env::var_os(GAME_TALKS).is_some();
+        load(name);
+        let (surface, game) = self.toplevel(colour_of(name), (1280, 720), name, None);
         game.set_fullscreen(None);
         surface.commit();
         for _ in 0..60 {
@@ -548,19 +691,55 @@ impl Client {
             BLUE
         };
         if how.contains(&"game") {
-            register(&game_mode(), WINDOWED_GAME, rustix::process::getpid());
+            let game_mode = game_mode();
+            register(&game_mode, WINDOWED_GAME, rustix::process::getpid());
             say(&format!("game process {}", std::process::id()));
+            if how.contains(&"beside") {
+                // Before it has a window: that opens as any other's, on the desktop on screen.
+                game_mode
+                    .call_method("ExitGameMode", &())
+                    .expect("end game mode");
+            }
         }
         let width = if how.contains(&"wide") { 1100 } else { 700 };
         let (surface, toplevel) = self.toplevel(colour, (width, 500), app_id, None);
         if fullscreen {
             toplevel.set_fullscreen(None);
         }
+        if how.contains(&"header") {
+            let decoration: zxdg_decoration_manager_v1::ZxdgDecorationManagerV1 = self
+                .globals
+                .bind(&self.qh, 1..=1, ())
+                .expect("zxdg_decoration_manager_v1");
+            decoration
+                .get_toplevel_decoration(&toplevel, &self.qh, ())
+                .set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        }
         surface.commit();
         let ask = runtime_file(&format!("ask-{app_id}"));
         let quit = runtime_file(&format!("quit-{app_id}"));
+        let rename = runtime_file(&format!("rename-{app_id}"));
+        let is_busy = how.contains(&"busy");
         loop {
             self.turn();
+            for _ in 0..if is_busy { 20 } else { 0 } {
+                surface.damage_buffer(0, 0, 1, 1);
+                surface.commit();
+                self.queue.flush().expect("flush");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if std::fs::remove_file(&rename).is_ok() {
+                toplevel.set_app_id(format!("renamed.{app_id}"));
+                let icons: xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1 = self
+                    .globals
+                    .bind(&self.qh, 1..=1, ())
+                    .expect("xdg_toplevel_icon_manager_v1");
+                let icon = icons.create_icon(&self.qh, ());
+                icon.set_name(format!("icon.{app_id}"));
+                icons.set_icon(&toplevel, Some(&icon));
+                surface.commit();
+                say("renamed");
+            }
             if std::fs::remove_file(&quit).is_ok() {
                 say("quit");
                 return;
@@ -696,6 +875,7 @@ impl Client {
     fn overlay(
         &mut self,
         name: &str,
+        keyboard: KeyboardInteractivity,
     ) -> (
         wl_surface::WlSurface,
         zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
@@ -712,14 +892,22 @@ impl Client {
             id,
         );
         layer.set_size(400, 120);
-        layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+        layer.set_keyboard_interactivity(keyboard);
         surface.commit();
         (surface, layer)
     }
 
-    fn prompt(mut self, name: &str) {
+    fn prompt(mut self, name: &str, how: &[&str]) {
         self.app.talks = true;
-        let _shown = self.overlay(name);
+        self.app.leaves = how.contains(&"leaves");
+        let _shown = self.overlay(
+            name,
+            if how.contains(&"panel") {
+                KeyboardInteractivity::OnDemand
+            } else {
+                KeyboardInteractivity::Exclusive
+            },
+        );
         let quit = runtime_file(&format!("quit-{name}"));
         while std::fs::remove_file(&quit).is_err() {
             self.turn();
@@ -739,7 +927,7 @@ impl Client {
     }
 
     fn switcher(mut self, app_id: &str) {
-        let (surface, layer) = self.overlay("switcher");
+        let (surface, layer) = self.overlay("switcher", KeyboardInteractivity::Exclusive);
         for _ in 0..15 {
             self.turn();
         }
@@ -836,7 +1024,13 @@ on!(wl_registry::WlRegistry, GlobalListContents, |_, _, _, _| {});
 on!(wl_keyboard::WlKeyboard, (), |app, _, event, _| {
     match event {
         wl_keyboard::Event::Enter { .. } if app.talks => say("keyboard enter"),
-        wl_keyboard::Event::Leave { .. } if app.talks => say("keyboard leave"),
+        wl_keyboard::Event::Leave { .. } if app.talks => {
+            say("keyboard leave");
+            if app.leaves {
+                say("quit");
+                exit(0);
+            }
+        }
         _ => {}
     }
 });
@@ -940,6 +1134,10 @@ delegate_noop!(App: xdg_activation_v1::XdgActivationV1);
 delegate_noop!(App: zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(App: layer_auto_hide_manager_v1::LayerAutoHideManagerV1);
 delegate_noop!(App: ignore layer_auto_hide_v1::LayerAutoHideV1);
+delegate_noop!(App: xdg_toplevel_icon_v1::XdgToplevelIconV1);
+delegate_noop!(App: ignore xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1);
+delegate_noop!(App: zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+delegate_noop!(App: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 delegate_noop!(App: ignore wl_buffer::WlBuffer);
 delegate_noop!(App: ignore wl_seat::WlSeat);
 delegate_noop!(App: ignore wl_shm::WlShm);

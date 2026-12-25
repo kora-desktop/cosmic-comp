@@ -6,15 +6,16 @@
 # popup of a bar that never takes the keyboard closes, as a panel popover does. A paste typed
 # the moment a screenshot's flash lets go of the keyboard finds the picture just copied, and so
 # does a read of the copy's own offer once the compositor keeps the picture itself. An app that
-# asks for the clipboard after it has the keyboard is told what is on it. Runs CC_BIN in
+# asks for the clipboard after it has the keyboard is told what is on it. A window that opens while
+# an overlay keeps the keys for the one under it gets those typed from then on. Runs CC_BIN in
 # tools/headless.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 hl=$here/../headless/headless.sh
 export CC_STATE=${CC_STATE:-$(mktemp -d "${TMPDIR:-/tmp}/focus-check.XXXXXX")}
 export CC_OUTPUTS=2 CC_SIZE=${CC_SIZE:-2560x800}
-cargo build --quiet --manifest-path "$here/Cargo.toml"
-bin=$here/target/debug/focus-check
+bin=${FOCUS_CHECK:-$here/target/debug/focus-check}
+[ -n "${FOCUS_CHECK:-}" ] || cargo build --quiet --manifest-path "$here/Cargo.toml"
 # shellcheck source=tools/headless/in-workspace.sh
 . "$here/../headless/in-workspace.sh"
 "$hl" up >/dev/null
@@ -187,6 +188,25 @@ for offered in "late clipboard image/png" "late primary text/plain"; do
 	saw "$late" "$offered" ||
 		{ echo "FAIL: no '$offered' for devices bound after the keyboard came" >&2; fail=1; }
 done
+
+# An overlay that keeps the keys until its picture is copied, and a window that opens meanwhile, on
+# the second output: its desktop is empty, so the window comes to the front by itself.
+"$hl" move $((half + half / 2)) $((height / 2))
+"$hl" run "$bin" overlay keep >/dev/null
+sleep 0.2
+keep=$(latest)
+saw "$keep" "keyboard enter" || { echo "focus-check: the last overlay never got the keyboard" >&2; exit 1; }
+sleep 0.5
+typed Escape
+gone "$keep" keeping || { echo "focus-check: the overlay does not keep the keys" >&2; exit 1; }
+"$hl" run "$bin" window late >/dev/null
+sleep 0.2
+meanwhile=$(latest)
+saw "$meanwhile" "activated true" || { echo "FAIL: the window that opened is not the active one" >&2; fail=1; }
+typed c
+saw "$meanwhile" "keyboard enter" || { echo "FAIL: the window that opened never got the keyboard" >&2; fail=1; }
+saw "$meanwhile" "key 46" ||
+	{ echo "FAIL: what was typed for a window that opened under a capture overlay is lost" >&2; fail=1; }
 
 [ "$fail" = 0 ] || exit 1
 echo "focus under an overlay: ok"

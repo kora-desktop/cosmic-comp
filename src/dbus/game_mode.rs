@@ -40,10 +40,12 @@ use zbus::{interface, object_server::SignalEmitter};
 use crate::logger::GAMING_TARGET;
 use crate::shell::focus::FocusTarget;
 use crate::shell::focus::target::KeyboardFocusTarget;
-use crate::shell::{CosmicSurface, GameMode, SeatExt, Shell, WorkspaceDelta};
+use crate::shell::{AwaitedGame, CosmicSurface, GameMode, SeatExt, Shell, WorkspaceDelta};
 use crate::state::State;
 use crate::utils::prelude::{Local, OutputExt};
-use crate::wayland::protocols::workspace::WorkspaceHandle;
+use crate::wayland::protocols::{
+    toplevel_management::ToplevelManagementHandler, workspace::WorkspaceHandle,
+};
 
 // The contract's names, shared with its readers in `game-mode-client`.
 pub use kora_game_mode_client::{BUS_NAME, LAUNCHER_APP_ID, OBJECT_PATH};
@@ -55,6 +57,8 @@ pub struct RegisteredGameProcess {
     pidfd: Arc<std::os::fd::OwnedFd>,
     /// The Kora workspace the game runs in, read from its cgroup at registration.
     pub workspace: Option<String>,
+    /// Game mode has shown it.
+    shown: AtomicBool,
 }
 
 struct RegisteredGameTag(Mutex<std::sync::Weak<RegisteredGameProcess>>);
@@ -78,6 +82,15 @@ impl RegisteredGameProcess {
     }
 }
 
+/// Notes that game mode shows the game of `surface`.
+fn note_shown(surface: &CosmicSurface) {
+    if let Some(tag) = surface.user_data().get::<RegisteredGameTag>()
+        && let Some(process) = tag.0.lock().unwrap().upgrade()
+    {
+        process.shown.store(true, Ordering::Relaxed);
+    }
+}
+
 /// The process id of the registered game `surface` belongs to, while it runs.
 pub fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
     let tag = surface.user_data().get::<RegisteredGameTag>()?;
@@ -85,9 +98,21 @@ pub fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
     process.alive().then_some(process.pid)
 }
 
+/// Whether the windows are two registered games'. Every game from outside Steam has the same id.
+pub fn are_two_games(a: &CosmicSurface, b: &CosmicSurface) -> bool {
+    matches!(
+        (registered_game_pid(a), registered_game_pid(b)),
+        (Some(a), Some(b)) if a != b
+    )
+}
+
 /// The game that last had the keyboard: `focused` now, else the one `before` while it `runs`.
 fn last_game(focused: Option<u32>, before: u32, runs: impl Fn(u32) -> bool) -> u32 {
     focused.unwrap_or(if runs(before) { before } else { 0 })
+}
+
+fn runs(processes: &[Arc<RegisteredGameProcess>], pid: u32) -> bool {
+    processes.iter().any(|game| game.pid == pid && game.alive())
 }
 
 /// The registered process that is `pid` or its nearest ancestor and still runs.
@@ -228,15 +253,14 @@ fn game_left_session(active: bool, shown: Option<u32>, next: u32) -> bool {
 /// Where Play comes forward when asked for during a game on `game_output`: on the screen it
 /// is on, given as that screen and Play's desktop. Taking the game's screen when Play was on
 /// another left focus on an empty desktop there, so the next Super opened the desktop launcher.
-/// With no Play window, the game's screen goes to `home`.
-pub(crate) fn launcher_destination<W: Copy>(
+/// With no Play window, the game's screen goes to a desktop without a game.
+pub(crate) fn launcher_destination<W>(
     game_output: &Output,
     launcher: Option<(&Output, W)>,
-    home: Option<W>,
 ) -> (Output, Option<W>) {
     match launcher {
         Some((on, desktop)) => (on.clone(), Some(desktop)),
-        None => (game_output.clone(), home),
+        None => (game_output.clone(), None),
     }
 }
 
@@ -356,7 +380,12 @@ pub fn overlay_offset(surface: &CosmicSurface, output: &Output) -> Point<i32, Lo
 pub struct LauncherKey {
     held: bool,
     chorded: bool,
+    /// When a tap was forwarded that nobody has said they did not hear.
+    tapped: Option<Instant>,
 }
+
+/// How long after a tap somebody may still say that no launcher heard it.
+const UNHEARD: Duration = Duration::from_secs(3);
 
 impl LauncherKey {
     /// Super went down or up. True when the release completes a tap.
@@ -365,8 +394,14 @@ impl LauncherKey {
         *self = Self {
             held: pressed,
             chorded: false,
+            tapped: tap.then(Instant::now),
         };
         tap
+    }
+
+    /// No launcher heard the last tap. True once for each, and soon after it.
+    pub fn unheard(&mut self) -> bool {
+        self.tapped.take().is_some_and(|at| at.elapsed() < UNHEARD)
     }
 
     /// Another key went down while Super was held.
@@ -554,6 +589,8 @@ pub struct GameModeShared {
     pub games: Vec<GameSessionRow>,
     /// Every launcher window that is not minimized, for `Launchers`.
     pub launchers: Vec<LauncherRow>,
+    /// Every registered game with a window, for `RunningGames`.
+    pub running_games: Vec<RunningGameRow>,
 }
 
 /// A `Games` entry: session id, workspace ("" for none), app id, output name, whether its
@@ -563,6 +600,51 @@ pub type GameSessionRow = (u32, String, u32, String, bool, bool);
 /// A `Launchers` entry: workspace ("" for none), output name, and whether that output shows
 /// the desktop the window is on.
 pub type LauncherRow = (String, String, bool);
+
+/// A `RunningGames` entry: registered process, app id, the id in `Games` of the session that is
+/// on it (0 for none), workspace ("" for none), output name, and whether that shows a window of it.
+pub type RunningGameRow = (u32, u32, u32, String, String, bool);
+
+fn running_game_rows(shell: &Shell) -> Vec<RunningGameRow> {
+    if shell.game_processes.is_empty() {
+        return Vec::new();
+    }
+    let sessions: Vec<_> = std::iter::once(&shell.game_mode)
+        .chain(shell.game_sessions.parked.iter().map(|parked| &parked.mode))
+        .filter(|mode| mode.active)
+        .collect();
+    one_row_a_game(shell.every_window().filter_map(|(window, output)| {
+        let process = registered_game_pid(&window)?;
+        let game = (shell.game_processes.iter()).find(|game| game.pid == process)?;
+        let session = (sessions.iter()).find(|mode| mode.game_surface.as_ref() == Some(&window));
+        let seen = shell.toplevel_visibility(&window);
+        Some((
+            process,
+            game.app_id,
+            session.map_or(0, |mode| mode.session_id),
+            (game.workspace.clone())
+                .or_else(|| shell.client_workspace(&window))
+                .unwrap_or_default(),
+            output.name(),
+            // Another game's window can be on a game's desktop, where nobody sees it.
+            seen.active_workspace && !seen.minimized && shell.game_mode_covering(&window).is_none(),
+        ))
+    }))
+}
+
+/// Of a game's windows, the one game mode is on says where the game is, else one that shows.
+fn one_row_a_game(windows: impl Iterator<Item = RunningGameRow>) -> Vec<RunningGameRow> {
+    let mut games = std::collections::BTreeMap::<u32, RunningGameRow>::new();
+    for window in windows {
+        let game = games.entry(window.0).or_insert_with(|| window.clone());
+        let shown = game.5 || window.5;
+        if (window.2 != 0, window.5) > (game.2 != 0, game.5) {
+            *game = window;
+        }
+        game.5 = shown;
+    }
+    games.into_values().collect()
+}
 
 fn launcher_rows(shell: &Shell) -> Vec<LauncherRow> {
     let mut rows = Vec::new();
@@ -1028,23 +1110,31 @@ pub enum GameModeCommand {
     },
     /// The connection asked before a close left the bus.
     CloseAskerGone(String),
+    /// Bring the game of this registered process to the front.
+    ShowGame {
+        process: u32,
+        reply: Reply<bool>,
+    },
+    /// No launcher runs that hears the launcher key.
+    LauncherKeyUnheard,
 }
 
-/// Where a recording request is answered; `Err` carries a failure code.
+/// Where a request is answered.
 #[derive(Debug, Clone)]
-pub struct RecordingReply(
-    Arc<std::sync::Mutex<Option<futures_channel::oneshot::Sender<Result<(), String>>>>>,
-);
+pub struct Reply<T>(Arc<std::sync::Mutex<Option<futures_channel::oneshot::Sender<T>>>>);
 
-impl RecordingReply {
-    fn new() -> (Self, futures_channel::oneshot::Receiver<Result<(), String>>) {
+/// `Err` carries a failure code.
+pub type RecordingReply = Reply<Result<(), String>>;
+
+impl<T> Reply<T> {
+    fn new() -> (Self, futures_channel::oneshot::Receiver<T>) {
         let (tx, rx) = futures_channel::oneshot::channel();
         (Self(Arc::new(std::sync::Mutex::new(Some(tx)))), rx)
     }
 
-    fn send(&self, result: Result<(), String>) {
+    fn send(&self, answer: T) {
         if let Some(reply) = self.0.lock().unwrap().take() {
-            let _ = reply.send(result);
+            let _ = reply.send(answer);
         }
     }
 }
@@ -1329,6 +1419,23 @@ impl GameModeBridge {
         });
     }
 
+    /// `RunningGames` changed.
+    pub fn notify_running_games_changed(&self) {
+        let Some(conn) = self.conn.get().cloned() else {
+            return;
+        };
+        self.spawn(async move {
+            if let Ok(iref) = conn
+                .object_server()
+                .interface::<_, GameModeInterface>(OBJECT_PATH)
+                .await
+            {
+                let e = iref.signal_emitter().clone();
+                let _ = iref.get().await.running_games_changed(&e).await;
+            }
+        });
+    }
+
     pub fn notify_last_game_changed(&self) {
         let Some(conn) = self.conn.get().cloned() else {
             return;
@@ -1437,7 +1544,9 @@ impl GameModeInterface {
     }
 
     /// Answer `AppCloseRequested`: with `taken` the launcher asks the person and the window
-    /// stays, else it closes now. A late or unknown answer does nothing.
+    /// stays, else it closes now. A late or unknown answer does nothing. `false` after `true` says
+    /// that the question is over, whatever the person chose: until then the launcher's window is
+    /// also above a game that is kept on every desktop.
     async fn answer_app_close(
         &self,
         request: u32,
@@ -1453,6 +1562,40 @@ impl GameModeInterface {
             taken,
         };
         self.io.send_from(cmd, Some(name)).await;
+    }
+
+    /// Every registered game with a window: (process, app id, the session in `Games` that is on it
+    /// or 0, workspace, output, whether that shows it). Games of one workspace share its session,
+    /// and one in an ordinary window has none.
+    #[zbus(property)]
+    async fn running_games(&self) -> Vec<RunningGameRow> {
+        self.io.with_shared(|s| s.running_games.clone())
+    }
+
+    /// Bring the game registered with `process` to the front: game mode shows it, unless it was
+    /// made an ordinary window, which then gets the keyboard. A game in a workspace off screen
+    /// comes once the switch there lands. `EnterGameMode` cannot tell games apart that share an
+    /// app id. Whether the game has a window; without one nothing happens.
+    async fn show_game(
+        &self,
+        process: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> bool {
+        let sender = header.sender().map(|name| name.to_string());
+        let (reply, answer) = Reply::new();
+        self.io
+            .send_from(GameModeCommand::ShowGame { process, reply }, sender)
+            .await;
+        answer.await.unwrap_or(false)
+    }
+
+    /// `LauncherKeyPressed` reached no launcher: the tap opens over the game what it opens on the
+    /// desktop.
+    async fn launcher_key_unheard(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
+        let sender = header.sender().map(|name| name.to_string());
+        self.io
+            .send_from(GameModeCommand::LauncherKeyUnheard, sender)
+            .await;
     }
 
     /// Leave game mode in one session of `Games`.
@@ -1873,7 +2016,8 @@ impl GameModeInterface {
     async fn capabilities_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
     /// Bare Super was tapped in game mode; `pressed` gives the edge, and both are sent on
-    /// release. For the launcher (`LAUNCHER_APP_IDS`); the compositor does nothing else.
+    /// release. For the launcher (`LAUNCHER_APP_IDS`); the compositor does nothing else, unless
+    /// `LauncherKeyUnheard` says that none is there.
     #[zbus(signal)]
     async fn launcher_key_pressed(emitter: &SignalEmitter<'_>, pressed: bool) -> zbus::Result<()>;
 
@@ -1977,8 +2121,12 @@ impl State {
         match cmd {
             GameModeCommand::RegisterGameProcess { app_id, pidfd } => {
                 if let Some(pid) = pid_of_pidfd(&pidfd) {
-                    {
+                    let entry = {
                         let mut shell = self.common.shell.write();
+                        // One that registers again, as after its controller's restart, is up.
+                        let known = (shell.game_processes.iter())
+                            .find(|entry| entry.pid == pid && entry.alive())
+                            .map(|entry| entry.shown.load(Ordering::Relaxed));
                         shell
                             .game_processes
                             .retain(|entry| entry.pid != pid && entry.alive());
@@ -1987,10 +2135,16 @@ impl State {
                             pid,
                             pidfd,
                             workspace: crate::workspace_tag::of_pid(pid),
+                            shown: AtomicBool::new(known.unwrap_or_default()),
                         }));
                         shell.refresh_game_processes();
-                    }
-                    self.enter_game_mode(app_id);
+                        if known.is_some() {
+                            Entry::Asked
+                        } else {
+                            Entry::Game(pid)
+                        }
+                    };
+                    self.enter_game_mode_by(app_id, entry);
                     self.refresh_game_mode_state();
                 }
             }
@@ -2012,7 +2166,10 @@ impl State {
                 }
                 if matches!(
                     *cmd,
-                    GameModeCommand::SetCloseAsker { .. } | GameModeCommand::AnswerAppClose { .. }
+                    GameModeCommand::SetCloseAsker { .. }
+                        | GameModeCommand::AnswerAppClose { .. }
+                        | GameModeCommand::ShowGame { .. }
+                        | GameModeCommand::LauncherKeyUnheard
                 ) {
                     self.handle_game_mode_command(*cmd);
                     return;
@@ -2081,6 +2238,12 @@ impl State {
                 taken,
             } => self.answer_app_close(&name, request, taken),
             GameModeCommand::CloseAskerGone(name) => self.drop_close_asker(&name),
+            GameModeCommand::ShowGame { process, reply } => reply.send(self.show_game(process)),
+            GameModeCommand::LauncherKeyUnheard => {
+                if self.common.launcher_key.unheard() {
+                    self.tap_super_on_desktop();
+                }
+            }
             GameModeCommand::ExitSession(id) => {
                 self.with_game_session(
                     |shell, _| shell.game_session_by_id(id),
@@ -2335,13 +2498,16 @@ impl State {
             let gm = &mut shell.game_mode;
             match gm.pending_app_id {
                 Some(app_id) if !gm.active => {
-                    let running = crate::shell::game_sessions::requested_game_runs(
-                        (shell.game_processes.iter())
-                            .filter(|process| process.alive())
-                            .map(|process| (process.app_id, process.workspace.as_deref())),
-                        app_id,
-                        gm.controller_workspace.as_deref(),
-                    );
+                    let running = match gm.pending_game {
+                        Some(game) => runs(&shell.game_processes, game),
+                        None => crate::shell::game_sessions::requested_game_runs(
+                            (shell.game_processes.iter())
+                                .filter(|process| process.alive())
+                                .map(|process| (process.app_id, process.workspace.as_deref())),
+                            app_id,
+                            gm.controller_workspace.as_deref(),
+                        ),
+                    };
                     let waited = gm.asked_at.get_or_insert_with(Instant::now).elapsed();
                     (!crate::shell::game_sessions::keeps_waiting(
                         running,
@@ -2401,6 +2567,7 @@ impl State {
                 .is_some_and(|output| shell.game_session_shown(&shell.game_mode, output));
         let games = game_session_rows(&shell);
         let launchers = launcher_rows(&shell);
+        let running_games = running_game_rows(&shell);
         let shown_app_id = shell
             .game_mode
             .input_grab
@@ -2449,6 +2616,7 @@ impl State {
             games_changed,
             launchers_changed,
             last_game_changed,
+            running_games_changed,
         ) = {
             let mut s = bridge.shared().lock().unwrap();
             let state_changed = s.active != active || s.active_app_id != active_app_id;
@@ -2479,6 +2647,8 @@ impl State {
             s.launchers = launchers;
             let last_game_changed = s.last_game_process != last_game_process;
             s.last_game_process = last_game_process;
+            let running_games_changed = s.running_games != running_games;
+            s.running_games = running_games;
 
             (
                 state_changed,
@@ -2487,6 +2657,7 @@ impl State {
                 games_changed,
                 launchers_changed,
                 last_game_changed,
+                running_games_changed,
             )
         };
 
@@ -2508,6 +2679,9 @@ impl State {
         if last_game_changed {
             bridge.notify_last_game_changed();
         }
+        if running_games_changed {
+            bridge.notify_running_games_changed();
+        }
     }
 
     fn refresh_missing_game_app(&mut self) {
@@ -2516,15 +2690,12 @@ impl State {
         let missing_app = {
             let shell = self.common.shell.read();
             let gm = &shell.game_mode;
-            (gm.active
-                && gm.game_surface.as_ref().is_some_and(|surface| {
-                    !surface.alive()
-                        || !(shell.is_surface_mapped(surface) || parked_in_realm(&shell, surface))
-                }))
-            .then_some((gm.app_id, gm.pending_app_id))
+            (gm.active && shown_game_lost_its_window(&shell))
+                .then_some((gm.app_id, gm.pending_app_id))
         };
         if let Some((Some(app_id), pending)) = missing_app
             && pending.is_none_or(|pending| pending == app_id)
+            && self.common.shell.read().game_mode.pending_game.is_none()
         {
             let gone = {
                 let shell = self.common.shell.read();
@@ -3041,7 +3212,7 @@ impl State {
 
     fn enter_game_mode_by(&mut self, app_id: u32, entry: Entry) {
         if !crate::shell::game_sessions::starts_session(app_id) {
-            if entry == Entry::Asked {
+            if !matches!(entry, Entry::Shown(_)) {
                 self.show_launcher();
             }
             return;
@@ -3092,24 +3263,34 @@ impl State {
         // session (the real window maps later and would never be adopted, since the
         // banner stays alive and correctly tagged). Falling through re-resolves and
         // upgrades to the real window; once it IS the best, this early-returns again.
+        let game = wanted_game(&self.common.shell.read(), app_id, entry);
+        let is_wanted = |surface: &CosmicSurface| {
+            crate::shell::game_sessions::may_be_game(game, registered_game_pid(surface))
+        };
         {
             let shell = self.common.shell.read();
-            let current = shell
-                .game_mode
-                .game_surface
-                .as_ref()
-                .filter(|s| s.alive() && shell.is_surface_mapped(*s) && app_id_of(s) == app_id);
+            let current = shell.game_mode.game_surface.as_ref().filter(|s| {
+                s.alive() && shell.is_surface_mapped(*s) && app_id_of(s) == app_id && is_wanted(s)
+            });
             if shell.game_mode.active
                 && shell.game_mode.app_id == Some(app_id)
                 && let Some(current) = current
-                && find_game_surface(&shell, app_id).is_none_or(|(best, ..)| &best == current)
+                && find_game_surface_where(&shell, app_id, is_wanted)
+                    .is_none_or(|(best, ..)| &best == current)
             {
+                let shown = registered_game_pid(current);
                 drop(shell);
                 debug!(target: GAMING_TARGET, app_id, "enter no-op: already active on the best-ranked surface for this app id");
-                self.common.shell.write().game_mode.pending_app_id = None;
+                {
+                    let gm = &mut self.common.shell.write().game_mode;
+                    if crate::shell::game_sessions::is_waited_for(gm.pending_game, shown) {
+                        gm.pending_app_id = None;
+                        gm.pending_game = None;
+                    }
+                }
                 // Entering the active app again brings it back from the desktop.
                 self.show_game_mode_workspace();
-                if entry == Entry::Asked {
+                if !matches!(entry, Entry::Shown(_)) {
                     self.show_game_after_realm_switch();
                 }
                 return;
@@ -3119,28 +3300,28 @@ impl State {
         // Resolve the app's window anywhere: already fullscreen on its own
         // game-mode workspace, or a normal window on the desktop. Defer if it
         // isn't mapped yet (resolved later from the refresh tick / property hook).
-        let resolved = {
-            let shell = self.common.shell.read();
-            // Two games on the desktop they switched to can share the id.
-            let game = match entry {
-                Entry::Shown(desktop) => last_used_game(&shell, desktop, app_id),
-                Entry::Asked => None,
-            };
-            find_game_surface_where(&shell, app_id, |surface| {
-                crate::shell::game_sessions::same_game(game, registered_game_pid(surface))
-            })
-        };
+        let resolved = find_game_surface_where(&self.common.shell.read(), app_id, is_wanted);
         let Some((game, source_ws, output, is_fullscreen)) = resolved else {
-            if entry != Entry::Asked {
+            if matches!(entry, Entry::Shown(_)) {
                 return;
             }
-            {
+            let waits_already = {
                 let mut shell = self.common.shell.write();
+                let gm = &mut shell.game_mode;
+                let before = (gm.pending_app_id, gm.pending_game);
                 // Asking again for a game that does not run never extends the wait.
-                if shell.game_mode.pending_app_id != Some(app_id) {
-                    shell.game_mode.asked_at = Some(Instant::now());
+                if gm.pending_app_id != Some(app_id) {
+                    gm.asked_at = Some(Instant::now());
+                    gm.pending_game = None;
                 }
-                shell.game_mode.pending_app_id = Some(app_id);
+                gm.pending_app_id = Some(app_id);
+                if let Entry::Game(process) = entry {
+                    gm.pending_game = Some(process);
+                }
+                (gm.pending_app_id, gm.pending_game) == before
+            };
+            if waits_already {
+                return;
             }
             info!(target: GAMING_TARGET, app_id, "game mode deferred: no window with this app id yet");
             // Look again once the wait is over, even if nothing else wakes the loop.
@@ -3158,6 +3339,7 @@ impl State {
         {
             return;
         }
+        note_shown(&game);
         // Remember client intent before compositor-owned fullscreen changes the X11 state.
         if let Some(window) = game.x11_surface() {
             client_fullscreen(window);
@@ -3200,6 +3382,13 @@ impl State {
         // like a windowed game does.
         let shared = is_fullscreen && app_id != LAUNCHER_APP_ID && {
             let shell = self.common.shell.read();
+            let id_of = |window: &CosmicSurface| {
+                if are_two_games(&game, window) {
+                    0
+                } else {
+                    app_id_of(window)
+                }
+            };
             shell
                 .workspaces()
                 .space_for_handle(&source_ws)
@@ -3207,15 +3396,15 @@ impl State {
                     desktop_is_shared(
                         app_id,
                         ws.get_fullscreen_surfaces()
-                            .map(|f| app_id_of(&f.surface))
+                            .map(|f| id_of(&f.surface))
                             .chain(
                                 ws.mapped()
-                                    .flat_map(|m| m.windows().map(|(w, _)| app_id_of(&w))),
+                                    .flat_map(|m| m.windows().map(|(w, _)| id_of(&w))),
                             )
                             .chain(
                                 (ws.minimized_windows.iter())
                                     .flat_map(|m| m.windows())
-                                    .map(|w| app_id_of(&w)),
+                                    .map(|w| id_of(&w)),
                             ),
                     )
                 })
@@ -3239,7 +3428,13 @@ impl State {
             let mut shell = self.common.shell.write();
 
             let home_workspace = if first_entry {
-                shell.active_space(&output).map(|ws| ws.handle)
+                let shown = shell.active_space(&output).map(|ws| ws.handle);
+                // The launcher's own desktop is where its games go back to.
+                if app_id == LAUNCHER_APP_ID {
+                    shown
+                } else {
+                    shown.map(|shown| shell.desktop_before_game(&game, shown))
+                }
             } else {
                 shell.game_mode.home_workspace
             };
@@ -3313,9 +3508,8 @@ impl State {
 
             let workspace = shell.active_space(&output).map(|ws| ws.handle);
             // Already on screen when the user switched to it themselves.
-            if entry == Entry::Asked
-                && let Some(ws) = shell.active_space_mut(&output)
-            {
+            let asked = !matches!(entry, Entry::Shown(_));
+            if asked && let Some(ws) = shell.active_space_mut(&output) {
                 for fullscreen in &mut ws.fullscreen_surfaces {
                     if fullscreen.surface == game {
                         fullscreen.animate_game_mode_entry(true);
@@ -3327,7 +3521,7 @@ impl State {
                 shell.close_asks.add_game(game.clone(), workspace, app_id);
             }
             let presentation = shell.game_mode.presentation.clone();
-            if entry == Entry::Asked {
+            if asked {
                 presentation.begin(shell.theme().motion.game_crossfade);
             }
             shell.game_mode = GameMode {
@@ -3389,11 +3583,46 @@ impl State {
     /// tick — the latter is what resolves a native-Wayland target like the launcher
     /// (which hits neither X11 hook), driven by its own map/commit activity.
     pub fn try_resolve_pending_game_mode(&mut self) {
-        let pending = self.common.shell.read().game_mode.pending_app_id;
-        if let Some(app_id) = pending {
+        let pending = {
+            let shell = self.common.shell.read();
+            let gm = &shell.game_mode;
+            let ended = match gm.pending_game {
+                Some(game) => !runs(&shell.game_processes, game),
+                // The one shown, whose next window is waited for.
+                None => {
+                    gm.missing_since.is_some()
+                        && gm.pending_app_id == gm.app_id
+                        && gm.game_surface.as_ref().and_then(registered_game_running) == Some(false)
+                }
+            };
+            gm.pending_app_id.map(|app_id| (app_id, ended))
+        };
+        if let Some((app_id, ended)) = pending {
+            if ended {
+                let gm = &mut self.common.shell.write().game_mode;
+                // The game shown goes on, or ends if it is the one. Without one, what the game
+                // left running can still open its window until the wait is over.
+                if gm.active {
+                    gm.pending_app_id = None;
+                    gm.pending_game = None;
+                    return;
+                }
+            }
             let found = {
                 let shell = self.common.shell.read();
-                find_game_surface(&shell, app_id).is_some()
+                let gm = &shell.game_mode;
+                let game = wanted_game(&shell, app_id, Entry::Asked);
+                find_game_surface_where(&shell, app_id, |surface| {
+                    let candidate = registered_game_pid(surface);
+                    let is_shown = gm.active && gm.game_surface.as_ref() == Some(surface);
+                    crate::shell::game_sessions::may_be_game(game, candidate)
+                        && (!is_shown
+                            || crate::shell::game_sessions::is_waited_for(
+                                gm.pending_game,
+                                candidate,
+                            ))
+                })
+                .is_some()
             };
             if found {
                 self.enter_game_mode(app_id);
@@ -3410,6 +3639,12 @@ impl State {
             let shell = self.common.shell.read();
             let gm = &shell.game_mode;
             if !gm.active || gm.pending_app_id.is_some() {
+                return;
+            }
+            // With its process gone too no window of it comes: the next refresh ends the session.
+            if shown_game_lost_its_window(&shell)
+                && gm.game_surface.as_ref().and_then(registered_game_running) == Some(false)
+            {
                 return;
             }
             // Another game with the same app id maps its own window, not this one's.
@@ -3439,6 +3674,7 @@ impl State {
         let mut shell = self.common.shell.write();
         if !shell.game_mode.active {
             shell.game_mode.pending_app_id = None;
+            shell.game_mode.pending_game = None;
             return;
         }
 
@@ -3465,11 +3701,14 @@ impl State {
             let _ = shell.unfullscreen_request(game, &loop_handle);
         }
 
-        // Exit must never strand anyone on the game's desktop, which goes with the game.
+        // Exit must never strand anyone on the game's desktop, which goes with the game, nor bring
+        // another game on screen.
+        let games = shell.game_desktops();
         let target = game_mode.output.clone().and_then(|output| {
             let desktops: Vec<_> = shell
                 .workspaces()
                 .spaces_for_output(&output)
+                .filter(|desktop| games.iter().all(|(game, _)| *game != desktop.handle))
                 .map(|desktop| (desktop.handle, desktop.is_empty()))
                 .collect();
             let idx = crate::shell::desktop_after_game(
@@ -3478,6 +3717,9 @@ impl State {
                 game_mode.home_workspace,
                 game_mode.came_from,
             )?;
+            let idx = shell
+                .workspaces()
+                .idx_for_handle(&output, &desktops[idx].0)?;
             Some((output, idx))
         });
         if let Some((output, idx)) = target {
@@ -3515,8 +3757,7 @@ impl State {
     /// app stays fullscreen on its own workspace.
     pub fn toggle_game_mode_desktop(&mut self) {
         let mut shell = self.common.shell.write();
-        let (Some(output), Some(game_ws)) =
-            (shell.game_mode.output.clone(), shell.game_mode.workspace)
+        let (Some(output), Some(_)) = (shell.game_mode.output.clone(), shell.game_mode.workspace)
         else {
             return;
         };
@@ -3526,24 +3767,10 @@ impl State {
             return;
         }
 
-        // The workspace game mode was entered from, else any that no game-mode app
-        // holds fullscreen.
-        let desktop = shell
-            .game_mode
-            .home_workspace
-            .filter(|home| *home != game_ws)
-            .and_then(|home| shell.workspaces().idx_for_handle(&output, &home))
-            .or_else(|| {
-                shell
-                    .workspaces()
-                    .spaces_for_output(&output)
-                    .position(|ws| {
-                        ws.handle != game_ws
-                            && ws
-                                .get_fullscreen_surfaces()
-                                .all(|f| app_id_of(&f.surface) == 0)
-                    })
-            });
+        let desktop = {
+            let mut state = self.common.workspace_state.update();
+            shell.desktop_beside_games(&output, &mut state)
+        };
         let Some(idx) = desktop else {
             warn!(target: GAMING_TARGET, "no desktop workspace to switch to from game mode");
             return;
@@ -3655,8 +3882,9 @@ impl State {
         let (seat, launcher) = {
             let mut shell = self.common.shell.write();
             let gm = &mut shell.game_mode;
-            if gm.pending_app_id != gm.app_id {
+            if gm.pending_app_id != gm.app_id || gm.pending_game.take().is_some() {
                 gm.pending_app_id = None;
+                gm.pending_game = None;
             }
             let (Some(output), Some(game_ws)) = (gm.output.clone(), gm.workspace) else {
                 return;
@@ -3666,15 +3894,13 @@ impl State {
             }
             let launcher =
                 find_game_surface(&shell, LAUNCHER_APP_ID).filter(|(_, ws, ..)| *ws != game_ws);
-            let (on, desktop) = launcher_destination(
-                &output,
-                launcher.as_ref().map(|(_, ws, on, _)| (on, *ws)),
-                shell.game_mode.home_workspace.filter(|ws| *ws != game_ws),
-            );
+            let (on, desktop) =
+                launcher_destination(&output, launcher.as_ref().map(|(_, ws, on, _)| (on, *ws)));
             let target = desktop
                 .and_then(|ws| shell.workspaces().idx_for_handle(&on, &ws))
                 .or_else(|| {
-                    (shell.workspaces().spaces_for_output(&on)).position(|ws| ws.handle != game_ws)
+                    let mut state = self.common.workspace_state.update();
+                    shell.desktop_beside_games(&on, &mut state)
                 });
             let Some(idx) = target else {
                 return;
@@ -3740,9 +3966,71 @@ impl State {
         let (id, Some(ws)) = (shell.game_mode.session_id, shell.game_mode.workspace) else {
             return;
         };
-        if shell.game_mode.active && shell.show_game_after_realm_switch(id, &ws) {
+        if shell.game_mode.active && shell.show_after_realm_switch(AwaitedGame::Session(id), &ws) {
             info!(target: GAMING_TARGET, id, "game shown once its workspace is on screen");
         }
+    }
+
+    /// Bring the game registered with `process` to the front, in game mode when it fills the
+    /// screen or game mode has not shown it yet. One the person made an ordinary window stays one,
+    /// and comes as with a press in the taskbar. Whether it has a window.
+    pub fn show_game(&mut self, process: u32) -> bool {
+        let (window, session, workspace, shown) = {
+            let shell = self.common.shell.read();
+            let windows = (shell.every_window().map(|(window, _)| window))
+                .filter(|window| registered_game_pid(window) == Some(process))
+                .filter(|window| !window.has_parent());
+            let Some(window) = windows.max_by_key(base_candidate_rank) else {
+                debug!(target: GAMING_TARGET, process, "no window of the game to show");
+                return false;
+            };
+            let session = running_game_rows(&shell)
+                .into_iter()
+                .find(|(game, ..)| *game == process)
+                .map_or(0, |(_, _, session, ..)| session);
+            let game = (shell.game_processes.iter()).find(|game| game.pid == process);
+            let shown = game.is_some_and(|game| game.shown.load(Ordering::Relaxed));
+            let workspace = (game.and_then(|game| game.workspace.clone()))
+                .or_else(|| shell.client_workspace(&window));
+            (window, session, workspace, shown)
+        };
+        info!(target: GAMING_TARGET, process, session, "showing the game asked for");
+        if session != 0 {
+            self.with_game_session(
+                |shell, _| shell.game_session_by_id(session),
+                |state| {
+                    state.show_game_mode_workspace();
+                    state.show_game_after_realm_switch();
+                },
+            );
+            return true;
+        }
+        let comes_later = {
+            let mut shell = self.common.shell.write();
+            let desktop = shell.desktop_of(&window);
+            desktop.is_some_and(|desktop| {
+                shell.show_after_realm_switch(AwaitedGame::Process(process), &desktop)
+            })
+        };
+        if comes_later {
+            info!(target: GAMING_TARGET, process, "game shown once its workspace is on screen");
+            return true;
+        }
+        let dh = self.common.display_handle.clone();
+        ToplevelManagementHandler::unminimize(self, &dh, &window);
+        if shown && !window.is_fullscreen(false) {
+            ToplevelManagementHandler::activate(self, &dh, &window, None);
+            return true;
+        }
+        let app_id = app_id_of(&window);
+        self.with_game_session(
+            move |shell, focused| shell.route_game_session(workspace, focused, true, Some(app_id)),
+            move |state| {
+                state.enter_game_mode_by(app_id, Entry::Game(process));
+                state.refresh_game_mode_state();
+            },
+        );
+        true
     }
 
     /// Bring game session `id`'s desktop on screen, now that its workspace is.
@@ -4254,6 +4542,8 @@ fn desktop_is_shared(app_id: u32, windows: impl IntoIterator<Item = u32>) -> boo
 enum Entry {
     /// The controller asked for it.
     Asked,
+    /// This registered process, which just started or is asked for.
+    Game(u32),
     /// The user already switched to its desktop, this one.
     Shown(WorkspaceHandle),
 }
@@ -4276,21 +4566,71 @@ fn shown_desktop_app(shell: &Shell) -> Option<(u32, WorkspaceHandle)> {
         shown
             .get_fullscreen_surfaces()
             .filter(|f| f.surface.alive())
-            .map(|f| app_id_of(&f.surface)),
+            .map(|f| {
+                let other =
+                    (gm.game_surface.as_ref()).is_some_and(|game| are_two_games(game, &f.surface));
+                (app_id_of(&f.surface), other)
+            }),
     )?;
     Some((app_id, shown.handle))
 }
 
 /// Which of a desktop's fullscreen apps game mode should follow to: the first
 /// game, unless it is already the one shown. The launcher's desktop is any desktop.
+/// Each app comes with whether it is another game than the one shown, whatever its id.
 fn followed_app(
     shown_app_id: Option<u32>,
-    fullscreen: impl IntoIterator<Item = u32>,
+    fullscreen: impl IntoIterator<Item = (u32, bool)>,
 ) -> Option<u32> {
     fullscreen
         .into_iter()
-        .find(|&app_id| crate::shell::game_sessions::starts_session(app_id) && app_id != 0)
-        .filter(|&app_id| Some(app_id) != shown_app_id)
+        .find(|&(app_id, _)| crate::shell::game_sessions::starts_session(app_id) && app_id != 0)
+        .filter(|&(app_id, other)| other || Some(app_id) != shown_app_id)
+        .map(|(app_id, _)| app_id)
+}
+
+/// Which registered game with `app_id` is asked for: several can share the id.
+fn wanted_game(shell: &Shell, app_id: u32, entry: Entry) -> Option<u32> {
+    let gm = &shell.game_mode;
+    match entry {
+        Entry::Game(process) => Some(process),
+        Entry::Shown(desktop) => last_used_game(shell, desktop, app_id),
+        Entry::Asked if gm.pending_app_id == Some(app_id) && gm.pending_game.is_some() => {
+            gm.pending_game
+        }
+        // One that has just started goes first. Else the one shown stays: a request for another
+        // names its process.
+        Entry::Asked if gm.active && gm.app_id == Some(app_id) => {
+            let current = gm.game_surface.as_ref().and_then(registered_game_pid);
+            unseen_game(shell, app_id).or(current)
+        }
+        Entry::Asked => None,
+    }
+}
+
+/// Whether the window that game mode showed last is closed.
+fn shown_game_lost_its_window(shell: &Shell) -> bool {
+    shell
+        .game_mode
+        .game_surface
+        .as_ref()
+        .is_some_and(|surface| {
+            !surface.alive()
+                || !(shell.is_surface_mapped(surface) || parked_in_realm(shell, surface))
+        })
+}
+
+/// The game with `app_id` started last that has a window and that game mode has not shown.
+fn unseen_game(shell: &Shell, app_id: u32) -> Option<u32> {
+    (shell.game_processes.iter().rev())
+        .filter(|process| process.app_id == app_id && !process.shown.load(Ordering::Relaxed))
+        .map(|process| process.pid)
+        .find(|&pid| {
+            find_game_surface_where(shell, app_id, |surface| {
+                registered_game_pid(surface) == Some(pid)
+            })
+            .is_some()
+        })
 }
 
 /// The registered process of the game with `app_id` the person was in last on `desktop`.
@@ -4425,7 +4765,7 @@ pub fn is_game_child(base: &CosmicSurface, app_id: u32, surface: &CosmicSurface)
     }
     let base_pid = base.pid();
     let base_window = base.x11_key();
-    app_id_of(surface) == app_id
+    (app_id_of(surface) == app_id && !are_two_games(base, surface))
         || (base_pid.is_some() && surface.pid() == base_pid)
         || (base_window.is_some() && surface.transient_for() == base_window)
 }
@@ -4582,6 +4922,7 @@ mod tests {
                 pid,
                 pidfd: Arc::new(rustix::process::pidfd_open(process, flags).unwrap()),
                 workspace: None,
+                shown: AtomicBool::default(),
             })
         };
         let found = |processes: &[_], pid| nearest_registered(processes, pid).map(|p| p.pid);
@@ -5078,24 +5419,32 @@ mod tests {
 
     #[test]
     fn game_mode_follows_to_another_app_s_desktop_only() {
+        let follows = |shown, desktop: &[u32]| {
+            followed_app(Some(shown), desktop.iter().map(|&app_id| (app_id, false)))
+        };
         assert_eq!(
-            followed_app(Some(105_600), [LAUNCHER_APP_ID]),
+            follows(105_600, &[LAUNCHER_APP_ID]),
             None,
             "the launcher's, from a game"
         );
         assert_eq!(
-            followed_app(Some(LAUNCHER_APP_ID), [105_600]),
+            follows(LAUNCHER_APP_ID, &[105_600]),
             Some(105_600),
             "a game's, from the launcher"
         );
         assert_eq!(
-            followed_app(Some(105_600), [0, LAUNCHER_APP_ID, 2_000]),
+            follows(105_600, &[0, LAUNCHER_APP_ID, 2_000]),
             Some(2_000),
             "past an untagged window and the launcher"
         );
-        assert_eq!(followed_app(Some(105_600), [105_600]), None, "the same app");
-        assert_eq!(followed_app(Some(105_600), [0]), None, "a desktop app's");
-        assert_eq!(followed_app(Some(105_600), []), None, "an empty desktop");
+        assert_eq!(follows(105_600, &[105_600]), None, "the same app");
+        assert_eq!(follows(105_600, &[0]), None, "a desktop app's");
+        assert_eq!(follows(105_600, &[]), None, "an empty desktop");
+        assert_eq!(
+            followed_app(Some(2), [(0, false), (2, true)]),
+            Some(2),
+            "another game with the same id"
+        );
     }
 
     #[test]
@@ -5243,6 +5592,46 @@ mod tests {
         assert_eq!(last_game(None, 900, runs), 0, "it ended");
     }
 
+    #[test]
+    fn a_game_with_several_windows_is_listed_once() {
+        let window = |process, session, output: &str, shown| -> RunningGameRow {
+            (process, 2, session, "atlas".into(), output.into(), shown)
+        };
+        let rows = one_row_a_game(
+            [
+                window(800, 0, "eDP-1", false),
+                window(700, 0, "eDP-1", false),
+                window(700, 3, "DP-1", false),
+                window(700, 0, "eDP-1", true),
+            ]
+            .into_iter(),
+        );
+        // Where game mode is on it, and on screen through any window of its.
+        let expected = [window(700, 3, "DP-1", true), window(800, 0, "eDP-1", false)];
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn only_a_tap_can_be_unheard_and_only_once() {
+        let mut key = LauncherKey::default();
+        assert!(!key.unheard(), "never tapped");
+        key.update(true);
+        assert!(!key.unheard(), "still down");
+        key.update(false);
+        assert!(key.unheard());
+        assert!(!key.unheard(), "said twice");
+
+        key.update(true);
+        key.chord();
+        key.update(false);
+        assert!(!key.unheard(), "a chord");
+
+        key.update(true);
+        key.update(false);
+        key.tapped = Instant::now().checked_sub(UNHEARD);
+        assert!(!key.unheard(), "too late to open anything");
+    }
+
     /// Address the test server directly so it cannot replace a live compositor's bus name.
     #[test]
     fn interface_over_bus() {
@@ -5318,6 +5707,8 @@ mod tests {
                 "FocusChanged",
                 "CapabilitiesChanged",
                 "<property name=\"Launchers\" type=\"a(ssb)\"",
+                "<property name=\"RunningGames\" type=\"a(uuussb)\"",
+                "ShowGame",
             ] {
                 assert!(xml.contains(member), "interface missing `{member}`:\n{xml}");
             }

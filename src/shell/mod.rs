@@ -576,6 +576,9 @@ pub struct GameMode {
     /// yet; resolved by `try_resolve_pending_game_mode` (the refresh tick and the
     /// `STEAM_GAME` property hook) once a matching window appears.
     pub pending_app_id: Option<u32>,
+    /// The process of the game entry was requested for, where that is known: another game can
+    /// have the same app id.
+    pub pending_game: Option<u32>,
     /// Since when the game's window has been gone, waiting for a replacement.
     pub missing_since: Option<Instant>,
     /// When the game still waiting for its first window was first asked for.
@@ -739,8 +742,7 @@ pub struct Shell {
     pub pending_layers: Vec<PendingLayer>,
     pub pending_activations: HashMap<ActivationKey, ActivationContext>,
     pub realm_activation: RealmActivation<WlSurface>,
-    /// A game session a person asked to see before the switch to its workspace landed.
-    pub game_realm_activation: RealmActivation<u32>,
+    pub game_realm_activation: RealmActivation<AwaitedGame>,
     pub override_redirect_windows: Vec<X11Surface>,
     pub pip: pip::PictureInPicture,
     /// The stream outputs whose stream clients claimed a game's windows.
@@ -2558,8 +2560,16 @@ impl WorkspaceSet {
 #[derive(Debug, Default)]
 pub struct RealmArrival {
     pub window: Option<WlSurface>,
-    /// A game session whose desktop comes on screen.
-    pub game_session: Option<u32>,
+    pub game: Option<AwaitedGame>,
+}
+
+/// A game asked for before the switch to its workspace landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AwaitedGame {
+    /// The game session whose desktop comes on screen.
+    Session(u32),
+    /// The registered process of a game no session is on.
+    Process(u32),
 }
 
 /// The realm holding desktop `ws` when it is not the one on screen. A bound stream output's
@@ -3999,6 +4009,13 @@ impl Shell {
         self.realms.values().flat_map(|realm| realm.spaces())
     }
 
+    /// Every window with its output, those of workspaces off screen included.
+    pub fn every_window(&self) -> impl Iterator<Item = (CosmicSurface, &Output)> {
+        (self.realms.values().flat_map(|realm| &realm.sets)).flat_map(|(output, set)| {
+            close_asks::windows_of(set).map(move |(window, _)| (window, output))
+        })
+    }
+
     pub fn workspaces(&self) -> &Workspaces {
         self.realms
             .get(&self.active_realm)
@@ -4588,17 +4605,17 @@ impl Shell {
         tracing::info!(from = previous, to = id, "realm switched");
         RealmArrival {
             window: self.realm_activation.switched(id),
-            game_session: self.game_realm_activation.switched(id),
+            game: self.game_realm_activation.switched(id),
         }
     }
 
-    /// Show game session `id` on desktop `ws` once its realm comes on screen, when it is off
-    /// screen now. False when there is nothing to wait for.
-    pub fn show_game_after_realm_switch(&mut self, id: u32, ws: &WorkspaceHandle) -> bool {
+    /// Show `game` on desktop `ws` once its realm comes on screen, when it is off screen now.
+    /// False when there is nothing to wait for.
+    pub fn show_after_realm_switch(&mut self, game: AwaitedGame, ws: &WorkspaceHandle) -> bool {
         let Some(realm) = realm_waited_for(&self.realms, &self.active_realm, ws) else {
             return false;
         };
-        self.game_realm_activation.ask(id, realm);
+        self.game_realm_activation.ask(game, realm);
         true
     }
 
@@ -11406,7 +11423,9 @@ impl Shell {
                 workspace_state.add_workspace_state(&workspace_handle, WState::Urgent);
             }
 
-            return on_screen.then_some(KeyboardFocusTarget::Fullscreen(window));
+            // One that game mode does not draw takes no keyboard either.
+            return (on_screen && !self.game_mode_hides(&window))
+                .then_some(KeyboardFocusTarget::Fullscreen(window));
         }
 
         let maybe_focused = workspace.focus_stack.get(&seat).iter().next().cloned();
@@ -15369,8 +15388,8 @@ fn launcher_place(
 
 /// Which of its screen's `desktops`, each with whether it is empty, comes after a game that
 /// ended: none when the screen no longer showed the game, else the one the game was started
-/// from, the one the person last came to it from, or the first. Another screen's desktop is
-/// never picked, so that screen stays as it is.
+/// from, the one the person last came to it from, the first with windows, or the first. Another
+/// screen's desktop is never picked, so that screen stays as it is.
 pub fn desktop_after_game(
     game_shown: bool,
     desktops: &[(WorkspaceHandle, bool)],
@@ -15389,7 +15408,8 @@ pub fn desktop_after_game(
                 .position(|(desktop, empty)| desktop == wanted && (empty_too || !empty))
         })
     };
-    Some(find(false).or_else(|| find(true)).unwrap_or(0))
+    let with_windows = || desktops.iter().position(|(_, empty)| !empty);
+    Some((find(false).or_else(|| find(true)).or_else(with_windows)).unwrap_or(0))
 }
 
 #[cfg(test)]
