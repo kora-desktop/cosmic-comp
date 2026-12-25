@@ -10,7 +10,7 @@
 //! devices only on L, when it already has the keyboard, then prints `late clipboard MIME` and
 //! `late primary MIME` as they are offered.
 //!
-//! `focus-check overlay [unmap|hide|flash|fold]`: a clear overlay-layer surface on every output that takes
+//! `focus-check overlay [unmap|hide|flash|fold|keep]`: a clear overlay-layer surface on every output that takes
 //! the keyboard, as a capture overlay does; prints the same keyboard lines plus `keyboard on N`
 //! (the surface that got it). On Esc it takes its surfaces down one at a time, the one with
 //! the keyboard first, and prints `exit`. With `unmap` it attaches no buffer instead, and with
@@ -18,7 +18,9 @@
 //! prints `unmapped` or `hidden` and stays connected. With `flash` it copies a picture, stays on
 //! screen without the keyboard as a screenshot's flash does, and prints `flashing`,
 //! and leaves a second later. With `fold` it takes the keyboard on demand only, then stays up
-//! without it and prints `folded`.
+//! without it and prints `folded`. With `keep` it lets the pointer through but keeps the keyboard,
+//! as a capture overlay does until its picture is copied, prints `keeping`, and leaves three
+//! seconds later.
 //!
 //! `focus-check popup`: a bar at the bottom of the output that never takes the keyboard, as
 //! the panel is, printing `bar up` once drawn. A click on it opens a popup that grabs the
@@ -39,8 +41,8 @@ use wayland_client::{
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
-        wl_data_offer, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat,
-        wl_shm, wl_shm_pool, wl_surface,
+        wl_data_offer, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry,
+        wl_seat, wl_shm, wl_shm_pool, wl_surface,
     },
 };
 use wayland_protocols::wp::primary_selection::zv1::client::{
@@ -78,6 +80,26 @@ use visibility::{
     zcosmic_layer_surface_visibility_v1 as visibility_controller,
 };
 
+/// How a surface leaves itself out of captures, from the compositor's own XML.
+#[allow(non_upper_case_globals, non_camel_case_types, dead_code, clippy::all)]
+mod exclusion {
+    use wayland_client::{self, protocol::*};
+
+    pub mod __interfaces {
+        use wayland_client::{backend as wayland_backend, protocol::__interfaces::*};
+        wayland_scanner::generate_interfaces!(
+            "../../resources/protocols/kora-capture-exclusion.xml"
+        );
+    }
+    use self::__interfaces::*;
+
+    wayland_scanner::generate_client_code!("../../resources/protocols/kora-capture-exclusion.xml");
+}
+use exclusion::{
+    kora_capture_exclusion_manager_v1::KoraCaptureExclusionManagerV1,
+    kora_surface_capture_exclusion_v1::KoraSurfaceCaptureExclusionV1,
+};
+
 const WINDOW: [u8; 4] = [0x20, 0x50, 0xe0, 0xff];
 const CLEAR: [u8; 4] = [0, 0, 0, 0];
 const BAR: [u8; 4] = [0x30, 0x30, 0x34, 0xff];
@@ -107,6 +129,8 @@ enum Close {
     Flash,
     /// It took the keyboard on demand, and stays up without it.
     Fold,
+    /// It lets the pointer through and keeps the keyboard for a while.
+    Keep,
 }
 
 /// The bar's popup: its surface and roles, destroyed together on Esc.
@@ -273,11 +297,12 @@ fn main() {
         ["overlay", "hide"] => show(Mode::Overlay(Close::Hide)),
         ["overlay", "flash"] => show(Mode::Overlay(Close::Flash)),
         ["overlay", "fold"] => show(Mode::Overlay(Close::Fold)),
+        ["overlay", "keep"] => show(Mode::Overlay(Close::Keep)),
         ["popup"] => show(Mode::Bar),
         ["diff", a, b, width] => diff(a, b, width),
         _ => {
             eprintln!(
-                "usage: focus-check window [late] | overlay [unmap|hide|flash|fold] | popup | diff A B WIDTH"
+                "usage: focus-check window [late] | overlay [unmap|hide|flash|fold|keep] | popup | diff A B WIDTH"
             );
             exit(2);
         }
@@ -313,6 +338,12 @@ fn show(mode: Mode) {
             });
             for output in &outputs {
                 let surface = compositor.create_surface(&qh, ());
+                if close == Close::Keep {
+                    let manager: KoraCaptureExclusionManagerV1 =
+                        globals.bind(&qh, 1..=1, ()).expect("capture exclusion");
+                    let exclusion = manager.get_surface_exclusion(&surface, &qh, ());
+                    exclusion.set_excluded(1);
+                }
                 let layer = layer_shell.get_layer_surface(
                     &surface,
                     Some(output),
@@ -477,6 +508,11 @@ fn show(mode: Mode) {
                     .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
                 surface.commit();
             }
+            Close::Keep => {
+                let nothing = app.compositor.create_region(&app.qh, ());
+                surface.set_input_region(Some(&nothing));
+                surface.commit();
+            }
         }
         conn.roundtrip().expect("roundtrip");
     }
@@ -488,12 +524,17 @@ fn show(mode: Mode) {
         Close::Unmap => "unmapped",
         Close::Flash => "flashing",
         Close::Fold => "folded",
+        Close::Keep => "keeping",
         _ => "hidden",
     });
-    if close == Close::Flash {
+    if let Some(stays) = match close {
+        Close::Flash => Some(std::time::Duration::from_secs(1)),
+        Close::Keep => Some(std::time::Duration::from_secs(3)),
+        _ => None,
+    } {
         // Answering the compositor's own read of the picture meanwhile.
-        let copied = std::time::Instant::now();
-        while copied.elapsed() < std::time::Duration::from_secs(1) {
+        let since = std::time::Instant::now();
+        while since.elapsed() < stays {
             queue.roundtrip(&mut app).expect("roundtrip");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -942,6 +983,9 @@ impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, ()> for App {
 }
 
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
+delegate_noop!(App: ignore wl_region::WlRegion);
+delegate_noop!(App: ignore KoraCaptureExclusionManagerV1);
+delegate_noop!(App: ignore KoraSurfaceCaptureExclusionV1);
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);

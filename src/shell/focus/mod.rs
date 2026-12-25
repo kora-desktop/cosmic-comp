@@ -254,6 +254,8 @@ impl Shell {
     /// Set the keyboard focus to the given target
     /// Note: `update_cursor` is used to determine whether to update the pointer location if cursor_follows_focus is enabled
     /// if the focus change was due to a pointer event, this should be set to false
+    /// The person's own input comes with its `serial`. Without one, as for a window that opens or
+    /// asks to come forward, an open menu or prompt keeps the keyboard.
     #[profiling::function]
     pub fn set_focus(
         state: &mut State,
@@ -276,15 +278,17 @@ impl Shell {
             .and_then(|target| state.common.shell.read().modal_child_of(target))
             .map(KeyboardFocusTarget::Element);
         let target = modal.as_ref().or(target);
-        if let Some(target) = target.and_then(FocusTarget::of) {
+        if let Some(window) = target.and_then(FocusTarget::of) {
             let mut shell = state.common.shell.write();
             let output = seat.focused_or_active_output();
-            if shell.menu_or_prompt_open(&output) {
-                shell.focus_next(target, seat);
+            if serial.is_none() && shell.menu_or_prompt_open(&output) {
+                shell.focus_next(window, seat);
+                drop(shell);
+                state.capture_keeps_focus(seat, target);
                 return;
             }
-            shell.end_aside_for(&target.clone().into(), &output);
-            shell.append_focus_stack(target, seat);
+            shell.end_aside_for(&window.clone().into(), &output);
+            shell.append_focus_stack(window, seat);
             drop(shell);
         }
 
