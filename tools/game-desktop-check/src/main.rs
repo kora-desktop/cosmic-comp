@@ -3,10 +3,12 @@
 //! and then runs CMD, whose window counts as the game's own because the launcher started it. As a
 //! launcher that pauses games does, it asks for the game again each time its desktop is shown, and
 //! when the game opens a window while game mode does not say it shows the game. The game opens one
-//! once a file `$XDG_RUNTIME_DIR/game-window` is there. Prints game mode's `state ACTIVE APP_ID`.
+//! once a file `$XDG_RUNTIME_DIR/game-window` is there, violet and full screen from the start if
+//! `game-window-fills` is there too. Prints game mode's `state ACTIVE APP_ID`.
 //! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`. A game named
 //! `violet` has that colour, and one named `small` opens a small window that it does not fill the
-//! screen with itself. It opens no window while a file `$XDG_RUNTIME_DIR/hold-NAME` is there.
+//! screen with itself, and a violet one later. It opens no window while a file
+//! `$XDG_RUNTIME_DIR/hold-NAME` is there.
 //! With a file `$XDG_RUNTIME_DIR/register-late` it fills the screen before game mode knows of it.
 //! Without CMD a Wayland game prints `keyboard enter|leave`. Once a file `$XDG_RUNTIME_DIR/leave-NAME`
 //! is there it leaves full screen.
@@ -457,6 +459,20 @@ fn wants_to_leave(name: &str) -> bool {
     std::fs::remove_file(runtime_file(&format!("leave-{name}"))).is_ok()
 }
 
+/// Whether that window fills the screen from the start.
+fn window_fills() -> bool {
+    std::fs::remove_file(runtime_file("game-window-fills")).is_ok()
+}
+
+/// The colour of the window that the game `name` opens later.
+fn later_colour(name: &str, fills: bool) -> [u8; 3] {
+    if fills || small(name).is_some() {
+        VIOLET
+    } else {
+        RED
+    }
+}
+
 fn opened() {
     File::create(runtime_file("game-window-open")).expect("window file");
     say("game window");
@@ -559,7 +575,23 @@ fn x11_game((app_id, name): (u32, &str)) {
             conn.flush().expect("flush");
         }
     }
-    let second = window(RED, 640, 400, &class("-tool"));
+    let fills = window_fills();
+    let (w, h) = if fills {
+        (screen.width_in_pixels, screen.height_in_pixels)
+    } else {
+        (640, 400)
+    };
+    let second = window(later_colour(name, fills), w, h, &class("-tool"));
+    if fills {
+        conn.change_property32(
+            PropMode::REPLACE,
+            second,
+            state,
+            AtomEnum::ATOM,
+            &[fullscreen],
+        )
+        .expect("fullscreen");
+    }
     conn.change_property32(
         PropMode::REPLACE,
         second,
@@ -704,7 +736,11 @@ impl Client {
             }
         }
         let tool = format!("{name}-tool");
-        let (surface, _second) = self.toplevel(RED, (640, 400), &tool, None);
+        let fills = window_fills();
+        let (surface, second) = self.toplevel(later_colour(name, fills), (640, 400), &tool, None);
+        if fills {
+            second.set_fullscreen(None);
+        }
         surface.commit();
         self.turn();
         opened();

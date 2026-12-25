@@ -105,9 +105,15 @@ pub fn note_windowed(surface: &CosmicSurface) {
     }
 }
 
-/// Notes that `surface` fills the screen. Whether its game was an ordinary window until now.
-pub fn note_filled(surface: &CosmicSurface) -> bool {
-    registered_game(surface).is_some_and(|process| process.windowed.swap(false, Ordering::Relaxed))
+/// Notes that `surface` fills the screen. If its game was an ordinary window until now, game mode
+/// comes back with it.
+pub fn note_filled(surface: &CosmicSurface, loop_handle: &LoopHandle<'static, State>) {
+    let was_windowed = registered_game(surface)
+        .is_some_and(|process| process.windowed.swap(false, Ordering::Relaxed));
+    if was_windowed {
+        let game = surface.clone();
+        loop_handle.insert_idle(move |state| state.game_fills_again(&game));
+    }
 }
 
 /// Whether the game of `surface` was made an ordinary window since game mode last showed it.
@@ -3259,7 +3265,7 @@ impl State {
     }
 
     /// The game of `window`, an ordinary one until now, fills the screen with it again.
-    pub fn game_fills_again(&mut self, window: &CosmicSurface) {
+    fn game_fills_again(&mut self, window: &CosmicSurface) {
         let Some(process) = registered_game_pid(window) else {
             return;
         };
@@ -3281,8 +3287,8 @@ impl State {
         );
     }
 
-    /// Enters game mode with `chosen` if the person filled the screen with that window, else
-    /// with the app's most likely one.
+    /// Enters game mode with `chosen` if the person, or the game after them, filled the screen
+    /// with that window, else with the app's most likely one.
     fn enter_game_mode_with(&mut self, app_id: u32, entry: Entry, chosen: Option<&CosmicSurface>) {
         if !crate::shell::game_sessions::starts_session(app_id) {
             if !matches!(entry, Entry::Shown(_)) {
@@ -3723,27 +3729,30 @@ impl State {
             {
                 return;
             }
-            // The window a person chose, or took out of full screen, gives way to none.
-            let stays = (gm.game_surface.as_ref())
-                .filter(|game| game.alive() && shell.is_surface_mapped(*game))
-                .is_some_and(|game| gm.is_chosen || is_windowed(game));
-            if stays {
+            let shown = (gm.game_surface.as_ref())
+                .filter(|game| game.alive() && shell.is_surface_mapped(*game));
+            // The window a person took out of full screen gives way to none.
+            if shown.is_some_and(is_windowed) {
                 return;
             }
+            // The one they filled the screen with gives way only to one that fills it too: game
+            // mode draws no other.
+            let chosen = shown.filter(|game| gm.is_chosen && !game.is_minimized());
             // Another game with the same app id maps its own window, not this one's.
             let current = gm.game_surface.as_ref().and_then(registered_game_pid);
-            let same_game = |surface: &CosmicSurface| {
+            let may_replace = |surface: &CosmicSurface| {
                 crate::shell::game_sessions::same_game(current, registered_game_pid(surface))
+                    && chosen.is_none_or(|chosen| chosen == surface || surface.is_fullscreen(false))
             };
             gm.app_id.and_then(|app_id| {
-                find_game_surface_where(&shell, app_id, same_game).and_then(|(best, ..)| {
-                    (gm.game_surface.as_ref() != Some(&best)).then_some(app_id)
-                })
+                let (best, ..) = find_game_surface_where(&shell, app_id, may_replace)?;
+                (gm.game_surface.as_ref() != Some(&best))
+                    .then(|| (app_id, chosen.is_some().then_some(best)))
             })
         };
-        if let Some(app_id) = replacement {
+        if let Some((app_id, chosen)) = replacement {
             info!(target: GAMING_TARGET, app_id, "adopting the app's replacement window");
-            self.enter_game_mode(app_id);
+            self.enter_game_mode_with(app_id, Entry::Asked, chosen.as_ref());
             self.refresh_overlay_visible();
         }
     }

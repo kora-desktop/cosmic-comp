@@ -739,9 +739,47 @@ for kind in x11 wayland; do
 		"$hl" key super+F11
 		sleep 2
 		mode_is false false || FAIL "game mode goes on with the other window"
-		[ "$(pixels $red)" -lt 700000 ] || FAIL "the other window fills the screen"
+		[ "$(pixels $violet)" -lt 700000 ] || FAIL "the other window fills the screen"
+		# Put back into full screen, it is the one game mode shows.
+		start activated activate small
+		sleep 0.5
+		"$hl" key super+F11
+		mode_is true true || FAIL "the game does not get game mode back with the screen"
+		sleep 1
+		shows $red 700000 || FAIL "the window that was chosen does not fill the screen"
 		end
 	fi
+
+	# The person made the game a window, and the second time put it back into full screen. The
+	# next window that the game opens fills the screen: it is on screen, with game mode.
+	for back in once twice; do
+		wanted "$kind-out-$back-then-fills" || continue
+		begin "$kind-out-$back-then-fills"
+		start "keyboard enter" window start.app grey
+		start "mode false false" mode
+		mode=$log
+		start "game mode" play "$kind" 2:small
+		saw "$log" "game mapped" || FAIL "the game never started"
+		gamelog=$log
+		mode_is true true || FAIL "the game does not get game mode"
+		"$hl" click 200 200
+		sleep 0.3
+		"$hl" key super+F11
+		sleep 2
+		mode_is false false || FAIL "game mode goes on"
+		if [ "$back" = twice ]; then
+			"$hl" key super+F11
+			mode_is true true || FAIL "the game does not get game mode back with the screen"
+			sleep 1
+		fi
+		runtime=$(cat "$CC_STATE/runtime")
+		touch "$runtime/game-window-fills" "$runtime/game-window"
+		saw "$gamelog" "game window" || FAIL "the game never opened its window"
+		sleep 1
+		shows $violet 700000 || FAIL "the game's next window is not on screen"
+		mode_is true true || FAIL "the game's next window has no game mode"
+		end
+	done
 
 	# With a game behind and none in game mode, one that ends before it has a window brings the other
 	# neither in front nor to game mode.

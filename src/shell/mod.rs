@@ -547,7 +547,8 @@ pub struct GameMode {
     pub baselayer_appids: Vec<u32>,
     /// The game surface we fullscreened, so we can un-fullscreen it on exit.
     pub game_surface: Option<CosmicSurface>,
-    /// Whether the person filled the screen with that window: no larger one takes its place.
+    /// Whether the person filled the screen with that window: only one that fills it too takes
+    /// its place.
     pub is_chosen: bool,
     pub presentation: std::sync::Arc<crate::backend::render::game::GamePresentation>,
     /// Windows that belong WITH the adopted game and are therefore allowed to
@@ -11411,6 +11412,7 @@ impl Shell {
                 (workspace, None)
             };
             workspace.map_fullscreen(&window, &seat, None, None, loop_handle);
+            crate::dbus::game_mode::note_filled(&window, loop_handle);
             if let Some(idx) = own_desktop {
                 if shows_its_fullscreen_desktop(active_handle, workspace_handle) {
                     let _ = self.activate(
@@ -14405,10 +14407,7 @@ impl Shell {
         // Trigger auto-hide for surfaces on the same output.
         self.refresh_auto_hide();
 
-        if crate::dbus::game_mode::note_filled(&window) {
-            let game = window.clone();
-            loop_handle.insert_idle(move |state| state.game_fills_again(&game));
-        }
+        crate::dbus::game_mode::note_filled(&window, loop_handle);
         Some(KeyboardFocusTarget::Fullscreen(window))
     }
 
