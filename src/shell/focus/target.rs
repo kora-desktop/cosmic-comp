@@ -12,7 +12,13 @@ use crate::{
         zoom::ZoomFocusTarget,
     },
     utils::prelude::*,
-    wayland::handlers::{image_copy_capture::SessionHolder, xdg_shell::popup::get_popup_toplevel},
+    wayland::{
+        handlers::{
+            image_copy_capture::{SessionHolder, WindowCapture},
+            xdg_shell::popup::get_popup_toplevel,
+        },
+        protocols::kora_image_capture_size::capture_size_hint,
+    },
 };
 use id_tree::NodeId;
 use smithay::{
@@ -299,11 +305,7 @@ impl PointerFocusTarget {
                     })
                 })
                 .unwrap_or_default();
-            Some(
-                (event.location - geometry_loc + surface_offset)
-                    .to_buffer(1.0, Transform::Normal, &toplevel.geometry().size.to_f64())
-                    .to_i32_round(),
-            )
+            Some(event.location - geometry_loc + surface_offset)
         } else {
             // If cursor is in SSD, instead of a `wl_surface`, it is outside the captured bounds
             None
@@ -319,7 +321,11 @@ impl PointerFocusTarget {
         };
 
         for session in cursor_sessions {
-            session.set_cursor_pos(cursor_pos);
+            let scale = WindowCapture::of(&toplevel, capture_size_hint(&session.source())).scale;
+            session.set_cursor_pos(cursor_pos.map(|pos| {
+                pos.to_buffer(scale, Transform::Normal, &toplevel.geometry().size.to_f64())
+                    .to_i32_round()
+            }));
             session.set_cursor_hotspot(cursor_hotspot);
         }
     }
