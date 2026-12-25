@@ -27,6 +27,8 @@
 //!
 //! `game-desktop-check sticky APP_ID`: keeps the window on every desktop.
 //!
+//! `game-desktop-check unfullscreen APP_ID`: takes the window out of full screen, as the taskbar does.
+//!
 //! `game-desktop-check activate APP_ID`: activates the window as a taskbar does.
 //!
 //! `game-desktop-check switcher APP_ID`: the same from an overlay that holds the keyboard and
@@ -155,6 +157,7 @@ fn main() {
         ["show-desktop"] => show_desktop(),
         ["windowed"] => windowed(),
         ["sticky", app_id] => Client::new().sticky(app_id),
+        ["unfullscreen", app_id] => Client::new().unfullscreen(app_id),
         ["open", app_id] => Client::new().open(app_id),
         ["launcher"] => ask_for_launcher(),
         ["last-game"] => last_game(),
@@ -944,6 +947,17 @@ impl Client {
         manager.set_sticky(&handles[self.position(app_id)]);
         self.turn();
         say("sticky");
+    }
+
+    fn unfullscreen(mut self, app_id: &str) {
+        let manager: zcosmic_toplevel_manager_v1::ZcosmicToplevelManagerV1 = self
+            .globals
+            .bind(&self.qh, 1..=4, ())
+            .expect("toplevel manager");
+        let handles = self.handles();
+        manager.unset_fullscreen(&handles[self.position(app_id)]);
+        self.turn();
+        say("asked to leave full screen");
     }
 
     fn switcher(mut self, app_id: &str) {

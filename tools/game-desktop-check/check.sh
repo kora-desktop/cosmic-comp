@@ -152,6 +152,16 @@ mode_is() {
 }
 # has_keyboard LOG: whether the client with that log has the keyboard, as it last said.
 has_keyboard() { [ "$(grep keyboard "$1" | tail -n1)" = "keyboard enter" ]; }
+# leave_in_overview: "Leave Fullscreen" in the menu of the game, which has the left place in the
+# overview: the windows on either side of it are there since its case began.
+leave_in_overview() {
+	DBUS_SESSION_BUS_ADDRESS=unix:path=$(cat "$CC_STATE/runtime")/bus dbus-send --session \
+		--print-reply --dest=inc.kora.Overview1 /inc/kora/Overview1 inc.kora.Overview1.Toggle >/dev/null
+	sleep 1
+	"$hl" click 320 450 3
+	sleep 0.5
+	"$hl" click 400 470
+}
 # deferred: how often game mode began to wait for a game's window.
 deferred() { grep -c "game mode deferred" "$CC_STATE/comp.log" || true; }
 
@@ -615,6 +625,49 @@ for kind in x11 wayland; do
 		mode_is true true || FAIL "the first game comes without game mode"
 		end
 	fi
+
+	# A person's own way out of full screen ends game mode, and the game stays a window when it is
+	# asked for. One that leaves full screen by itself is put back.
+	for way in keys overview taskbar itself; do
+		wanted "$kind-out-by-$way" || continue
+		begin "$kind-out-by-$way"
+		start "keyboard enter" window start.app grey
+		start "mode false false" mode
+		mode=$log
+		start "on screen: " running-games
+		running=$log
+		start "game mode" play "$kind" 2:first
+		saw "$log" "game mapped" || FAIL "the game never started"
+		game=$(game_process)
+		mode_is true true || FAIL "the game does not get game mode"
+		shows $red 700000 || FAIL "the game does not fill the screen"
+		case $way in
+		# Its dialog has the keyboard by now.
+		keys)
+			"$hl" click 200 200
+			sleep 0.3
+			"$hl" key super+F11
+			;;
+		overview) leave_in_overview ;;
+		taskbar) start "asked to leave full screen" unfullscreen first ;;
+		itself) touch "$(cat "$CC_STATE/runtime")/leave-first" ;;
+		esac
+		sleep 2
+		if [ "$way" = itself ]; then
+			shows $red 700000 || FAIL "the game is not put back"
+			mode_is true true || FAIL "the game loses game mode"
+			end
+			continue
+		fi
+		mode_is false false || FAIL "game mode goes on"
+		on_screen "$game" || FAIL "the game is no longer on screen"
+		start activated activate start.app
+		start "asked to show" show-game "$game"
+		sleep 1
+		mode_is false false || FAIL "the game is in game mode again when it is asked for"
+		on_screen "$game" || FAIL "the game does not come when it is asked for"
+		end
+	done
 
 	# With a game behind and none in game mode, one that ends before it has a window brings the other
 	# neither in front nor to game mode.

@@ -105,6 +105,11 @@ pub fn note_windowed(surface: &CosmicSurface) {
     }
 }
 
+/// Whether the game of `surface` was made an ordinary window since game mode last showed it.
+fn is_windowed(surface: &CosmicSurface) -> bool {
+    registered_game(surface).is_some_and(|process| process.windowed.load(Ordering::Relaxed))
+}
+
 /// The process id of the registered game `surface` belongs to, while it runs.
 pub fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
     let process = registered_game(surface)?;
@@ -2746,8 +2751,9 @@ impl State {
         // (e.g. an exclusive layer-shell surface like the start menu taking focus
         // on another output) can drop its fullscreen out from under us; restore it
         // on its output WITHOUT stealing keyboard focus, so game mode is exclusive
-        // and inviolable but the panel/menu the user opened still works.
-        let restore_fullscreen = {
+        // and inviolable but the panel/menu the user opened still works. A person who takes the
+        // game out of fullscreen wants a window: game mode ends.
+        let left_fullscreen = {
             let shell = self.common.shell.read();
             let gm = &shell.game_mode;
             let alive_surface = gm
@@ -2765,14 +2771,21 @@ impl State {
                     .flatten()
             })
         };
-        if let Some((game, output)) = restore_fullscreen {
-            warn!(target: GAMING_TARGET, "game surface lost fullscreen; restoring");
-            let loop_handle = self.common.event_loop_handle.clone();
-            let mut shell = self.common.shell.write();
-            let _ = shell.fullscreen_request(&game, output, &loop_handle);
-            note_shown(&game);
-            // Fullscreening configures the output's size, so the spoof has to be sent again.
-            shell.game_mode.spoof_requested = None;
+        match left_fullscreen {
+            Some((game, _)) if is_windowed(&game) => {
+                info!(target: GAMING_TARGET, "the game was made a window; game mode ends");
+                self.leave_game_mode(true);
+            }
+            Some((game, output)) => {
+                warn!(target: GAMING_TARGET, "game surface lost fullscreen; restoring");
+                let loop_handle = self.common.event_loop_handle.clone();
+                let mut shell = self.common.shell.write();
+                let _ = shell.fullscreen_request(&game, output, &loop_handle);
+                note_shown(&game);
+                // Fullscreening configures the output's size, so the spoof has to be sent again.
+                shell.game_mode.spoof_requested = None;
+            }
+            None => {}
         }
 
         // Resize requests are separate from the destination used to present the buffer.
@@ -3691,6 +3704,11 @@ impl State {
     /// desktop workspace we entered from. Nothing was minimized, so there is
     /// nothing to restore.
     pub fn exit_game_mode(&mut self) {
+        self.leave_game_mode(false);
+    }
+
+    /// `in_place`: the game is a window already, and the person stays with it where it is.
+    fn leave_game_mode(&mut self, in_place: bool) {
         let loop_handle = self.common.event_loop_handle.clone();
         let mut shell = self.common.shell.write();
         if !shell.game_mode.active {
@@ -3700,8 +3718,9 @@ impl State {
         }
 
         // Read before the game's window leaves its desktop.
-        let game_shown = (shell.game_mode.output.as_ref())
-            .is_some_and(|output| shell.game_session_shown(&shell.game_mode, output));
+        let game_shown = !in_place
+            && (shell.game_mode.output.as_ref())
+                .is_some_and(|output| shell.game_session_shown(&shell.game_mode, output));
 
         // Quick access belongs to the session, so it closes with it.
         for window in &session_quick_access(&shell) {
@@ -3763,7 +3782,7 @@ impl State {
                 "exited game mode: returned to desktop/launcher workspace"
             );
         } else if !game_shown {
-            info!(target: GAMING_TARGET, game_app_id = ?dbg_game_app_id, "exited game mode: its screen already shows another desktop");
+            info!(target: GAMING_TARGET, game_app_id = ?dbg_game_app_id, "exited game mode: its screen stays as it is");
         } else {
             drop(shell);
             warn!(
