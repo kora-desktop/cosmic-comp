@@ -13,6 +13,7 @@ use crate::{
         element::{CosmicMappedKey, CosmicMappedKeyInner},
         focus::target::PointerFocusTarget,
         grabs::{ReleaseMode, ResizeEdge},
+        is_held,
         layout::tiling::NodeDesc,
     },
     state::State,
@@ -1223,6 +1224,9 @@ impl Program for CosmicStackInternal {
                         .map(Cow::into_owned)
                     {
                         loop_handle.insert_idle(move |state| {
+                            if !is_held(&seat, None) {
+                                return;
+                            }
                             let res = state.common.shell.write().move_request(
                                 &surface,
                                 &seat,

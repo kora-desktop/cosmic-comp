@@ -49,7 +49,7 @@ use smithay::{
         },
     },
     input::{
-        Seat,
+        Seat, SeatHandler,
         pointer::{
             CursorImageStatus, CursorImageSurfaceData, Focus, GrabStartData as PointerGrabStartData,
         },
@@ -15089,6 +15089,22 @@ fn workspace_set_idx(
     state.set_workspace_coordinates(handle, &[idx as u32]);
 }
 
+/// Whether a mouse button or a finger still holds what it pressed: the press `serial` names, or
+/// any. A move or resize that begins without one would hang on the pointer until the next click.
+pub fn is_held<D: SeatHandler + 'static>(seat: &Seat<D>, serial: Option<Serial>) -> bool {
+    let (pointer, touch) = (seat.get_pointer(), seat.get_touch());
+    match serial {
+        Some(serial) => {
+            pointer.is_some_and(|pointer| pointer.has_grab(serial))
+                || touch.is_some_and(|touch| touch.has_grab(serial))
+        }
+        None => {
+            pointer.is_some_and(|pointer| pointer.is_grabbed())
+                || touch.is_some_and(|touch| touch.is_grabbed())
+        }
+    }
+}
+
 pub fn check_grab_preconditions(
     seat: &Seat<State>,
     serial: Option<Serial>,
@@ -15114,10 +15130,7 @@ pub fn check_grab_preconditions(
 
     if let Some(surface) = client_initiated {
         // Check that this surface has a click or touch down grab.
-        if !match serial {
-            Some(serial) => pointer.has_grab(serial) || touch.has_grab(serial),
-            None => pointer.is_grabbed() | touch.is_grabbed(),
-        } {
+        if !is_held(seat, serial) {
             return None;
         }
 

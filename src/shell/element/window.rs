@@ -9,6 +9,7 @@ use crate::{
         element::{CosmicMappedKey, CosmicMappedKeyInner},
         focus::target::PointerFocusTarget,
         grabs::{ReleaseMode, ResizeEdge},
+        is_held,
     },
     state::State,
     utils::{
@@ -2139,6 +2140,9 @@ impl Program for CosmicWindowInternal {
                     && let Some(surface) = self.window.wl_surface().map(Cow::into_owned)
                 {
                     loop_handle.insert_idle(move |state| {
+                        if !is_held(&seat, None) {
+                            return;
+                        }
                         let res = state.common.shell.write().move_request(
                             &surface,
                             &seat,
