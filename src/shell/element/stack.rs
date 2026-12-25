@@ -1030,7 +1030,7 @@ impl CosmicStack {
             let seat = seat.clone();
             if let Some(surface) = window.wl_surface().map(Cow::into_owned) {
                 let _ = data.common.event_loop_handle.insert_idle(move |state| {
-                    let Some(serial) = press::held(&seat, Some(at)) else {
+                    let Some(serial) = press::held(&seat, at) else {
                         return;
                     };
                     window.try_force_undecorated(false);
@@ -1227,7 +1227,7 @@ impl Program for CosmicStackInternal {
                         .map(Cow::into_owned)
                     {
                         loop_handle.insert_idle(move |state| {
-                            let Some(serial) = press::held(&seat, Some(serial)) else {
+                            let Some(serial) = press::held(&seat, serial) else {
                                 return;
                             };
                             let res = state.common.shell.write().move_request(
@@ -1954,7 +1954,7 @@ impl PointerTarget<State> for CosmicStack {
                     return;
                 };
                 self.0.loop_handle().insert_idle(move |state| {
-                    if press::held(&seat, Some(serial)) != Some(serial) {
+                    if press::held(&seat, serial) != Some(serial) {
                         return;
                     }
                     let res = state.common.shell.write().resize_request(

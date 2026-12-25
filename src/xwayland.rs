@@ -1552,7 +1552,7 @@ impl XwmHandler for State {
         if let Some(wl_surface) = window.wl_surface() {
             let mut shell = self.common.shell.write();
             let seat = shell.seats.last_active().clone();
-            let Some(serial) = press::held(&seat, None) else {
+            let Some(serial) = press::held_on(&seat, &wl_surface) else {
                 return;
             };
             if let Some((grab, focus)) = shell.resize_request(
@@ -1579,7 +1579,7 @@ impl XwmHandler for State {
         if let Some(wl_surface) = window.wl_surface() {
             let mut shell = self.common.shell.write();
             let seat = shell.seats.last_active().clone();
-            let Some(serial) = press::held(&seat, None) else {
+            let Some(serial) = press::held_on(&seat, &wl_surface) else {
                 return;
             };
             if let Some((grab, focus)) = shell.move_request(

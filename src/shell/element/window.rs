@@ -2140,7 +2140,7 @@ impl Program for CosmicWindowInternal {
                     && let Some(surface) = self.window.wl_surface().map(Cow::into_owned)
                 {
                     loop_handle.insert_idle(move |state| {
-                        let Some(serial) = press::held(&seat, Some(serial)) else {
+                        let Some(serial) = press::held(&seat, serial) else {
                             return;
                         };
                         let res = state.common.shell.write().move_request(
@@ -2836,7 +2836,7 @@ impl PointerTarget<State> for CosmicWindow {
                     return;
                 }
                 self.0.loop_handle().insert_idle(move |state| {
-                    if press::held(&seat, Some(serial)) != Some(serial) {
+                    if press::held(&seat, serial) != Some(serial) {
                         return;
                     }
                     let res = state.common.shell.write().resize_request(

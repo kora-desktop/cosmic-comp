@@ -119,7 +119,10 @@ mod tests {
     use super::*;
     use crate::{
         comp_theme::CompTheme,
-        input::{fingers, press::held},
+        input::{
+            fingers,
+            press::{held, held_on},
+        },
         shell::{CosmicSurface, element::CosmicWindow},
     };
 
@@ -368,6 +371,8 @@ mod tests {
 
         fn pump(&mut self) {
             pump(&mut self.display, &mut self.server, &mut self.apps);
+            // As the shell's refresh does it.
+            self.server.menus.cleanup();
         }
 
         /// Whether a menu holds the keyboard and the pointer.
@@ -395,23 +400,33 @@ mod tests {
         }
 
         fn move_mouse(&mut self) {
+            self.move_mouse_over(None);
+        }
+
+        fn move_mouse_over(&mut self, under: Option<&WlSurface>) {
             let event = MotionEvent {
                 location: (5., 5.).into(),
                 serial: SERIAL_COUNTER.next_serial(),
                 time: InputTime::from_millis(0),
             };
             let pointer = self.seat.get_pointer().unwrap();
-            pointer.motion(&mut self.server, None, &event);
+            let under = under.map(|surface| (surface.clone(), (0., 0.).into()));
+            pointer.motion(&mut self.server, under, &event);
         }
 
         fn finger_down(&mut self, slot: TouchSlot) -> Serial {
+            self.finger_down_on(slot, None)
+        }
+
+        fn finger_down_on(&mut self, slot: TouchSlot, under: Option<&WlSurface>) -> Serial {
             let event = DownEvent {
                 slot,
                 location: (5., 5.).into(),
                 serial: SERIAL_COUNTER.next_serial(),
                 time: InputTime::from_millis(0),
             };
-            fingers::down(&self.seat, &mut self.server, None, &event);
+            let under = under.map(|surface| (surface.clone(), (0., 0.).into()));
+            fingers::down(&self.seat, &mut self.server, under, &event);
             event.serial
         }
 
@@ -495,12 +510,12 @@ mod tests {
             rig.pump();
             assert!(!rig.seat.get_keyboard().unwrap().is_grabbed());
             assert_eq!(rig.apps[0].globals.is_done, !closed_before);
-            assert_eq!(held(&rig.seat, Some(pressed)), Some(pressed));
+            assert_eq!(held(&rig.seat, pressed), Some(pressed));
             rig.move_mouse();
-            assert_eq!(held(&rig.seat, None), Some(pressed));
+            assert_eq!(held(&rig.seat, pressed), Some(pressed));
 
             let released = rig.button(ButtonState::Released);
-            assert_eq!(held(&rig.seat, Some(released)), None);
+            assert_eq!(held(&rig.seat, released), None);
             assert!(!rig.holds());
         }
     }
@@ -512,27 +527,67 @@ mod tests {
         rig.apps[0].close_menu();
         rig.pump();
         assert!(rig.seat.get_pointer().unwrap().is_grabbed());
-        assert_eq!(held(&rig.seat, None), None, "what the menu left behind");
+        let now = SERIAL_COUNTER.next_serial();
+        assert_eq!(held(&rig.seat, now), None, "what the menu left behind");
 
         let (one, two) = (TouchSlot::from(Some(0)), TouchSlot::from(Some(1)));
         let first = rig.finger_down(one);
         let second = rig.finger_down(two);
-        assert_eq!(held(&rig.seat, None), Some(first));
-        assert_eq!(held(&rig.seat, Some(first)), Some(first));
-        assert_eq!(held(&rig.seat, Some(second)), None, "a second finger");
+        let now = SERIAL_COUNTER.next_serial();
+        assert_eq!(held(&rig.seat, first), Some(first));
+        assert_eq!(held(&rig.seat, second), Some(first), "the one beside it");
+        assert_eq!(held(&rig.seat, now), None, "no finger's press");
         rig.finger_up(one);
         assert!(rig.seat.get_touch().unwrap().has_grab(first));
-        assert_eq!(held(&rig.seat, Some(first)), None, "it is up again");
+        for press in [first, second] {
+            assert_eq!(held(&rig.seat, press), None, "the first is up again");
+        }
+
+        // A move takes the screen from both, and ends with the first.
+        let touch = rig.seat.get_touch().unwrap();
+        touch.unset_grab(&mut rig.server);
+        let again = rig.finger_down(one);
+        assert_eq!(held(&rig.seat, again), Some(again), "beside a resting one");
+        assert_eq!(held(&rig.seat, second), None, "older than that press");
+        rig.finger_up(one);
         rig.finger_up(two);
 
         rig.move_mouse();
         let before = SERIAL_COUNTER.next_serial();
         let pressed = rig.button(ButtonState::Pressed);
         let moved = SERIAL_COUNTER.next_serial();
-        assert_eq!(held(&rig.seat, Some(moved)), Some(pressed));
-        assert_eq!(held(&rig.seat, Some(before)), None, "another press");
+        assert_eq!(held(&rig.seat, moved), Some(pressed));
+        assert_eq!(held(&rig.seat, before), None, "another press");
         rig.button(ButtonState::Released);
-        assert_eq!(held(&rig.seat, Some(moved)), None);
+        assert_eq!(held(&rig.seat, moved), None);
+    }
+
+    /// With a finger resting elsewhere, the mouse moved no window whose program names no press.
+    #[test]
+    fn a_program_that_names_no_press_gets_the_one_on_its_window() {
+        let mut rig = Rig::new();
+        rig.apps[0].close_menu();
+        rig.apps[1].surface();
+        rig.pump();
+        rig.move_mouse();
+        let own = rig.server.surfaces.first().unwrap().clone();
+        let other = rig.server.surfaces.last().unwrap().clone();
+        let slot = TouchSlot::from(Some(0));
+
+        for resting in [None, Some(&other)] {
+            let finger = rig.finger_down_on(slot, resting);
+            assert_eq!(held_on(&rig.seat, &own), None);
+            rig.move_mouse_over(Some(&own));
+            let pressed = rig.button(ButtonState::Pressed);
+            assert_eq!(held_on(&rig.seat, &own), Some(pressed));
+            assert_eq!(held_on(&rig.seat, &other), resting.map(|_| finger));
+            rig.button(ButtonState::Released);
+            rig.finger_up(slot);
+        }
+        let finger = rig.finger_down_on(slot, Some(&own));
+        assert_eq!(held_on(&rig.seat, &own), Some(finger));
+        rig.finger_up(slot);
+        assert_eq!(held_on(&rig.seat, &own), None);
     }
 
     /// The title bar's + opened a window over the menu, and the program waited for it for good.

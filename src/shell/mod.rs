@@ -15124,7 +15124,7 @@ pub fn check_grab_preconditions(
 
     if let Some(surface) = client_initiated {
         // The very press that the program names must still hold the window.
-        if serial.is_none() || press::held(seat, serial) != serial {
+        if serial.is_none_or(|serial| press::held(seat, serial) != Some(serial)) {
             return None;
         }
 

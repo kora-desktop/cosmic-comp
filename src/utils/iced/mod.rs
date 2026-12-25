@@ -856,7 +856,7 @@ impl<P: Program + Send + 'static> IcedElement<P> {
         func(&internal.program)
     }
 
-    /// The touch of the finger that holds the element, or held it last.
+    /// The press of the finger that went down on the element last.
     pub fn touch_serial(&self) -> Option<Serial> {
         self.lock().last_touch_serial
     }
@@ -1674,15 +1674,10 @@ impl<P: Program + Send + 'static> TouchTarget<crate::state::State> for IcedEleme
         internal
             .event_queue
             .push(Event::Touch(TouchEvent::FingerPressed { id, position }));
-        // The first finger holds the element, for one that goes down beside it too.
-        internal.touch_map.remove(&id);
-        if internal.touch_map.is_empty() {
-            internal.last_touch_serial = Some(event.serial);
-        }
         internal.touch_map.insert(id, position);
         internal.cursor_pos = Some(event_location);
-        *internal.last_seat.lock().unwrap() =
-            Some((seat.clone(), internal.last_touch_serial.unwrap()));
+        internal.last_touch_serial = Some(event.serial);
+        *internal.last_seat.lock().unwrap() = Some((seat.clone(), event.serial));
         internal.update(UpdateSource::Input);
     }
 
