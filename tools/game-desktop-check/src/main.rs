@@ -5,7 +5,7 @@
 //! when the game opens a window while game mode does not say it shows the game. The game opens one
 //! once a file `$XDG_RUNTIME_DIR/game-window` is there. Prints game mode's `state ACTIVE APP_ID`.
 //! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`. A game named
-//! `violet` has that colour.
+//! `violet` has that colour. It opens no window while a file `$XDG_RUNTIME_DIR/hold-NAME` is there.
 //!
 //! `game-desktop-check window APP_ID [fullscreen|grey|header|game|wide]`: a blue window, red when fullscreen, that prints `keyboard
 //! enter|leave`. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
@@ -15,9 +15,10 @@
 //!
 //! `game-desktop-check windowed`: ends game mode, which makes its game an ordinary window again.
 //!
-//! `game-desktop-check prompt NAME [panel]`: an overlay that holds the keyboard, as a menu or a
+//! `game-desktop-check prompt NAME [panel|leaves]`: an overlay that holds the keyboard, as a menu or a
 //! password prompt does, until a file `$XDG_RUNTIME_DIR/quit-NAME` is there. Prints `keyboard
-//! enter|leave`. As a `panel` it has the keyboard on demand.
+//! enter|leave`. As a `panel` it has the keyboard on demand. One that `leaves` quits once the
+//! keyboard goes elsewhere, as some launchers do.
 //!
 //! `game-desktop-check show-desktop`: sets the windows aside, as the taskbar does.
 //!
@@ -35,7 +36,10 @@
 //! now and with each change.
 //!
 //! `game-desktop-check running-games`: prints `on screen: PROCESS...` for the running games that are
-//! on screen, now and with each change. `game-desktop-check show-game PROCESS` asks for one.
+//! on screen, now and with each change. `game-desktop-check show-game PROCESS` asks for one, and
+//! prints `shown true|false` as answered.
+//!
+//! `game-desktop-check mode`: prints `mode ACTIVE ON_SCREEN` of game mode, now and with each change.
 //!
 //! `game-desktop-check key [nobody]`: hears the launcher key as a launcher does and prints
 //! `launcher key`. With `nobody` it answers that no launcher is there.
@@ -150,6 +154,7 @@ fn main() {
         ["last-game"] => last_game(),
         ["running-games"] => running_games(),
         ["show-game", process] => show_game(process.parse().expect("a process")),
+        ["mode"] => mode(),
         ["asker", how] => asker(how),
         ["key"] => key_hearer(false),
         ["key", "nobody"] => key_hearer(true),
@@ -158,7 +163,7 @@ fn main() {
         ["count", file, colour] => count(file, colour),
         _ => {
             eprintln!(
-                "usage: game-desktop-check play | window | activate | switcher | prompt | show-desktop | sticky | close | open | launcher | last-game | running-games | show-game | windowed | asker | bar | together | count | key"
+                "usage: game-desktop-check play | window | activate | switcher | prompt | show-desktop | sticky | close | open | launcher | last-game | running-games | show-game | mode | windowed | asker | bar | together | count | key"
             );
             exit(2);
         }
@@ -220,10 +225,25 @@ fn running_games() {
 }
 
 fn show_game(process: u32) {
-    game_mode()
+    let answer = game_mode()
         .call_method("ShowGame", &(process,))
         .expect("show the game");
     say("asked to show");
+    let shown: bool = answer.body().deserialize().unwrap_or(false);
+    say(&format!("shown {shown}"));
+}
+
+fn mode() {
+    let proxy = game_mode();
+    let get = |name| proxy.get_property::<bool>(name).unwrap_or(false);
+    let mut last = None;
+    loop {
+        let now = (get("Active"), get("OnScreen"));
+        if last.replace(now) != Some(now) {
+            say(&format!("mode {} {}", now.0, now.1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn ask_for_launcher() {
@@ -252,7 +272,8 @@ fn key_hearer(nobody: bool) {
 }
 
 /// Asked before a game's window closes, as its launcher is: `taken`, `refused` or `silent`, until
-/// the check wants it gone. Opens the launcher's window, a red one, when the check asks for it.
+/// the check wants it gone, or `late`, which is `taken` once a file `asker-answers` is there.
+/// Opens the launcher's window, a red one, when the check asks for it.
 fn asker(how: &str) {
     let proxy = game_mode();
     let requests = proxy
@@ -293,10 +314,14 @@ fn asker(how: &str) {
         last.store(request, Ordering::Relaxed);
         say(&format!("asked about {app_id}"));
         say(&format!("asked about process {process}"));
+        while how == "late" && std::fs::remove_file(runtime_file("asker-answers")).is_err() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         if how != "silent" {
             proxy
-                .call_method("AnswerAppClose", &(request, how == "taken"))
+                .call_method("AnswerAppClose", &(request, how != "refused"))
                 .expect("answer");
+            say("answered");
         }
     }
 }
@@ -390,6 +415,14 @@ fn runtime_file(name: &str) -> String {
     format!("{dir}/{name}")
 }
 
+/// The game loads for as long as the check wants.
+fn load(name: &str) {
+    let hold = runtime_file(&format!("hold-{name}"));
+    while std::fs::exists(&hold).unwrap_or(false) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Whether the check wants another window of the game; `opened` then tells the launcher.
 fn wants_window() -> bool {
     std::fs::remove_file(runtime_file("game-window")).is_ok()
@@ -401,6 +434,7 @@ fn opened() {
 }
 
 fn x11_game((app_id, name): (u32, &str)) {
+    load(name);
     let class = |suffix: &str| format!("{name}{suffix}\0{name}{suffix}\0").into_bytes();
     let (conn, screen) = x11rb::connect(None).expect("no X display");
     let screen = &conn.setup().roots[screen];
@@ -524,6 +558,8 @@ struct App {
     token: Option<String>,
     /// Prints what happens to its windows; a game shares its output with the launcher's app.
     talks: bool,
+    /// Quits once the keyboard goes elsewhere.
+    leaves: bool,
     // The pools' files stay open until the compositor has their fds.
     files: Vec<File>,
 }
@@ -553,6 +589,7 @@ impl Client {
             desktops: HashMap::new(),
             token: None,
             talks: false,
+            leaves: false,
             files: Vec::new(),
         };
         Self {
@@ -608,6 +645,7 @@ impl Client {
     }
 
     fn game(mut self, name: &str) {
+        load(name);
         let (surface, game) = self.toplevel(colour_of(name), (1280, 720), name, None);
         game.set_fullscreen(None);
         surface.commit();
@@ -842,12 +880,13 @@ impl Client {
 
     fn prompt(mut self, name: &str, how: &[&str]) {
         self.app.talks = true;
+        self.app.leaves = how.contains(&"leaves");
         let _shown = self.overlay(
             name,
-            if how.is_empty() {
-                KeyboardInteractivity::Exclusive
-            } else {
+            if how.contains(&"panel") {
                 KeyboardInteractivity::OnDemand
+            } else {
+                KeyboardInteractivity::Exclusive
             },
         );
         let quit = runtime_file(&format!("quit-{name}"));
@@ -966,7 +1005,13 @@ on!(wl_registry::WlRegistry, GlobalListContents, |_, _, _, _| {});
 on!(wl_keyboard::WlKeyboard, (), |app, _, event, _| {
     match event {
         wl_keyboard::Event::Enter { .. } if app.talks => say("keyboard enter"),
-        wl_keyboard::Event::Leave { .. } if app.talks => say("keyboard leave"),
+        wl_keyboard::Event::Leave { .. } if app.talks => {
+            say("keyboard leave");
+            if app.leaves {
+                say("quit");
+                exit(0);
+            }
+        }
         _ => {}
     }
 });

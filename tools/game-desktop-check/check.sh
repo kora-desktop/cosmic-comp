@@ -142,6 +142,19 @@ on_screen() {
 	return 1
 }
 
+# mode_is ACTIVE ON_SCREEN: what game mode says, in the log $mode.
+mode_is() {
+	for _ in $(seq 50); do
+		[ "$(tail -n1 "$mode")" != "mode $1 $2" ] || return 0
+		sleep 0.1
+	done
+	return 1
+}
+# has_keyboard LOG: whether the client with that log has the keyboard, as it last said.
+has_keyboard() { [ "$(grep keyboard "$1" | tail -n1)" = "keyboard enter" ]; }
+# deferred: how often game mode began to wait for a game's window.
+deferred() { grep -c "game mode deferred" "$CC_STATE/comp.log" || true; }
+
 # typed NAME: a panel opens and the person types in it.
 typed() {
 	start "keyboard enter" prompt "$1" panel
@@ -548,6 +561,93 @@ for kind in x11 wayland; do
 		end
 	fi
 
+	# Of two games that each fill a desktop the one in front ends: the other gets game mode back
+	# when it is asked for, with the same id and with another. A third one that ends before it has a
+	# window brings neither in front.
+	for second in 2 3; do
+		wanted "$kind-other-game-$second" || continue
+		begin "$kind-other-game-$second"
+		start "keyboard enter" window start.app grey
+		start "mode false false" mode
+		mode=$log
+		start "game mode" play "$kind" 2:first
+		saw "$log" "game mapped" || FAIL "the first game never started"
+		first=$(game_process)
+		shows $red 700000 || FAIL "the first game does not fill the screen"
+		start "game mode" play "$kind" "$second:violet"
+		saw "$log" "game mapped" || FAIL "the second game never started"
+		ended=$(game_process)
+		shows $violet 700000 || FAIL "the second game does not fill the screen"
+		kill "$ended"
+		mode_is false false || FAIL "game mode goes on without the game it showed"
+		touch "$(cat "$CC_STATE/runtime")/hold-third"
+		start "game process [0-9]*" play "$kind" 2:third
+		sleep 1.5
+		kill "$(game_process)"
+		sleep 2
+		mode_is false false || FAIL "a game that never opened a window starts game mode with another"
+		hidden $red || FAIL "a game that never opened a window brings another in front"
+		start "shown true" show-game "$first"
+		shows $red 700000 || FAIL "the first game does not come when it is asked for"
+		mode_is true true || FAIL "the first game comes without game mode"
+		start "shown false" show-game "$ended"
+		end
+	done
+
+	# The person goes back to a game while another one loads: that one's window waits on a desktop of
+	# its own, and gets game mode when it is asked for.
+	if wanted "$kind-second-game-late"; then
+		begin "$kind-second-game-late"
+		start "keyboard enter" window start.app grey
+		start "on screen: " running-games
+		running=$log
+		start "mode false false" mode
+		mode=$log
+		start "game mode" play "$kind" 2:first
+		saw "$log" "game mapped" || FAIL "the first game never started"
+		first=$(game_process)
+		touch "$(cat "$CC_STATE/runtime")/hold-violet"
+		start "game mode" play "$kind" 2:violet
+		late=$log second=$(game_process)
+		start "asked for the launcher" launcher
+		start "asked to show" show-game "$first"
+		on_screen "$first" || FAIL "the first game does not come back while the second loads"
+		sleep 1
+		rm "$(cat "$CC_STATE/runtime")/hold-violet"
+		saw "$late" "game mapped" || FAIL "the second game never opened its window"
+		sleep 1
+		shows $red 700000 || FAIL "the second game takes the screen from the first"
+		on_screen "$first" || FAIL "a game that nobody sees counts as on screen"
+		"$hl" run "$bin" together first violet >/dev/null
+		sleep 1.5
+		[ "$(tail -n1 "$(latest)")" = no ] || FAIL "the second game's window is on the first one's desktop"
+		start "asked to show" show-game "$second"
+		shows $violet 700000 || FAIL "the second game does not come when it is asked for"
+		on_screen "$second" || FAIL "the second game does not count as on screen"
+		mode_is true true || FAIL "the second game comes without game mode"
+		end
+	fi
+
+	# The window of the game in front closes and its process goes on: another game with that id does
+	# not come instead, and the wait for its next window begins once.
+	if [ "$kind" = x11 ] && wanted x11-window-gone; then
+		begin x11-window-gone RUST_LOG=info
+		start "keyboard enter" window start.app grey
+		start "game mode" play x11 2:first
+		saw "$log" "game mapped" || FAIL "the first game never started"
+		start "asked to close" close dialog
+		start "game mode" play x11 2:violet
+		saw "$log" "game mapped" || FAIL "the second game never started"
+		start "asked to close" close dialog
+		shows $violet 700000 || FAIL "the second game does not fill the screen"
+		before=$(deferred)
+		start "asked to close" close violet
+		for _ in $(seq 20); do "$hl" move $((600 + RANDOM % 80)) 300; done
+		hidden $red || FAIL "the first game comes instead of the second"
+		[ $(($(deferred) - before)) -le 1 ] || FAIL "the wait began $(($(deferred) - before)) times"
+		end
+	fi
+
 	# A small window the game opened later closes directly, the game itself still asks.
 	if wanted "$kind-close-two-windows"; then
 		begin "$kind-close-two-windows"
@@ -800,6 +900,8 @@ if wanted last-game-windows; then
 fi
 
 # Two games in ordinary windows of one desktop are both on screen, though game mode is on neither.
+# The first, which was made one, stays one when it is asked for. The second, which game mode never
+# showed, then fills the screen.
 if wanted show-game-windows; then
 	begin show-game-windows
 	start "on screen: " running-games
@@ -817,9 +919,69 @@ if wanted show-game-windows; then
 	last_is "$first" || FAIL "the first game does not get the keyboard when it is asked for"
 	start "keyboard enter" window other.app fullscreen
 	on_screen "" || FAIL "a game counts as on screen on a desktop nobody sees"
+	start "asked to show" show-game "$first"
+	on_screen "$first" "$second" || FAIL "the desktop of the first game does not come back"
+	last_is "$first" || FAIL "the first game does not get the keyboard when it is asked for"
 	start "asked to show" show-game "$second"
-	on_screen "$first" "$second" || FAIL "the desktop of the second game does not come back"
+	on_screen "$second" || FAIL "the second game does not fill the screen when it is asked for"
 	last_is "$second" || FAIL "the second game does not get the keyboard when it is asked for"
+	end
+fi
+
+# The launcher answers late, and the person is in another window by then: that keeps the keyboard.
+if wanted close-answer-late; then
+	begin close-answer-late
+	start "keyboard enter" window inc.kora.grid fullscreen
+	launcher=$log
+	start "keyboard enter" window other.app
+	other=$log
+	start "keyboard enter" window start.app game
+	start windowed windowed
+	start activated activate start.app
+	start "asker up" asker late
+	start "asked to close" close start.app
+	saw "$(asker_log)" "asked about 77" || FAIL "the launcher is not asked"
+	start activated activate other.app
+	sleep 0.3
+	has_keyboard "$other" || FAIL "the other window does not have the keyboard"
+	touch "$(cat "$CC_STATE/runtime")/asker-answers"
+	saw "$(asker_log)" answered || FAIL "the launcher never answered"
+	sleep 1
+	has_keyboard "$other" || FAIL "the window the person went to lost the keyboard"
+	! has_keyboard "$launcher" || FAIL "the launcher took the keyboard"
+	window_open start.app || FAIL "the game closed though the launcher asks"
+	end
+fi
+
+# A click beside an overlay takes the keyboard from it, as one that quits then has to hear.
+if wanted click-beside-overlay; then
+	begin click-beside-overlay
+	start "keyboard enter" window start.app
+	window=$log
+	start "keyboard enter" prompt overlay leaves
+	"$hl" click 640 520
+	saw "$log" quit || FAIL "the overlay does not hear that the person went to the window"
+	has_keyboard "$window" || FAIL "the window does not have the keyboard after the click"
+	end
+fi
+
+# The arrows of the first resize with the keyboard have their glyphs.
+if wanted first-resize; then
+	data=$CC_STATE/glyphs
+	theme=$data/icons/hicolor
+	mkdir -p "$theme/scalable/actions"
+	for glyph in go-previous go-next go-up go-down; do
+		echo '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><path fill="#ff00ff" d="M0 0h9v9H0z"/></svg>' \
+			>"$theme/scalable/actions/$glyph-symbolic.svg"
+	done
+	printf '%s\n' '[Icon Theme]' Name=Hicolor Directories=scalable/actions '[scalable/actions]' \
+		Size=48 MinSize=8 MaxSize=512 Type=Scalable >"$theme/index.theme"
+	begin first-resize CC_DATA_DIRS="$data"
+	start "keyboard enter" window start.app
+	sleep 2
+	DISPLAY=$(cat "$CC_STATE/display") xdotool keydown Super_L keydown r
+	shows ff00ff 400 || FAIL "the arrows are empty"
+	DISPLAY=$(cat "$CC_STATE/display") xdotool keyup r keyup Super_L
 	end
 fi
 
