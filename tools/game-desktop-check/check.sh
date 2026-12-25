@@ -561,9 +561,8 @@ for kind in x11 wayland; do
 		end
 	fi
 
-	# Of two games that each fill a desktop the one in front ends: the other gets game mode back
-	# when it is asked for, with the same id and with another. A third one that ends before it has a
-	# window brings neither in front.
+	# Of two games that each fill a desktop the one in front ends: the other does not come by itself,
+	# and gets game mode back when it is asked for, with the same id and with another.
 	for second in 2 3; do
 		wanted "$kind-other-game-$second" || continue
 		begin "$kind-other-game-$second"
@@ -580,19 +579,42 @@ for kind in x11 wayland; do
 		shows $violet 700000 || FAIL "the second game does not fill the screen"
 		kill "$ended"
 		mode_is false false || FAIL "game mode goes on without the game it showed"
+		hidden $red || FAIL "the first game comes though nobody asked for it"
+		start "asked to show" show-game "$first"
+		shows $red 700000 || FAIL "the first game does not come when it is asked for"
+		mode_is true true || FAIL "the first game comes without game mode"
+		saw "$log" "shown true" || FAIL "the answer is not that the first game is shown"
+		start "asked to show" show-game "$ended"
+		saw "$log" "shown false" || FAIL "a game that ended counts as shown"
+		end
+	done
+
+	# With a game behind and none in game mode, one that ends before it has a window brings the other
+	# neither in front nor to game mode.
+	if wanted "$kind-game-fails"; then
+		begin "$kind-game-fails"
+		start "keyboard enter" window start.app grey
+		start "mode false false" mode
+		mode=$log
+		start "game mode" play "$kind" 2:first
+		saw "$log" "game mapped" || FAIL "the first game never started"
+		start "game mode" play "$kind" 2:violet
+		saw "$log" "game mapped" || FAIL "the second game never started"
+		kill "$(game_process)"
+		mode_is false false || FAIL "game mode goes on without the game it showed"
 		touch "$(cat "$CC_STATE/runtime")/hold-third"
 		start "game process [0-9]*" play "$kind" 2:third
 		sleep 1.5
 		kill "$(game_process)"
-		sleep 2
-		mode_is false false || FAIL "a game that never opened a window starts game mode with another"
-		hidden $red || FAIL "a game that never opened a window brings another in front"
-		start "shown true" show-game "$first"
-		shows $red 700000 || FAIL "the first game does not come when it is asked for"
-		mode_is true true || FAIL "the first game comes without game mode"
-		start "shown false" show-game "$ended"
+		# Its launcher only then looks after the process, which is there until it does.
+		saw "$log" "no game mode" || FAIL "game mode starts for a game without a window"
+		sleep 0.5
+		start "keyboard enter" window other.app
+		sleep 1
+		mode_is false false || FAIL "game mode starts with the other game"
+		hidden $red || FAIL "the other game comes in front"
 		end
-	done
+	fi
 
 	# The person goes back to a game while another one loads: that one's window waits on a desktop of
 	# its own, and gets game mode when it is asked for.
@@ -980,7 +1002,8 @@ if wanted first-resize; then
 	start "keyboard enter" window start.app
 	sleep 2
 	DISPLAY=$(cat "$CC_STATE/display") xdotool keydown Super_L keydown r
-	shows ff00ff 400 || FAIL "the arrows are empty"
+	# The glyphs are drawn in the badge's own white, which the badge between them has too.
+	shows ffffff 1500 || FAIL "the arrows are empty"
 	DISPLAY=$(cat "$CC_STATE/display") xdotool keyup r keyup Super_L
 	end
 fi

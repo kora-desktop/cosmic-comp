@@ -189,7 +189,9 @@ for offered in "late clipboard image/png" "late primary text/plain"; do
 		{ echo "FAIL: no '$offered' for devices bound after the keyboard came" >&2; fail=1; }
 done
 
-# An overlay that keeps the keys until its picture is copied, and a window that opens meanwhile.
+# An overlay that keeps the keys until its picture is copied, and a window that opens meanwhile, on
+# the second output: its desktop is empty, so the window comes to the front by itself.
+"$hl" move $((half + half / 2)) $((height / 2))
 "$hl" run "$bin" overlay keep >/dev/null
 sleep 0.2
 keep=$(latest)
