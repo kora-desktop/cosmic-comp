@@ -11,6 +11,10 @@
 //!
 //! A capture of the whole screen has no overlay. There the keys are kept from the first paste on,
 //! until something is copied; typing before it goes on as usual.
+//!
+//! A shortcut that opens a shell surface which takes the keyboard is the other way round: what is
+//! typed in the app under it before that surface has the keyboard is meant for the surface. Any
+//! other surface that gets the keyboard meanwhile hears its own keys at once, and no other.
 
 use std::time::{Duration, Instant};
 
@@ -18,6 +22,7 @@ use calloop::{
     RegistrationToken,
     timer::{TimeoutAction, Timer},
 };
+use cosmic_settings_config::shortcuts::action::System;
 use smithay::{
     backend::input::{
         ButtonState, InputBackend, InputEvent, InputTime, KeyState, PointerButtonEvent,
@@ -34,14 +39,16 @@ use smithay::{
         compositor::{RectangleKind, RegionAttributes, SurfaceAttributes, with_states},
         input_method::InputMethodSeat,
         seat::WaylandFocus,
+        shell::wlr_layer::KeyboardInteractivity,
     },
 };
 use tracing::{debug, info, warn};
 
 use super::capture_hold::is_capture_layer;
 use crate::{
+    dbus::game_mode::is_game_window,
     shell::{SeatExt, focus::target::KeyboardFocusTarget},
-    state::{Common, State},
+    state::{ClientState, Common, State},
     wayland::protocols::kora_capture_exclusion::is_excluded,
 };
 
@@ -69,6 +76,9 @@ const INPUT_METHOD: Duration = Duration::from_millis(100);
 
 /// How long a kept paste waits for the compositor's own copy of a picture just copied.
 const SETTLED: Duration = Duration::from_millis(250);
+
+/// The longest keys wait for the surface a shortcut opens. Then they go to the app after all.
+const OPENS: Duration = Duration::from_secs(2);
 
 /// More key events than a person types within `LIMIT`; a program's flood is cut off here.
 const MOST: usize = 512;
@@ -141,6 +151,16 @@ impl<T> Keys<T> {
 
     fn pastes(&self) -> bool {
         self.kept.iter().any(|key| key.pastes)
+    }
+
+    /// The modifiers among the kept keys that are still held.
+    fn modifiers_down(&self) -> Vec<u32> {
+        let changes = |code: &&u32| {
+            let mut presses = self.kept.iter().rev();
+            let press = presses.find(|key| key.code == **code && key.state == KeyState::Pressed);
+            press.is_some_and(|key| key.before != key.after)
+        };
+        self.down.iter().filter(changes).copied().collect()
     }
 
     /// What was pressed after the last shortcut, for the capture it opened.
@@ -261,6 +281,8 @@ impl AwaitedCopy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
+    /// A shortcut is opening the surface that the keys typed in the app meanwhile are for.
+    Opening,
     /// The app has the keyboard, and pasted before the whole screen's picture was copied.
     Copying,
     /// The pick is over: the overlay is about to keep the keys, or goes on as before.
@@ -333,9 +355,12 @@ type Keymap = Box<dyn FnOnce(&mut State) -> bool>;
 pub struct KeyHold {
     seat: Seat<State>,
     to: Option<To>,
-    copies: u64,
+    /// How much had been copied when a capture began: a kept paste is for what it copies.
+    copies: Option<u64>,
     keys: Keys<(Keymap, InputTime)>,
     stage: Stage,
+    /// What the shortcut runs to open the surface. Run once more, it closes that again.
+    opening: Option<String>,
     /// The pick it began with.
     pick: Option<Pick>,
     timer: Option<RegistrationToken>,
@@ -384,6 +409,70 @@ fn overlay(focus: Option<&KeyboardFocusTarget>) -> Option<&LayerSurface> {
     }
 }
 
+/// Whether `system` opens a shell surface that takes the keyboard.
+pub fn opens_for_typing(system: &System) -> bool {
+    matches!(
+        system,
+        System::AppLibrary | System::Launcher | System::Spotlight
+    )
+}
+
+/// Whether `focus` is a shell surface that keeps the keyboard to itself.
+fn holds_keyboard(focus: Option<&KeyboardFocusTarget>) -> bool {
+    let Some(KeyboardFocusTarget::LayerSurface(layer)) = focus else {
+        return false;
+    };
+    layer.cached_state().keyboard_interactivity == KeyboardInteractivity::Exclusive
+}
+
+/// Whether `focus` is the shell surface `command` opens: one of the program it runs, which may
+/// have been running before.
+fn is_opened_by(focus: Option<&KeyboardFocusTarget>, command: &str) -> bool {
+    shell_program(focus).is_some_and(|runs| program(command) == Some(runs.as_str()))
+}
+
+/// The name of the program behind the shell surface `focus`. A sandboxed app has none: it could
+/// take any.
+fn shell_program(focus: Option<&KeyboardFocusTarget>) -> Option<String> {
+    let Some(KeyboardFocusTarget::LayerSurface(layer)) = focus else {
+        return None;
+    };
+    let client = layer.wl_surface().client()?;
+    let client = client.get_data::<ClientState>()?;
+    running(client.pid.filter(|_| client.not_sandboxed())?)
+}
+
+/// The name of the program process `pid` runs.
+fn running(pid: u32) -> Option<String> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    Some(program_name(exe.file_name()?.to_str()?).to_owned())
+}
+
+/// The name a program goes by, from that of its file: an update may have replaced it since it
+/// started, and Nix puts a script of its name before it.
+fn program_name(file: &str) -> &str {
+    let file = file.strip_suffix(" (deleted)").unwrap_or(file);
+    let wrapped = file.strip_prefix('.');
+    let wrapped = wrapped.and_then(|name| name.strip_suffix("-wrapped"));
+    wrapped.unwrap_or(file)
+}
+
+/// The name of the program a shell command runs.
+fn program(command: &str) -> Option<&str> {
+    let mut words = command.split_whitespace();
+    let word = words.find(|word| !word.contains('=') && !matches!(*word, "env" | "exec"))?;
+    word.rsplit('/').next().filter(|name| !name.is_empty())
+}
+
+/// Whether a game has the keyboard.
+fn game_has_keyboard(focus: Option<&KeyboardFocusTarget>) -> bool {
+    match focus {
+        Some(KeyboardFocusTarget::Element(window)) => is_game_window(&window.active_window()),
+        Some(KeyboardFocusTarget::Fullscreen(window)) => is_game_window(window),
+        _ => false,
+    }
+}
+
 /// Whether `layer` keeps the keys for the app under it: it wants no input but the keyboard's.
 pub fn keeps_keys(layer: &LayerSurface) -> bool {
     is_overlay(layer)
@@ -426,6 +515,22 @@ impl State {
     /// The keyboard went to another surface on `seat`.
     pub fn capture_keyboard_moved(&mut self, seat: &Seat<State>) {
         let focus = Self::keyboard_focus(seat);
+        let opening = (self.key_hold.as_ref())
+            .filter(|hold| hold.stage == Stage::Opening && hold.seat == *seat)
+            .and_then(|hold| hold.opening.as_deref());
+        if let Some(command) = opening {
+            if is_opened_by(focus.as_ref(), command) {
+                self.under_capture = None;
+                self.give_keys_to_opened(seat, focus.as_ref().and_then(To::of));
+                return;
+            }
+            if overlay(focus.as_ref()).is_none() {
+                self.under_capture = None;
+                return;
+            }
+            // A capture begins, or a password is asked for: neither gets any of them.
+            self.drop_key_hold();
+        }
         if let Some(layer) = overlay(focus.as_ref()) {
             if keeps_keys(layer) {
                 self.keep_keys_under(layer);
@@ -457,6 +562,22 @@ impl State {
         if hold.stage == Stage::Copying {
             return;
         }
+        self.give_keys_back(seat);
+    }
+
+    /// The surface a shortcut opened has the keyboard: it gets what was typed for it.
+    fn give_keys_to_opened(&mut self, seat: &Seat<State>, to: Option<To>) {
+        if let Some(hold) = self.key_hold.as_mut() {
+            hold.to = to;
+        }
+        self.give_keys_back(seat);
+    }
+
+    /// The surface the keys are for has the keyboard, and gets them next.
+    fn give_keys_back(&mut self, seat: &Seat<State>) {
+        let Some(hold) = self.key_hold.as_mut() else {
+            return;
+        };
         hold.stage = Stage::Returned;
         if hold.keys.kept.is_empty() && hold.keys.refused.is_empty() {
             self.drop_key_hold();
@@ -550,12 +671,52 @@ impl State {
         self.key_hold = Some(KeyHold {
             seat: seat.clone(),
             to: under.to.clone(),
-            copies: under.copies,
+            copies: Some(under.copies),
             keys: Keys::default(),
             stage: Stage::Picked,
+            opening: None,
             pick: None,
             timer: None,
         });
+    }
+
+    /// A shortcut runs `command`, which opens a shell surface: what is typed in the app until
+    /// that has the keyboard is kept for it.
+    pub fn hold_keys_for_opening(&mut self, seat: &Seat<State>, command: &str) {
+        if let Some(hold) = self.key_hold.as_mut() {
+            let opening = (hold.opening.as_mut())
+                .filter(|_| hold.stage == Stage::Opening && hold.seat == *seat);
+            match opening {
+                Some(opening) if opening == command => self.give_kept_keys(),
+                // From one view of it to another: it still opens.
+                Some(opening) => {
+                    command.clone_into(opening);
+                    self.time_key_hold(OPENS);
+                }
+                None => {}
+            }
+            return;
+        }
+        let focus = Self::keyboard_focus(seat);
+        // With the keyboard in it already, the shortcut closes it. A password prompt keeps its keys.
+        if self.is_locked()
+            || holds_keyboard(focus.as_ref())
+            || is_opened_by(focus.as_ref(), command)
+            || game_has_keyboard(focus.as_ref())
+        {
+            return;
+        }
+        self.key_hold = Some(KeyHold {
+            seat: seat.clone(),
+            to: focus.as_ref().and_then(To::of),
+            copies: None,
+            keys: Keys::default(),
+            stage: Stage::Opening,
+            opening: Some(command.to_owned()),
+            pick: None,
+            timer: None,
+        });
+        self.time_key_hold(OPENS);
     }
 
     fn time_key_hold(&mut self, after: Duration) {
@@ -604,7 +765,9 @@ impl State {
                 let given = hold.keys.give(true, true);
                 self.play_keys(&hold.seat, given);
             }
-            Stage::Returned | Stage::Copying | Stage::Settling => self.give_kept_keys(),
+            Stage::Opening | Stage::Returned | Stage::Copying | Stage::Settling => {
+                self.give_kept_keys();
+            }
             Stage::Held => {
                 warn!("a capture overlay kept the keyboard too long: giving it to the app");
                 let seat = hold.seat.clone();
@@ -639,7 +802,10 @@ impl State {
     /// An input method took the keyboard in the app: it gets the kept keys now.
     pub fn give_kept_keys_to_input_method(&mut self) {
         let ready = (self.key_hold.as_ref()).is_some_and(|hold| {
-            hold.stage == Stage::Returned && hold.seat.input_method().keyboard_grabbed()
+            // Its grab in the last app counts until it lets go of that, though it hears nothing.
+            hold.stage == Stage::Returned
+                && hold.seat.input_method().keyboard_grabbed()
+                && (hold.seat.get_keyboard()).is_some_and(|keyboard| keyboard.is_grabbed())
         });
         if ready && !self.settle_key_hold() {
             self.give_kept_keys();
@@ -673,16 +839,22 @@ impl State {
         if let Some(timer) = hold.timer {
             self.common.event_loop_handle.remove(timer);
         }
-        let to = Self::keyboard_focus(&hold.seat).as_ref().and_then(To::of);
-        let copied = self.common.clipboard_state.copies != hold.copies;
+        let focus = Self::keyboard_focus(&hold.seat);
+        let to = focus.as_ref().and_then(To::of);
+        let copies = self.common.clipboard_state.copies;
+        let copied = hold.copies.is_none_or(|before| before != copies);
         let same = to.is_some() && to == hold.to && !self.is_locked();
         let kept = hold.keys.kept.len();
-        let given = hold.keys.give(same, copied);
+        // Nobody hears that release, and it may be a shortcut's.
+        let let_go = (focus.is_none()).then(|| hold.keys.modifiers_down());
+        let mut given = hold.keys.give(same, copied);
+        (given.withheld).retain(|code| !let_go.iter().flatten().any(|key| key == code));
         info!(
             kept,
             given = given.keys.len(),
             copied,
-            "the capture is over: giving the app the keys pressed meanwhile"
+            opening = hold.opening.is_some(),
+            "giving the surface with the keyboard the keys kept for it"
         );
         self.play_keys(&hold.seat, given);
     }
@@ -805,9 +977,10 @@ impl State {
         self.key_hold = Some(KeyHold {
             seat: seat.clone(),
             to: Some(to),
-            copies: awaited.copies,
+            copies: Some(awaited.copies),
             keys: Keys::default(),
             stage: Stage::Copying,
+            opening: None,
             pick: None,
             timer: None,
         });
@@ -821,11 +994,19 @@ impl State {
         let Some(hold) = self.key_hold.as_mut().filter(|hold| hold.seat == *seat) else {
             return false;
         };
-        if hold.to.is_none() {
+        if hold.to.is_none() && hold.stage != Stage::Opening {
             return false;
         }
         if key.state == KeyState::Pressed && !key.forwarded {
             hold.keys.shortcut = Some(hold.keys.kept.len());
+            return false;
+        }
+        // Another window, another tab of a stack or a prompt has the keyboard by now: it is typed
+        // in that.
+        if hold.stage == Stage::Opening
+            && key.state == KeyState::Pressed
+            && Self::keyboard_focus(seat).as_ref().and_then(To::of) != hold.to
+        {
             return false;
         }
         hold.keys.keep(Key {
@@ -1027,6 +1208,72 @@ mod tests {
         let given = keys.give(false, true);
         assert!(given.keys.is_empty());
         assert_eq!(given.withheld, [B], "nor the release of one still held");
+    }
+
+    /// Two seconds are over on an empty desktop with the shortcut's key down again: its release
+    /// still runs the shortcut.
+    #[test]
+    fn a_modifier_still_held_is_let_go_of_as_usual() {
+        const SUPER: u32 = 133;
+        let logo = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        let mut keys = Keys::default();
+        for key in [
+            down(A),
+            key(CTRL, KeyState::Pressed, plain(), ctrl()),
+            key(CTRL, KeyState::Released, ctrl(), plain()),
+            key(SUPER, KeyState::Pressed, plain(), logo),
+        ] {
+            assert!(keys.keep(key));
+        }
+        assert_eq!(keys.modifiers_down(), [SUPER]);
+        assert_eq!(keys.give(false, true).withheld, [A, SUPER]);
+    }
+
+    #[test]
+    fn the_opened_surface_is_known_by_the_program_the_shortcut_runs() {
+        for (command, runs) in [
+            ("menu apps", Some("menu")),
+            ("/usr/bin/menu", Some("menu")),
+            (
+                "exec env LANG=C GDK_SCALE=1 /opt/a/menu --toggle",
+                Some("menu"),
+            ),
+            ("LANG=C", None),
+            ("", None),
+        ] {
+            assert_eq!(program(command), runs, "{command}");
+        }
+        for file in [
+            "menu",
+            "menu (deleted)",
+            ".menu-wrapped",
+            ".menu-wrapped (deleted)",
+        ] {
+            assert_eq!(program_name(file), "menu", "{file}");
+        }
+        assert_eq!(program_name("menu-wrapped"), "menu-wrapped");
+        let own = std::env::current_exe().expect("this program");
+        let own = own.file_name().and_then(|name| name.to_str());
+        assert_eq!(running(std::process::id()).as_deref(), own);
+    }
+
+    #[test]
+    fn only_what_opens_for_typing_holds_the_keys() {
+        for system in [System::AppLibrary, System::Launcher, System::Spotlight] {
+            assert!(opens_for_typing(&system), "{system:?}");
+        }
+        for system in [
+            System::Terminal,
+            System::LockScreen,
+            System::WindowSwitcher,
+            System::WorkspaceOverview,
+            System::VolumeRaise,
+        ] {
+            assert!(!opens_for_typing(&system), "{system:?}");
+        }
     }
 
     /// The picture failed or never came: the typing arrives, the old clipboard is not pasted.

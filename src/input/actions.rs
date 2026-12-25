@@ -1260,6 +1260,9 @@ impl State {
                             self, seat,
                         );
                     let env = selection.then_some(("KORA_FOCUSED_SELECTION", "1"));
+                    if super::key_hold::opens_for_typing(&system) {
+                        self.hold_keys_for_opening(seat, &command);
+                    }
                     self.spawn_command_with_env(command, env);
                 }
             }
