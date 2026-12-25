@@ -562,11 +562,14 @@ for kind in x11 wayland; do
 	fi
 
 	# Of two games that each fill a desktop the one in front ends: the other does not come by itself,
-	# and gets game mode back when it is asked for, with the same id and with another.
-	for second in 2 3; do
+	# and gets game mode back when it is asked for, with the same id and with another. Also with
+	# windows that fill the screen before game mode is asked for, and from an empty desktop.
+	for second in 2 3 2-late 3-late 2-empty; do
 		wanted "$kind-other-game-$second" || continue
 		begin "$kind-other-game-$second"
-		start "keyboard enter" window start.app grey
+		[ "$second" = "${second%-late}" ] || touch "$(cat "$CC_STATE/runtime")/enter-late"
+		[ "$second" != "${second%-empty}" ] || start "keyboard enter" window start.app grey
+		second=${second%-*}
 		start "mode false false" mode
 		mode=$log
 		start "game mode" play "$kind" 2:first

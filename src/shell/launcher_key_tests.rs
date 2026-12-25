@@ -335,6 +335,11 @@ fn with_that_desktop_gone_the_one_the_person_came_from_shows() {
         );
         assert_eq!(desktop_after_game(true, &all, gone, gone), Some(0));
         assert_eq!(desktop_after_game(true, &all, None, None), Some(0));
+        assert_eq!(
+            desktop_after_game(true, &desktops(set, &[0]), gone, None),
+            Some(1),
+            "an empty one shows only when every one is"
+        );
     });
 }
 

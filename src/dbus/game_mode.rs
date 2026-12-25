@@ -3430,7 +3430,13 @@ impl State {
             let mut shell = self.common.shell.write();
 
             let home_workspace = if first_entry {
-                shell.active_space(&output).map(|ws| ws.handle)
+                let shown = shell.active_space(&output).map(|ws| ws.handle);
+                // The launcher's own desktop is where its games go back to.
+                if app_id == LAUNCHER_APP_ID {
+                    shown
+                } else {
+                    shown.map(|shown| shell.desktop_before_game(&game, shown))
+                }
             } else {
                 shell.game_mode.home_workspace
             };
@@ -3683,11 +3689,14 @@ impl State {
             let _ = shell.unfullscreen_request(game, &loop_handle);
         }
 
-        // Exit must never strand anyone on the game's desktop, which goes with the game.
+        // Exit must never strand anyone on the game's desktop, which goes with the game, nor bring
+        // another game on screen.
+        let games = shell.game_desktops();
         let target = game_mode.output.clone().and_then(|output| {
             let desktops: Vec<_> = shell
                 .workspaces()
                 .spaces_for_output(&output)
+                .filter(|desktop| games.iter().all(|(game, _)| *game != desktop.handle))
                 .map(|desktop| (desktop.handle, desktop.is_empty()))
                 .collect();
             let idx = crate::shell::desktop_after_game(
@@ -3696,6 +3705,9 @@ impl State {
                 game_mode.home_workspace,
                 game_mode.came_from,
             )?;
+            let idx = shell
+                .workspaces()
+                .idx_for_handle(&output, &desktops[idx].0)?;
             Some((output, idx))
         });
         if let Some((output, idx)) = target {

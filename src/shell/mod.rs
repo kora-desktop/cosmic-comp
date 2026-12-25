@@ -15386,8 +15386,8 @@ fn launcher_place(
 
 /// Which of its screen's `desktops`, each with whether it is empty, comes after a game that
 /// ended: none when the screen no longer showed the game, else the one the game was started
-/// from, the one the person last came to it from, or the first. Another screen's desktop is
-/// never picked, so that screen stays as it is.
+/// from, the one the person last came to it from, the first with windows, or the first. Another
+/// screen's desktop is never picked, so that screen stays as it is.
 pub fn desktop_after_game(
     game_shown: bool,
     desktops: &[(WorkspaceHandle, bool)],
@@ -15406,7 +15406,8 @@ pub fn desktop_after_game(
                 .position(|(desktop, empty)| desktop == wanted && (empty_too || !empty))
         })
     };
-    Some(find(false).or_else(|| find(true)).unwrap_or(0))
+    let with_windows = || desktops.iter().position(|(_, empty)| !empty);
+    Some((find(false).or_else(|| find(true)).or_else(with_windows)).unwrap_or(0))
 }
 
 #[cfg(test)]

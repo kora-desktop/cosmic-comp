@@ -357,8 +357,10 @@ fn play(kind: &str, name: &str, cmd: &[&str]) {
     say(&format!("game process {}", game.id()));
     let proxy = game_mode();
     register(&proxy, app_id, rustix::process::Pid::from_child(&game));
-    // Give the game's window time to be an ordinary one first, as one that starts slowly is.
-    std::thread::sleep(Duration::from_millis(700));
+    // Give the game's window time to be an ordinary one first, as one that starts slowly is, or to
+    // fill the screen before game mode is asked for.
+    let is_late = std::fs::exists(runtime_file("enter-late")).unwrap_or(false);
+    std::thread::sleep(Duration::from_millis(if is_late { 2500 } else { 700 }));
     proxy
         .call_method("EnterGameMode", &(app_id,))
         .expect("enter game mode");

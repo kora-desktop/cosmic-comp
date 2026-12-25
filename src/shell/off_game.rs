@@ -12,6 +12,9 @@ use crate::dbus::game_mode::{
 /// How far up a chain of dialogs to look, so a loop of parents ends.
 const PARENTS: usize = 8;
 
+/// The same for desktops, each made over the one before.
+const DESKTOPS: usize = 8;
+
 /// Kept on a window the person asked for while game mode hid it: it is an ordinary app, even when
 /// game mode's controller started it.
 struct AskedFor;
@@ -52,7 +55,20 @@ fn ordinary_desktop<H: Copy + PartialEq>(
 }
 
 /// A game's desktop, and those its session came from.
-pub(super) type GameDesktop<H> = (H, [Option<H>; 2]);
+pub type GameDesktop<H> = (H, [Option<H>; 2]);
+
+/// The desktop to go back to from one that is on screen, `shown`. `left_for` names the desktop a
+/// game that has `desktop` to itself was opened from.
+fn desktop_before_games<H: Copy>(shown: H, left_for: impl Fn(H) -> Option<H>) -> H {
+    let mut before = shown;
+    for _ in 0..DESKTOPS {
+        match left_for(before) {
+            Some(left) => before = left,
+            None => break,
+        }
+    }
+    before
+}
 
 /// The home a fullscreen window's `own` desktop gets when the one it would go back to, `home`,
 /// is a game's: closing a window never brings a game on screen. With no other desktop its own
@@ -159,7 +175,7 @@ impl Shell {
 
     /// Those of the game sessions first. A game that another one took the session from still fills
     /// its own.
-    pub(super) fn game_desktops(&self) -> Vec<GameDesktop<WorkspaceHandle>> {
+    pub fn game_desktops(&self) -> Vec<GameDesktop<WorkspaceHandle>> {
         let sessions = self
             .game_modes()
             .filter(|mode| mode.active)
@@ -174,6 +190,22 @@ impl Shell {
             })
             .map(|desktop| (desktop.handle, came_from));
         sessions.chain(left_by_session).collect()
+    }
+
+    /// The desktop game mode goes back to when it starts with `game` while `shown` is on screen. A
+    /// game that opened full screen has a desktop of its own there already.
+    pub fn desktop_before_game(
+        &self,
+        game: &CosmicSurface,
+        shown: WorkspaceHandle,
+    ) -> WorkspaceHandle {
+        let own = &self.workspaces().fullscreen_desktops;
+        desktop_before_games(shown, |desktop| {
+            own.iter()
+                .find(|own| own.desktop == desktop)
+                .filter(|own| own.window == *game || is_registered_game(&own.window))
+                .map(|own| own.home)
+        })
     }
 
     /// The empty desktop of `output` a game takes, if one is free.
@@ -402,7 +434,9 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopFacts, free_desktop, home_off_game, ordinary_desktop};
+    use super::{
+        DesktopFacts, desktop_before_games, free_desktop, home_off_game, ordinary_desktop,
+    };
 
     const MAIN: u32 = 1;
     const SECOND: u32 = 2;
@@ -495,6 +529,23 @@ mod tests {
         ];
         let games = [(GAME, [None, None]), (SECOND, [None, None])];
         assert_eq!(home_off_game(&desktops, MAIN, SECOND, &games), Some(MAIN));
+    }
+
+    /// The game's own desktop counted as the one it came from, so quitting the game started over it
+    /// brought it back.
+    #[test]
+    fn game_mode_goes_back_to_the_desktop_before_the_games() {
+        let before = |shown, left_for: &[(u32, u32)]| {
+            desktop_before_games(shown, |desktop| {
+                let left = left_for.iter().find(|(own, _)| *own == desktop);
+                left.map(|(_, left)| *left)
+            })
+        };
+        assert_eq!(before(MAIN, &[(GAME, MAIN)]), MAIN);
+        assert_eq!(before(GAME, &[(GAME, MAIN)]), MAIN);
+        assert_eq!(before(SPARE, &[(GAME, MAIN), (SPARE, GAME)]), MAIN);
+        // One that lost its home goes back to itself.
+        assert_eq!(before(GAME, &[(GAME, GAME)]), GAME);
     }
 
     #[test]
