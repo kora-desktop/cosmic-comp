@@ -6,10 +6,12 @@
 //! once a file `$XDG_RUNTIME_DIR/game-window` is there. Prints game mode's `state ACTIVE APP_ID`.
 //! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`.
 //!
-//! `game-desktop-check window APP_ID [fullscreen|grey|game]`: a blue window, red when fullscreen, that prints `keyboard
+//! `game-desktop-check window APP_ID [fullscreen|grey|game|wide]`: a blue window, red when fullscreen, that prints `keyboard
 //! enter|leave`. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
 //! and activates itself, as an app does when the shell starts it again. `quit-APP_ID` closes it.
-//! With `game` its process is a registered game, without game mode.
+//! With `game` its process is a registered game's, so game mode takes the window.
+//!
+//! `game-desktop-check windowed`: ends game mode, which makes its game an ordinary window again.
 //!
 //! `game-desktop-check prompt NAME`: an overlay that holds the keyboard, as a menu or a password
 //! prompt does, until a file `$XDG_RUNTIME_DIR/quit-NAME` is there. Prints `keyboard enter|leave`.
@@ -23,6 +25,9 @@
 //!
 //! `game-desktop-check launcher`: asks game mode for the launcher, as its "return to the desktop"
 //! does. `game-desktop-check window inc.kora.grid fullscreen` stands in for the launcher's window.
+//!
+//! `game-desktop-check last-game`: prints `last game PROCESS` for the game that last had the keyboard,
+//! now and with each change.
 //!
 //! `game-desktop-check bar`: a violet taskbar that hides while a window fills the screen and comes
 //! up at the bottom edge.
@@ -118,13 +123,15 @@ fn main() {
         ["sticky", app_id] => Client::new().sticky(app_id),
         ["open", app_id] => Client::new().open(app_id),
         ["launcher"] => ask_for_launcher(),
+        ["last-game"] => last_game(),
+        ["windowed"] => windowed(),
         ["asker", how] => asker(how),
         ["bar"] => Client::new().bar(),
         ["together", a, b] => Client::new().together(a, b),
         ["count", file, colour] => count(file, colour),
         _ => {
             eprintln!(
-                "usage: game-desktop-check play | window | activate | switcher | prompt | sticky | close | open | launcher | asker | bar | together | count"
+                "usage: game-desktop-check play | window | activate | switcher | prompt | sticky | close | open | launcher | last-game | windowed | asker | bar | together | count"
             );
             exit(2);
         }
@@ -140,6 +147,25 @@ fn game_mode() -> zbus::blocking::Proxy<'static> {
         "inc.kora.GameMode",
     )
     .expect("game mode")
+}
+
+fn windowed() {
+    game_mode()
+        .call_method("ExitGameMode", &())
+        .expect("end game mode");
+    say("windowed");
+}
+
+fn last_game() {
+    let proxy = game_mode();
+    let changes = proxy.receive_property_changed::<u32>("LastGameProcess");
+    let now: u32 = proxy
+        .get_property("LastGameProcess")
+        .expect("LastGameProcess");
+    say(&format!("last game {now}"));
+    for change in changes {
+        say(&format!("last game {}", change.get().expect("a process")));
+    }
 }
 
 fn ask_for_launcher() {
@@ -523,8 +549,10 @@ impl Client {
         };
         if how.contains(&"game") {
             register(&game_mode(), WINDOWED_GAME, rustix::process::getpid());
+            say(&format!("game process {}", std::process::id()));
         }
-        let (surface, toplevel) = self.toplevel(colour, (700, 500), app_id, None);
+        let width = if how.contains(&"wide") { 1100 } else { 700 };
+        let (surface, toplevel) = self.toplevel(colour, (width, 500), app_id, None);
         if fullscreen {
             toplevel.set_fullscreen(None);
         }
