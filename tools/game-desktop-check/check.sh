@@ -152,15 +152,21 @@ mode_is() {
 }
 # has_keyboard LOG: whether the client with that log has the keyboard, as it last said.
 has_keyboard() { [ "$(grep keyboard "$1" | tail -n1)" = "keyboard enter" ]; }
-# leave_in_overview: "Leave Fullscreen" in the menu of the game, which has the left place in the
-# overview: the windows on either side of it are there since its case began.
-leave_in_overview() {
+# overview: opens it, or closes it.
+overview() {
 	DBUS_SESSION_BUS_ADDRESS=unix:path=$(cat "$CC_STATE/runtime")/bus dbus-send --session \
 		--print-reply --dest=inc.kora.Overview1 /inc/kora/Overview1 inc.kora.Overview1.Toggle >/dev/null
 	sleep 1
+}
+# leave_in_overview: "Leave Fullscreen" in the menu of the game, which has the left place in the
+# overview: the windows on either side of it are there since its case began.
+leave_in_overview() {
+	overview
 	"$hl" click 320 450 3
 	sleep 0.5
 	"$hl" click 400 470
+	sleep 0.5
+	overview
 }
 # deferred: how often game mode began to wait for a game's window.
 deferred() { grep -c "game mode deferred" "$CC_STATE/comp.log" || true; }
