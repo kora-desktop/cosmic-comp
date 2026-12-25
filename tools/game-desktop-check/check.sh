@@ -562,12 +562,12 @@ for kind in x11 wayland; do
 	fi
 
 	# Of two games that each fill a desktop the one in front ends: the other does not come by itself,
-	# and gets game mode back when it is asked for, with the same id and with another. Also with
-	# windows that fill the screen before game mode is asked for, and from an empty desktop.
+	# and gets game mode back when it is asked for, with the same id and with another. Also when the
+	# first one fills the screen before game mode knows it, and from an empty desktop.
 	for second in 2 3 2-late 3-late 2-empty; do
 		wanted "$kind-other-game-$second" || continue
 		begin "$kind-other-game-$second"
-		[ "$second" = "${second%-late}" ] || touch "$(cat "$CC_STATE/runtime")/enter-late"
+		[ "$second" = "${second%-late}" ] || touch "$(cat "$CC_STATE/runtime")/register-late"
 		[ "$second" != "${second%-empty}" ] || start "keyboard enter" window start.app grey
 		second=${second%-*}
 		start "mode false false" mode
@@ -576,6 +576,7 @@ for kind in x11 wayland; do
 		saw "$log" "game mapped" || FAIL "the first game never started"
 		first=$(game_process)
 		shows $red 700000 || FAIL "the first game does not fill the screen"
+		rm -f "$(cat "$CC_STATE/runtime")/register-late"
 		start "game mode" play "$kind" "$second:violet"
 		saw "$log" "game mapped" || FAIL "the second game never started"
 		ended=$(game_process)

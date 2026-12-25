@@ -6,7 +6,7 @@
 //! once a file `$XDG_RUNTIME_DIR/game-window` is there. Prints game mode's `state ACTIVE APP_ID`.
 //! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`. A game named
 //! `violet` has that colour. It opens no window while a file `$XDG_RUNTIME_DIR/hold-NAME` is there.
-//! With a file `$XDG_RUNTIME_DIR/enter-late` it fills the screen before game mode is asked for.
+//! With a file `$XDG_RUNTIME_DIR/register-late` it fills the screen before game mode knows of it.
 //! Without CMD a Wayland game prints `keyboard enter|leave`.
 //!
 //! `game-desktop-check window APP_ID [fullscreen|grey|header|game|wide|busy]`: a blue window, red when fullscreen, that prints `keyboard
@@ -363,11 +363,13 @@ fn play(kind: &str, name: &str, cmd: &[&str]) {
     let mut game = game.spawn().expect("the game");
     say(&format!("game process {}", game.id()));
     let proxy = game_mode();
+    // Its window can be there before game mode knows the game.
+    if std::fs::exists(runtime_file("register-late")).unwrap_or(false) {
+        std::thread::sleep(Duration::from_millis(1500));
+    }
     register(&proxy, app_id, rustix::process::Pid::from_child(&game));
-    // Give the game's window time to be an ordinary one first, as one that starts slowly is, or to
-    // fill the screen before game mode is asked for.
-    let is_late = std::fs::exists(runtime_file("enter-late")).unwrap_or(false);
-    std::thread::sleep(Duration::from_millis(if is_late { 2500 } else { 700 }));
+    // Give the game's window time to be an ordinary one first, as one that starts slowly is.
+    std::thread::sleep(Duration::from_millis(700));
     proxy
         .call_method("EnterGameMode", &(app_id,))
         .expect("enter game mode");
