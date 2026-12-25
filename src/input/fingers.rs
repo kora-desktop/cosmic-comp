@@ -50,6 +50,12 @@ pub fn motion<D: SeatHandler + 'static>(
     seat.get_touch().unwrap().motion(data, focus, event);
 }
 
+/// Whether the finger with that `slot` is down.
+pub fn is_down<D: SeatHandler + 'static>(seat: &Seat<D>, slot: TouchSlot) -> bool {
+    (seat.user_data().get::<Fingers>())
+        .is_some_and(|fingers| fingers.0.lock().unwrap().contains_key(&slot))
+}
+
 pub fn up<D: SeatHandler + 'static>(seat: &Seat<D>, data: &mut D, event: &UpEvent) {
     note(seat, event.slot, None);
     seat.get_touch().unwrap().up(data, event);

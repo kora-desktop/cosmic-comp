@@ -106,6 +106,7 @@ pub mod gestures;
 pub mod key_hold;
 mod menus;
 mod output_bounds;
+pub mod press;
 pub mod session_lock;
 
 /// Width of the invisible edge grab zone for the `agentos-chat-panel` side panel
@@ -205,6 +206,10 @@ impl SupressedButtons {
 
     fn remove(&self, button: u32) -> bool {
         self.0.borrow_mut().remove(&button)
+    }
+
+    fn contains(&self, button: u32) -> bool {
+        self.0.borrow().contains(&button)
     }
 }
 
@@ -1524,6 +1529,12 @@ impl State {
                                             supress_button();
                                             self.common.event_loop_handle.insert_idle(
                                                 move |state| {
+                                                    if !seat_clone
+                                                        .supressed_buttons()
+                                                        .contains(button)
+                                                    {
+                                                        return;
+                                                    }
                                                     let mut shell = state.common.shell.write();
                                                     let res = shell.move_request(
                                                         &surface,
@@ -1544,6 +1555,12 @@ impl State {
                                             supress_button();
                                             self.common.event_loop_handle.insert_idle(
                                                 move |state| {
+                                                    if !seat_clone
+                                                        .supressed_buttons()
+                                                        .contains(button)
+                                                    {
+                                                        return;
+                                                    }
                                                     let mut shell = state.common.shell.write();
                                                     let Some(target_elem) =
                                                         shell.element_for_surface(&surface)

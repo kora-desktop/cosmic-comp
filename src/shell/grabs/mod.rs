@@ -494,7 +494,7 @@ impl TouchGrab<State> for ResizeGrab {
 
 pub enum MoveGrab {
     Move(moving::MoveGrab),
-    Delayed(delay::DelayGrab<MoveGrab>),
+    Delayed(delay::DelayGrab),
 }
 
 impl MoveGrab {
@@ -532,7 +532,7 @@ impl MoveGrab {
         start_data: GrabStartData,
         surface: &WlSurface,
         seat: &Seat<State>,
-        serial: Option<Serial>,
+        serial: Serial,
         release: ReleaseMode,
         move_out_of_stack: bool,
     ) -> MoveGrab {

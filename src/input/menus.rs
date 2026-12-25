@@ -78,8 +78,14 @@ mod tests {
     use calloop::EventLoop;
     use icetron_p::icetron_themes::dynamic::DEFAULT_THEME_PAIR;
     use smithay::{
+        backend::input::{ButtonState, TouchSlot},
         desktop::{PopupKeyboardGrab, PopupManager, find_popup_root_surface},
-        input::{SeatState, keyboard::XkbConfig, pointer::Focus},
+        input::{
+            SeatState,
+            keyboard::XkbConfig,
+            pointer::{ButtonEvent, Focus, MotionEvent},
+            touch::{DownEvent, UpEvent},
+        },
         reexports::wayland_server::{
             Client, Display,
             backend::{ClientData, ClientId, DisconnectReason},
@@ -113,6 +119,7 @@ mod tests {
     use super::*;
     use crate::{
         comp_theme::CompTheme,
+        input::{fingers, press::held},
         shell::{CosmicSurface, element::CosmicWindow},
     };
 
@@ -374,6 +381,49 @@ mod tests {
             holds.0
         }
 
+        /// The left button goes down or up where nothing of a program is.
+        fn button(&mut self, state: ButtonState) -> Serial {
+            let event = ButtonEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time: InputTime::from_millis(0),
+                button: 0x110,
+                state,
+            };
+            let pointer = self.seat.get_pointer().unwrap();
+            pointer.button(&mut self.server, &event);
+            event.serial
+        }
+
+        fn move_mouse(&mut self) {
+            let event = MotionEvent {
+                location: (5., 5.).into(),
+                serial: SERIAL_COUNTER.next_serial(),
+                time: InputTime::from_millis(0),
+            };
+            let pointer = self.seat.get_pointer().unwrap();
+            pointer.motion(&mut self.server, None, &event);
+        }
+
+        fn finger_down(&mut self, slot: TouchSlot) -> Serial {
+            let event = DownEvent {
+                slot,
+                location: (5., 5.).into(),
+                serial: SERIAL_COUNTER.next_serial(),
+                time: InputTime::from_millis(0),
+            };
+            fingers::down(&self.seat, &mut self.server, None, &event);
+            event.serial
+        }
+
+        fn finger_up(&mut self, slot: TouchSlot) {
+            let event = UpEvent {
+                slot,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: InputTime::from_millis(0),
+            };
+            fingers::up(&self.seat, &mut self.server, &event);
+        }
+
         /// A finger goes down on `under`. Whether the first program's menu was closed.
         fn tap(&mut self, under: Option<&WlSurface>) -> bool {
             let mut menu = self.server.open.take().unwrap();
@@ -430,6 +480,59 @@ mod tests {
             let menu = rig.server.surfaces.last().unwrap();
             assert_eq!(keyboard.current_focus().as_ref(), Some(menu));
         }
+    }
+
+    /// Nothing held the button that closed a menu, so it could not drag a window.
+    #[test]
+    fn the_press_that_ends_a_menu_holds_what_it_lands_on() {
+        for closed_before in [false, true] {
+            let mut rig = Rig::new();
+            if closed_before {
+                rig.apps[0].close_menu();
+                rig.pump();
+            }
+            let pressed = rig.button(ButtonState::Pressed);
+            rig.pump();
+            assert!(!rig.seat.get_keyboard().unwrap().is_grabbed());
+            assert_eq!(rig.apps[0].globals.is_done, !closed_before);
+            assert_eq!(held(&rig.seat, Some(pressed)), Some(pressed));
+            rig.move_mouse();
+            assert_eq!(held(&rig.seat, None), Some(pressed));
+
+            let released = rig.button(ButtonState::Released);
+            assert_eq!(held(&rig.seat, Some(released)), None);
+            assert!(!rig.holds());
+        }
+    }
+
+    /// A window that began to move or resize without one hung on the pointer.
+    #[test]
+    fn only_a_button_or_finger_that_is_down_holds() {
+        let mut rig = Rig::new();
+        rig.apps[0].close_menu();
+        rig.pump();
+        assert!(rig.seat.get_pointer().unwrap().is_grabbed());
+        assert_eq!(held(&rig.seat, None), None, "what the menu left behind");
+
+        let (one, two) = (TouchSlot::from(Some(0)), TouchSlot::from(Some(1)));
+        let first = rig.finger_down(one);
+        let second = rig.finger_down(two);
+        assert_eq!(held(&rig.seat, None), Some(first));
+        assert_eq!(held(&rig.seat, Some(first)), Some(first));
+        assert_eq!(held(&rig.seat, Some(second)), None, "a second finger");
+        rig.finger_up(one);
+        assert!(rig.seat.get_touch().unwrap().has_grab(first));
+        assert_eq!(held(&rig.seat, Some(first)), None, "it is up again");
+        rig.finger_up(two);
+
+        rig.move_mouse();
+        let before = SERIAL_COUNTER.next_serial();
+        let pressed = rig.button(ButtonState::Pressed);
+        let moved = SERIAL_COUNTER.next_serial();
+        assert_eq!(held(&rig.seat, Some(moved)), Some(pressed));
+        assert_eq!(held(&rig.seat, Some(before)), None, "another press");
+        rig.button(ButtonState::Released);
+        assert_eq!(held(&rig.seat, Some(moved)), None);
     }
 
     /// The title bar's + opened a window over the menu, and the program waited for it for good.

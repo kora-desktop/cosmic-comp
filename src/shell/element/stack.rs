@@ -9,11 +9,11 @@ use crate::{
         shadow::ShadowShader, wayland::SurfaceRenderElement,
     },
     hooks::{Decorations, HOOKS},
+    input::press,
     shell::{
         element::{CosmicMappedKey, CosmicMappedKeyInner},
         focus::target::PointerFocusTarget,
         grabs::{ReleaseMode, ResizeEdge},
-        is_held,
         layout::tiling::NodeDesc,
     },
     state::State,
@@ -77,7 +77,7 @@ use std::{
     hash::Hash,
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
 };
 
@@ -121,7 +121,6 @@ pub struct CosmicStackInternal {
     /// Last sent to the stack: a tab it hands the keyboard to must hear them too.
     modifiers: Mutex<ModifiersState>,
     pointer_entered: AtomicU8,
-    touch_serial: AtomicU32,
     reenter: AtomicBool,
     potential_drag: Mutex<Option<usize>>,
     override_alive: AtomicBool,
@@ -217,7 +216,6 @@ impl CosmicStack {
                 previous_keyboard: AtomicUsize::new(0),
                 modifiers: Mutex::new(ModifiersState::default()),
                 pointer_entered: AtomicU8::new(0),
-                touch_serial: AtomicU32::new(0),
                 reenter: AtomicBool::new(false),
                 potential_drag: Mutex::new(None),
                 override_alive: AtomicBool::new(true),
@@ -1019,19 +1017,24 @@ impl CosmicStack {
         self.0.force_redraw();
     }
 
-    fn start_drag(&self, data: &mut State, seat: &Seat<State>, serial: Serial) {
+    /// Takes the pressed tab out of the stack, if the press that was there `at` that event
+    /// still holds it.
+    fn start_drag(&self, data: &mut State, seat: &Seat<State>, at: Serial) {
         if let Some(dragged_out) = self
             .0
             .with_program(|p| p.potential_drag.lock().unwrap().take())
-            && let Some(surface) = self
+            && let Some(window) = self
                 .0
                 .with_program(|p| p.windows.lock().unwrap().get(dragged_out).cloned())
         {
             let seat = seat.clone();
-            surface.try_force_undecorated(false);
-            surface.send_configure();
-            if let Some(surface) = surface.wl_surface().map(Cow::into_owned) {
+            if let Some(surface) = window.wl_surface().map(Cow::into_owned) {
                 let _ = data.common.event_loop_handle.insert_idle(move |state| {
+                    let Some(serial) = press::held(&seat, Some(at)) else {
+                        return;
+                    };
+                    window.try_force_undecorated(false);
+                    window.send_configure();
                     let res = state.common.shell.write().move_request(
                         &surface,
                         &seat,
@@ -1224,9 +1227,9 @@ impl Program for CosmicStackInternal {
                         .map(Cow::into_owned)
                     {
                         loop_handle.insert_idle(move |state| {
-                            if !is_held(&seat, None) {
+                            let Some(serial) = press::held(&seat, Some(serial)) else {
                                 return;
-                            }
+                            };
                             let res = state.common.shell.write().move_request(
                                 &surface,
                                 &seat,
@@ -1951,6 +1954,9 @@ impl PointerTarget<State> for CosmicStack {
                     return;
                 };
                 self.0.loop_handle().insert_idle(move |state| {
+                    if press::held(&seat, Some(serial)) != Some(serial) {
+                        return;
+                    }
                     let res = state.common.shell.write().resize_request(
                         &surface,
                         &seat,
@@ -2009,41 +2015,7 @@ impl PointerTarget<State> for CosmicStack {
         });
 
         PointerTarget::leave(&self.0, seat, data, serial, time);
-
-        if let Some(dragged_out) = self
-            .0
-            .with_program(|p| p.potential_drag.lock().unwrap().take())
-            && let Some(surface) = self
-                .0
-                .with_program(|p| p.windows.lock().unwrap().get(dragged_out).cloned())
-        {
-            let seat = seat.clone();
-            surface.try_force_undecorated(false);
-            surface.send_configure();
-            if let Some(surface) = surface.wl_surface().map(Cow::into_owned) {
-                let _ = data.common.event_loop_handle.insert_idle(move |state| {
-                    let res = state.common.shell.write().move_request(
-                        &surface,
-                        &seat,
-                        serial,
-                        ReleaseMode::NoMouseButtons,
-                        true,
-                        &state.common.config,
-                        &state.common.event_loop_handle,
-                        false,
-                    );
-                    if let Some((grab, focus)) = res {
-                        if grab.is_touch_grab() {
-                            seat.get_touch().unwrap().set_grab(state, grab, serial);
-                        } else {
-                            seat.get_pointer()
-                                .unwrap()
-                                .set_grab(state, grab, serial, focus);
-                        }
-                    }
-                });
-            }
-        }
+        self.start_drag(data, seat, serial);
     }
 
     fn gesture_swipe_begin(
@@ -2118,8 +2090,6 @@ impl TouchTarget<State> for CosmicStack {
             p.windows.lock().unwrap()[p.active.load(Ordering::SeqCst)].geometry()
         });
         event.location -= active_window_geo.loc.to_f64();
-        self.0
-            .with_program(|p| p.touch_serial.store(event.serial.into(), Ordering::Release));
         TouchTarget::down(&self.0, seat, data, &event)
     }
 
@@ -2135,18 +2105,13 @@ impl TouchTarget<State> for CosmicStack {
         event.location -= active_window_geo.loc.to_f64();
         TouchTarget::motion(&self.0, seat, data, &event);
 
-        if event.location.y < 0.0
+        if (event.location.y < 0.0
             || event.location.y > self.tab_height() as f64
             || event.location.x < 64.0
-            || event.location.x > (active_window_geo.size.w as f64 - 64.0)
+            || event.location.x > (active_window_geo.size.w as f64 - 64.0))
+            && let Some(serial) = self.0.touch_serial()
         {
-            self.start_drag(
-                data,
-                seat,
-                self.0
-                    .with_program(|p| p.touch_serial.load(Ordering::Acquire))
-                    .into(),
-            );
+            self.start_drag(data, seat, serial);
         }
     }
 

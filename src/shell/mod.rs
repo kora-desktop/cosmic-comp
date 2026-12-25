@@ -49,7 +49,7 @@ use smithay::{
         },
     },
     input::{
-        Seat, SeatHandler,
+        Seat,
         pointer::{
             CursorImageStatus, CursorImageSurfaceData, Focus, GrabStartData as PointerGrabStartData,
         },
@@ -83,6 +83,7 @@ use crate::{
         spring::{Spring, SpringParams},
     },
     config::Config,
+    input::press,
     utils::{prelude::*, process::workspaces_enabled, quirks::WORKSPACE_OVERVIEW_NAMESPACE},
     wayland::{
         handlers::{
@@ -12917,7 +12918,10 @@ impl Shell {
 
         // "Has the input moved yet?" — ask the device that started the grab. The pointer
         // sits wherever it was last left, which for a touch grab is the wrong device.
-        if client_initiated && start_data.distance(start_data.current_location(seat)) < 1. {
+        if client_initiated
+            && let Some(serial) = serial
+            && start_data.distance(start_data.current_location(seat)) < 1.
+        {
             return Some((
                 MoveGrab::delayed(
                     start_data,
@@ -15089,22 +15093,6 @@ fn workspace_set_idx(
     state.set_workspace_coordinates(handle, &[idx as u32]);
 }
 
-/// Whether a mouse button or a finger still holds what it pressed: the press `serial` names, or
-/// any. A move or resize that begins without one would hang on the pointer until the next click.
-pub fn is_held<D: SeatHandler + 'static>(seat: &Seat<D>, serial: Option<Serial>) -> bool {
-    let (pointer, touch) = (seat.get_pointer(), seat.get_touch());
-    match serial {
-        Some(serial) => {
-            pointer.is_some_and(|pointer| pointer.has_grab(serial))
-                || touch.is_some_and(|touch| touch.has_grab(serial))
-        }
-        None => {
-            pointer.is_some_and(|pointer| pointer.is_grabbed())
-                || touch.is_some_and(|touch| touch.is_grabbed())
-        }
-    }
-}
-
 pub fn check_grab_preconditions(
     seat: &Seat<State>,
     serial: Option<Serial>,
@@ -15129,8 +15117,8 @@ pub fn check_grab_preconditions(
         };
 
     if let Some(surface) = client_initiated {
-        // Check that this surface has a click or touch down grab.
-        if !is_held(seat, serial) {
+        // The very press that the program names must still hold the window.
+        if serial.is_none() || press::held(seat, serial) != serial {
             return None;
         }
 

@@ -49,7 +49,6 @@ use super::*;
 use crate::{
     handed_files::{DROP_HOLD, Hander},
     input::dnd_hover,
-    shell::is_held,
 };
 
 struct Server {
@@ -376,19 +375,6 @@ impl Rig {
         down.serial
     }
 
-    /// The pointer's button comes up.
-    fn release(&mut self) {
-        let pointer = self.seat.get_pointer().unwrap();
-        let release = ButtonEvent {
-            serial: SERIAL_COUNTER.next_serial(),
-            time: InputTime::from_millis(0),
-            button: 0x110,
-            state: ButtonState::Released,
-        };
-        pointer.button(&mut self.server, &release);
-        pointer.frame(&mut self.server);
-    }
-
     /// The finger is lifted.
     fn finger_up(&mut self) {
         let up = UpEvent {
@@ -516,29 +502,6 @@ fn a_drag_by_a_finger_ends_with_the_finger() {
         assert!(!dnd_hover::dragging(&rig.seat), "lifted: {lifted}");
         assert_eq!(rig.apps[FILES].globals.heard, ["cancelled"]);
     }
-}
-
-/// A window that began to move or resize after the press was over hung on the pointer.
-#[test]
-fn a_window_moves_only_while_something_holds_it() {
-    let mut rig = Rig::new();
-    let (_, window) = rig.surface(FILES);
-    let holds = |rig: &Rig, press| (is_held(&rig.seat, Some(press)), is_held(&rig.seat, None));
-
-    let pressed = rig.press(&window);
-    assert_eq!(holds(&rig, pressed), (true, true));
-    rig.release();
-    assert_eq!(holds(&rig, pressed), (false, false));
-
-    let touched = rig.finger_down(&window);
-    assert_eq!(holds(&rig, touched), (true, true));
-    assert!(!is_held(&rig.seat, Some(pressed)));
-    rig.finger_up();
-    assert_eq!(holds(&rig, touched), (false, false));
-
-    // The tip of a pen presses nothing the pointer knows.
-    let tip = SERIAL_COUNTER.next_serial();
-    assert_eq!(holds(&rig, tip), (false, false));
 }
 
 /// A drag from an X11 app never begins here, so its drop would hand over a list the last

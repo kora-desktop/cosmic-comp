@@ -856,6 +856,11 @@ impl<P: Program + Send + 'static> IcedElement<P> {
         func(&internal.program)
     }
 
+    /// The touch of the finger that holds the element, or held it last.
+    pub fn touch_serial(&self) -> Option<Serial> {
+        self.lock().last_touch_serial
+    }
+
     /// The painted backdrop body, excluding render-only shadow padding.
     pub(crate) fn backdrop_bounds(&self) -> Option<iced_core::Rectangle> {
         let mut guard = self.lock();
@@ -1669,10 +1674,15 @@ impl<P: Program + Send + 'static> TouchTarget<crate::state::State> for IcedEleme
         internal
             .event_queue
             .push(Event::Touch(TouchEvent::FingerPressed { id, position }));
+        // The first finger holds the element, for one that goes down beside it too.
+        internal.touch_map.remove(&id);
+        if internal.touch_map.is_empty() {
+            internal.last_touch_serial = Some(event.serial);
+        }
         internal.touch_map.insert(id, position);
         internal.cursor_pos = Some(event_location);
-        internal.last_touch_serial = Some(event.serial);
-        *internal.last_seat.lock().unwrap() = Some((seat.clone(), event.serial));
+        *internal.last_seat.lock().unwrap() =
+            Some((seat.clone(), internal.last_touch_serial.unwrap()));
         internal.update(UpdateSource::Input);
     }
 

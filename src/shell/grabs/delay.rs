@@ -1,3 +1,6 @@
+use std::sync::{Arc, Weak};
+
+use calloop::LoopHandle;
 use smithay::{
     input::{
         Seat, SeatHandler,
@@ -13,27 +16,44 @@ use smithay::{
             OrientationEvent, ShapeEvent, TouchGrab, TouchInnerHandle, UpEvent,
         },
     },
-    utils::{Logical, Point, SERIAL_COUNTER, Serial},
+    utils::{Logical, Point, Serial},
 };
 
 use crate::state::State;
 
-use super::GrabStartData;
+use super::{GrabStartData, MoveGrab};
 
-pub struct DelayGrab<G> {
-    grab_factory: Option<Box<dyn FnOnce(&mut State) -> Option<(G, Focus)>>>,
-    seat: Seat<State>,
-    serial: Option<Serial>,
-    start_data: GrabStartData,
+/// Lives as long as the grab it is part of.
+#[derive(Default)]
+struct Lasting(Arc<()>);
+
+impl Lasting {
+    /// Runs `then` once the loop is idle, unless the grab has ended by then.
+    fn once_idle<D>(&self, handle: &LoopHandle<'static, D>, then: impl FnOnce(&mut D) + 'static) {
+        let grab: Weak<()> = Arc::downgrade(&self.0);
+        handle.insert_idle(move |data| {
+            if grab.strong_count() > 0 {
+                then(data);
+            }
+        });
+    }
 }
 
-unsafe impl<G> Send for DelayGrab<G> {}
+pub struct DelayGrab {
+    grab_factory: Option<Box<dyn FnOnce(&mut State) -> Option<(MoveGrab, Focus)>>>,
+    seat: Seat<State>,
+    serial: Serial,
+    start_data: GrabStartData,
+    lasting: Lasting,
+}
 
-impl<G> DelayGrab<G> {
+unsafe impl Send for DelayGrab {}
+
+impl DelayGrab {
     pub fn new(
-        factory: impl FnOnce(&mut State) -> Option<(G, Focus)> + 'static,
+        factory: impl FnOnce(&mut State) -> Option<(MoveGrab, Focus)> + 'static,
         seat: Seat<State>,
-        serial: Option<Serial>,
+        serial: Serial,
         start_data: GrabStartData,
     ) -> Self {
         DelayGrab {
@@ -41,7 +61,31 @@ impl<G> DelayGrab<G> {
             seat,
             serial,
             start_data,
+            lasting: Lasting::default(),
         }
+    }
+
+    /// The press moved to `location`: the move begins with the first pixel.
+    fn moved_to(&mut self, data: &mut State, location: Point<f64, Logical>) {
+        if self.start_data.distance(location) < 1. {
+            return;
+        }
+        let Some(factory) = self.grab_factory.take() else {
+            return;
+        };
+        let (seat, serial) = (self.seat.clone(), self.serial);
+        let handle = &data.common.event_loop_handle;
+        self.lasting.once_idle(handle, move |data| {
+            if let Some((grab, focus)) = factory(data) {
+                if grab.is_touch_grab() {
+                    seat.get_touch().unwrap().set_grab(data, grab, serial);
+                } else {
+                    seat.get_pointer()
+                        .unwrap()
+                        .set_grab(data, grab, serial, focus);
+                }
+            }
+        });
     }
 
     pub fn is_touch_grab(&self) -> bool {
@@ -52,7 +96,7 @@ impl<G> DelayGrab<G> {
     }
 }
 
-impl<G: PointerGrab<State>> PointerGrab<State> for DelayGrab<G> {
+impl PointerGrab<State> for DelayGrab {
     fn motion(
         &mut self,
         data: &mut State,
@@ -61,21 +105,7 @@ impl<G: PointerGrab<State>> PointerGrab<State> for DelayGrab<G> {
         event: &PointerMotionEvent,
     ) {
         handle.motion(data, focus, event);
-
-        let distance = self.start_data.distance(event.location);
-        if distance >= 1.
-            && let Some(factory) = self.grab_factory.take()
-        {
-            let serial = self.serial.unwrap_or(event.serial);
-            let seat = self.seat.clone();
-            data.common.event_loop_handle.insert_idle(move |data| {
-                if let Some((grab, focus)) = factory(data) {
-                    seat.get_pointer()
-                        .unwrap()
-                        .set_grab(data, grab, serial, focus);
-                }
-            });
-        }
+        self.moved_to(data, event.location);
     }
 
     fn relative_motion(
@@ -195,7 +225,7 @@ impl<G: PointerGrab<State>> PointerGrab<State> for DelayGrab<G> {
     fn unset(&mut self, _data: &mut State) {}
 }
 
-impl<G: TouchGrab<State>> TouchGrab<State> for DelayGrab<G> {
+impl TouchGrab<State> for DelayGrab {
     fn down(
         &mut self,
         data: &mut State,
@@ -222,18 +252,8 @@ impl<G: TouchGrab<State>> TouchGrab<State> for DelayGrab<G> {
         event: &TouchMotionEvent,
     ) {
         handle.motion(data, focus, event);
-
-        let distance = self.start_data.distance(event.location);
-        if distance >= 1.
-            && let Some(factory) = self.grab_factory.take()
-        {
-            let seat = self.seat.clone();
-            let serial = self.serial.unwrap_or_else(|| SERIAL_COUNTER.next_serial());
-            data.common.event_loop_handle.insert_idle(move |data| {
-                if let Some((grab, _)) = factory(data) {
-                    seat.get_touch().unwrap().set_grab(data, grab, serial);
-                }
-            });
+        if event.slot == TouchGrab::start_data(self).slot {
+            self.moved_to(data, event.location);
         }
     }
 
@@ -272,4 +292,27 @@ impl<G: TouchGrab<State>> TouchGrab<State> for DelayGrab<G> {
     }
 
     fn unset(&mut self, _data: &mut State) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use calloop::EventLoop;
+    use std::time::Duration;
+
+    /// With the finger up already, the move began on a pointer that nothing held, and the next
+    /// touch ended the session.
+    #[test]
+    fn a_move_does_not_begin_once_its_press_is_over() {
+        for held in [true, false] {
+            let mut events = EventLoop::<bool>::try_new().unwrap();
+            let mut has_begun = false;
+            let grab = Lasting::default();
+            grab.once_idle(&events.handle(), |begun| *begun = true);
+            let grab = held.then_some(grab);
+            events.dispatch(Duration::ZERO, &mut has_begun).unwrap();
+            assert_eq!(has_begun, held);
+            drop(grab);
+        }
+    }
 }

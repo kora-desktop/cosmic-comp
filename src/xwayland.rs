@@ -8,6 +8,7 @@ use std::{
 
 use crate::{
     backend::render::cursor::{Cursor, load_cursor_env, load_cursor_theme},
+    input::press,
     shell::{
         CosmicSurface, PendingWindow, RefitPass, Shell, focus::target::KeyboardFocusTarget,
         fullscreen_rect, grabs::ReleaseMode,
@@ -44,9 +45,7 @@ use smithay::{
         },
         x11rb::protocol::xproto::Window as X11Window,
     },
-    utils::{
-        Buffer as BufferCoords, Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size, Transform,
-    },
+    utils::{Buffer as BufferCoords, Logical, Point, Rectangle, Serial, Size, Transform},
     wayland::{
         seat::WaylandFocus,
         selection::{
@@ -1553,26 +1552,24 @@ impl XwmHandler for State {
         if let Some(wl_surface) = window.wl_surface() {
             let mut shell = self.common.shell.write();
             let seat = shell.seats.last_active().clone();
+            let Some(serial) = press::held(&seat, None) else {
+                return;
+            };
             if let Some((grab, focus)) = shell.resize_request(
                 &wl_surface,
                 &seat,
-                None,
+                serial,
                 resize_edge.into(),
                 self.common.config.cosmic_conf.edge_snap_threshold,
                 true,
             ) {
                 std::mem::drop(shell);
                 if grab.is_touch_grab() {
-                    seat.get_touch()
-                        .unwrap()
-                        .set_grab(self, grab, SERIAL_COUNTER.next_serial())
+                    seat.get_touch().unwrap().set_grab(self, grab, serial)
                 } else {
-                    seat.get_pointer().unwrap().set_grab(
-                        self,
-                        grab,
-                        SERIAL_COUNTER.next_serial(),
-                        focus,
-                    )
+                    seat.get_pointer()
+                        .unwrap()
+                        .set_grab(self, grab, serial, focus)
                 }
             }
         }
@@ -1582,10 +1579,13 @@ impl XwmHandler for State {
         if let Some(wl_surface) = window.wl_surface() {
             let mut shell = self.common.shell.write();
             let seat = shell.seats.last_active().clone();
+            let Some(serial) = press::held(&seat, None) else {
+                return;
+            };
             if let Some((grab, focus)) = shell.move_request(
                 &wl_surface,
                 &seat,
-                None,
+                serial,
                 ReleaseMode::NoMouseButtons,
                 false,
                 &self.common.config,
@@ -1594,16 +1594,11 @@ impl XwmHandler for State {
             ) {
                 std::mem::drop(shell);
                 if grab.is_touch_grab() {
-                    seat.get_touch()
-                        .unwrap()
-                        .set_grab(self, grab, SERIAL_COUNTER.next_serial())
+                    seat.get_touch().unwrap().set_grab(self, grab, serial)
                 } else {
-                    seat.get_pointer().unwrap().set_grab(
-                        self,
-                        grab,
-                        SERIAL_COUNTER.next_serial(),
-                        focus,
-                    )
+                    seat.get_pointer()
+                        .unwrap()
+                        .set_grab(self, grab, serial, focus)
                 }
             }
         }

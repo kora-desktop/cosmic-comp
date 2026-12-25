@@ -5,11 +5,11 @@ use crate::{
         shadow::ShadowShader, wayland::SurfaceRenderElement,
     },
     hooks::{Decorations, HOOKS},
+    input::press,
     shell::{
         element::{CosmicMappedKey, CosmicMappedKeyInner},
         focus::target::PointerFocusTarget,
         grabs::{ReleaseMode, ResizeEdge},
-        is_held,
     },
     state::State,
     utils::{
@@ -2140,9 +2140,9 @@ impl Program for CosmicWindowInternal {
                     && let Some(surface) = self.window.wl_surface().map(Cow::into_owned)
                 {
                     loop_handle.insert_idle(move |state| {
-                        if !is_held(&seat, None) {
+                        let Some(serial) = press::held(&seat, Some(serial)) else {
                             return;
-                        }
+                        };
                         let res = state.common.shell.write().move_request(
                             &surface,
                             &seat,
@@ -2836,6 +2836,9 @@ impl PointerTarget<State> for CosmicWindow {
                     return;
                 }
                 self.0.loop_handle().insert_idle(move |state| {
+                    if press::held(&seat, Some(serial)) != Some(serial) {
+                        return;
+                    }
                     let res = state.common.shell.write().resize_request(
                         &surface,
                         &seat,
