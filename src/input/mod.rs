@@ -104,6 +104,7 @@ mod fingers;
 pub mod gamepad_activity;
 pub mod gestures;
 pub mod key_hold;
+mod menus;
 mod output_bounds;
 pub mod session_lock;
 
@@ -2140,6 +2141,9 @@ impl State {
                     // does). It stays hidden until the next real pointer/mouse activity,
                     // which reveals it again via `notify_cursor_activity`.
                     hide_cursor(self, &seat);
+
+                    let target = under.as_ref().map(|(target, _)| target);
+                    menus::end_for_finger(&seat, self, target, serial, event.time());
 
                     let touch = seat.get_touch().unwrap();
 
