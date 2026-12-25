@@ -856,6 +856,11 @@ impl<P: Program + Send + 'static> IcedElement<P> {
         func(&internal.program)
     }
 
+    /// The press of the finger that went down on the element last.
+    pub fn touch_serial(&self) -> Option<Serial> {
+        self.lock().last_touch_serial
+    }
+
     /// The painted backdrop body, excluding render-only shadow padding.
     pub(crate) fn backdrop_bounds(&self) -> Option<iced_core::Rectangle> {
         let mut guard = self.lock();

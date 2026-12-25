@@ -30,7 +30,9 @@ use smithay::{
     reexports::wayland_server::protocol::{wl_pointer::WlPointer, wl_shm::Format as ShmFormat},
     utils::{Buffer as BufferCoords, Logical, Physical, Point, Scale, Size, Transform},
     wayland::{
+        compositor::with_states,
         dmabuf::get_dmabuf,
+        fractional_scale::with_fractional_scale,
         image_capture_source::ImageCaptureSource,
         image_copy_capture::{
             BufferConstraints, CaptureFailureReason, CursorSession, CursorSessionRef,
@@ -192,12 +194,9 @@ impl ImageCopyCaptureHandler for State {
                     return;
                 }
 
-                let size = toplevel_capture_size(&toplevel, capture_size_hint(&session.source()));
-                let geometry = toplevel.geometry().size;
+                let capture = WindowCapture::of(&toplevel, capture_size_hint(&session.source()));
                 session.user_data().insert_if_missing_threadsafe(|| {
-                    Mutex::new(SessionUserData::new(toplevel_damage_tracker(
-                        geometry, size,
-                    )))
+                    Mutex::new(SessionUserData::new(capture.damage_tracker()))
                 });
                 toplevel.add_session(session);
             }
@@ -312,11 +311,17 @@ impl ImageCopyCaptureHandler for State {
                     surface_geo.loc += geometry.loc;
                     let global_geo = surface_geo.to_global(workspace.output());
                     if global_geo.contains(pointer_loc) {
-                        let buffer_pos = (pointer_loc - global_geo.loc).as_logical().to_buffer(
-                            1,
-                            Transform::Normal,
-                            &toplevel.geometry().size,
-                        );
+                        let capture =
+                            WindowCapture::of(&toplevel, capture_size_hint(&session.source()));
+                        let buffer_pos = (pointer_loc - global_geo.loc)
+                            .as_logical()
+                            .to_f64()
+                            .to_buffer(
+                                capture.scale,
+                                Transform::Normal,
+                                &toplevel.geometry().size.to_f64(),
+                            )
+                            .to_i32_round();
                         session.set_cursor_hotspot(hotspot);
                         session.set_cursor_pos(Some(buffer_pos));
                     }
@@ -670,39 +675,56 @@ pub fn stop_sessions_for_toplevel(surface: &mut CosmicSurface) {
     }
 }
 
-/// The buffer size of a window's captures: its own, or fitted within `hint` so a
-/// preview kept live costs a preview's worth per frame.
-pub fn toplevel_capture_size(
-    surface: &CosmicSurface,
-    hint: Option<Size<i32, BufferCoords>>,
-) -> Size<i32, BufferCoords> {
-    let size = surface.geometry().size.to_buffer(1, Transform::Normal);
-    hint.map_or(size, |bounds| fit_within(size, bounds))
+/// How a window is drawn into its captures.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowCapture {
+    /// The buffer's size.
+    pub size: Size<i32, BufferCoords>,
+    /// Buffer pixels per logical pixel of the window.
+    pub scale: f64,
 }
 
-/// How much a window is shrunk to draw it into a capture of `capture`.
-pub fn toplevel_capture_scale(
-    geometry: Size<i32, Logical>,
-    capture: Size<i32, BufferCoords>,
-) -> f64 {
-    if geometry.w > 0 {
-        f64::from(capture.w) / f64::from(geometry.w)
-    } else {
-        1.0
+impl WindowCapture {
+    /// As sharp as on `window`'s display, or fitted within `hint` so a preview kept live costs a
+    /// preview's worth per frame.
+    pub fn of(window: &CosmicSurface, hint: Option<Size<i32, BufferCoords>>) -> Self {
+        let drawn_at = window.wl_surface().and_then(|surface| {
+            with_states(&surface, |states| {
+                with_fractional_scale(states, |scale| scale.preferred_scale())
+            })
+        });
+        Self::new(window.geometry().size, drawn_at.unwrap_or(1.0), hint)
     }
-}
 
-/// The damage tracker of a window capture into a buffer of `capture`. Elements are
-/// sized at its scale, so at 1 a preview showed the window's corner unshrunk.
-pub fn toplevel_damage_tracker(
-    geometry: Size<i32, Logical>,
-    capture: Size<i32, BufferCoords>,
-) -> OutputDamageTracker {
-    OutputDamageTracker::new(
-        Size::<i32, Physical>::from((capture.w, capture.h)),
-        toplevel_capture_scale(geometry, capture),
-        Transform::Normal,
-    )
+    fn new(
+        window: Size<i32, Logical>,
+        drawn_at: f64,
+        hint: Option<Size<i32, BufferCoords>>,
+    ) -> Self {
+        let Some(bounds) = hint else {
+            return Self {
+                // Rounded as the window rounds its own buffer.
+                size: (window.to_f64().to_buffer(drawn_at, Transform::Normal)).to_i32_round(),
+                scale: drawn_at,
+            };
+        };
+        let size = fit_within(window.to_buffer(1, Transform::Normal), bounds);
+        let scale = if window.w > 0 {
+            f64::from(size.w) / f64::from(window.w)
+        } else {
+            1.0
+        };
+        Self { size, scale }
+    }
+
+    /// Elements are sized at its scale, so at 1 a preview showed the window's corner unshrunk.
+    pub fn damage_tracker(&self) -> OutputDamageTracker {
+        OutputDamageTracker::new(
+            Size::<i32, Physical>::from((self.size.w, self.size.h)),
+            self.scale,
+            Transform::Normal,
+        )
+    }
 }
 
 /// Whether `dt` still measures elements at `scale`; a window resized under an
@@ -716,7 +738,7 @@ fn constraints_for_toplevel(
     hint: Option<Size<i32, BufferCoords>>,
     backend: &mut BackendData,
 ) -> Option<BufferConstraints> {
-    let size = toplevel_capture_size(surface, hint);
+    let size = WindowCapture::of(surface, hint).size;
     let wl_surface = surface.wl_surface()?;
 
     let mut renderer = backend
@@ -787,14 +809,10 @@ fn is_preferred_capture_format(code: Fourcc) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        LIVE_CAPTURE_TICK, asks_to_draw, toplevel_capture_scale, toplevel_damage_tracker,
-        tracks_scale,
-    };
-    use crate::wayland::protocols::kora_image_capture_size::fit_within;
+    use super::{LIVE_CAPTURE_TICK, WindowCapture, asks_to_draw, tracks_scale};
     use smithay::{
         output::OutputModeSource,
-        utils::{Logical, Size, Transform},
+        utils::{Logical, Size},
     };
     use std::time::{Duration, Instant};
 
@@ -811,8 +829,7 @@ mod tests {
             (300, 200),
         ] {
             let window = Size::<i32, Logical>::from(window);
-            let capture = fit_within(window.to_buffer(1, Transform::Normal), hint);
-            let dt = toplevel_damage_tracker(window, capture);
+            let dt = WindowCapture::new(window, 1.5, Some(hint)).damage_tracker();
             let OutputModeSource::Static { size, scale, .. } = dt.mode() else {
                 panic!("a window capture's tracker has a fixed mode");
             };
@@ -828,16 +845,27 @@ mod tests {
     /// A window resized under an unchanged buffer size needs a tracker at its new scale.
     #[test]
     fn a_resized_window_needs_a_new_tracker() {
-        let capture = Size::from((504, 315));
-        let dt = toplevel_damage_tracker(Size::from((1600, 1000)), capture);
-        assert!(tracks_scale(
-            &dt,
-            toplevel_capture_scale(Size::from((1600, 1000)), capture)
-        ));
-        assert!(!tracks_scale(
-            &dt,
-            toplevel_capture_scale(Size::from((800, 500)), capture)
-        ));
+        let hint = Some(Size::from((504, 315)));
+        let large = WindowCapture::new(Size::from((1600, 1000)), 1.0, hint);
+        let small = WindowCapture::new(Size::from((800, 500)), 1.0, hint);
+        assert_eq!(large.size, small.size);
+        let dt = large.damage_tracker();
+        assert!(tracks_scale(&dt, large.scale));
+        assert!(!tracks_scale(&dt, small.scale));
+    }
+
+    /// A window of 1440 by 1068 pixels on a display at 1.5 was captured at 960 by 712.
+    #[test]
+    fn a_window_is_captured_with_all_its_pixels() {
+        let window = Size::from((960, 712));
+        for (scale, pixels) in [(1.0, (960, 712)), (1.5, (1440, 1068)), (2.0, (1920, 1424))] {
+            let capture = WindowCapture::new(window, scale, None);
+            assert_eq!((capture.size.w, capture.size.h), pixels);
+            assert_eq!(capture.scale, scale);
+        }
+        // An odd side is rounded, and the window still drawn at its own scale.
+        let odd = WindowCapture::new(Size::from((961, 713)), 1.5, None);
+        assert_eq!((odd.size.w, odd.size.h, odd.scale), (1442, 1070, 1.5));
     }
 
     /// A clock window behind the overview froze its preview: nothing asked it to draw.

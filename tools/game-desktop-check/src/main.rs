@@ -3,11 +3,15 @@
 //! and then runs CMD, whose window counts as the game's own because the launcher started it. As a
 //! launcher that pauses games does, it asks for the game again each time its desktop is shown, and
 //! when the game opens a window while game mode does not say it shows the game. The game opens one
-//! once a file `$XDG_RUNTIME_DIR/game-window` is there. Prints game mode's `state ACTIVE APP_ID`.
+//! once a file `$XDG_RUNTIME_DIR/game-window` is there, violet and full screen from the start if
+//! `game-window-fills` is there too. Prints game mode's `state ACTIVE APP_ID`.
 //! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`. A game named
-//! `violet` has that colour. It opens no window while a file `$XDG_RUNTIME_DIR/hold-NAME` is there.
+//! `violet` has that colour, and one named `small` opens a small window that it does not fill the
+//! screen with itself, and a violet one later. It opens no window while a file
+//! `$XDG_RUNTIME_DIR/hold-NAME` is there.
 //! With a file `$XDG_RUNTIME_DIR/register-late` it fills the screen before game mode knows of it.
-//! Without CMD a Wayland game prints `keyboard enter|leave`.
+//! Without CMD a Wayland game prints `keyboard enter|leave`. Once a file `$XDG_RUNTIME_DIR/leave-NAME`
+//! is there it leaves full screen.
 //!
 //! `game-desktop-check window APP_ID [fullscreen|grey|header|game|wide|busy]`: a blue window, red when fullscreen, that prints `keyboard
 //! enter|leave`. A `busy` one draws all the time. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
@@ -25,6 +29,8 @@
 //! `game-desktop-check show-desktop`: sets the windows aside, as the taskbar does.
 //!
 //! `game-desktop-check sticky APP_ID`: keeps the window on every desktop.
+//!
+//! `game-desktop-check unfullscreen APP_ID`: takes the window out of full screen, as the taskbar does.
 //!
 //! `game-desktop-check activate APP_ID`: activates the window as a taskbar does.
 //!
@@ -102,7 +108,10 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 use x11rb::{
     connection::Connection as _,
-    protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass},
+    protocol::xproto::{
+        AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, PropMode,
+        WindowClass,
+    },
     wrapper::ConnectionExt as _,
 };
 
@@ -151,6 +160,7 @@ fn main() {
         ["show-desktop"] => show_desktop(),
         ["windowed"] => windowed(),
         ["sticky", app_id] => Client::new().sticky(app_id),
+        ["unfullscreen", app_id] => Client::new().unfullscreen(app_id),
         ["open", app_id] => Client::new().open(app_id),
         ["launcher"] => ask_for_launcher(),
         ["last-game"] => last_game(),
@@ -338,6 +348,11 @@ fn colour_of(name: &str) -> [u8; 3] {
     if name == "violet" { VIOLET } else { RED }
 }
 
+/// The size of a game's window that does not ask for the whole screen.
+fn small(name: &str) -> Option<(u32, u32)> {
+    (name == "small").then_some((500, 300))
+}
+
 fn register(proxy: &zbus::blocking::Proxy<'_>, app_id: u32, pid: rustix::process::Pid) {
     let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
         .expect("the game's pidfd");
@@ -439,6 +454,25 @@ fn wants_window() -> bool {
     std::fs::remove_file(runtime_file("game-window")).is_ok()
 }
 
+/// Whether the game leaves full screen by itself, as some do without the keyboard.
+fn wants_to_leave(name: &str) -> bool {
+    std::fs::remove_file(runtime_file(&format!("leave-{name}"))).is_ok()
+}
+
+/// Whether that window fills the screen from the start.
+fn window_fills() -> bool {
+    std::fs::remove_file(runtime_file("game-window-fills")).is_ok()
+}
+
+/// The colour of the window that the game `name` opens later.
+fn later_colour(name: &str, fills: bool) -> [u8; 3] {
+    if fills || small(name).is_some() {
+        VIOLET
+    } else {
+        RED
+    }
+}
+
 fn opened() {
     File::create(runtime_file("game-window-open")).expect("window file");
     say("game window");
@@ -493,12 +527,11 @@ fn x11_game((app_id, name): (u32, &str)) {
         .expect("pid");
         id
     };
-    let game = window(
-        colour_of(name),
-        screen.width_in_pixels,
-        screen.height_in_pixels,
-        &class(""),
+    let (w, h) = small(name).map_or(
+        (screen.width_in_pixels, screen.height_in_pixels),
+        |(w, h)| (w as u16, h as u16),
     );
+    let game = window(colour_of(name), w, h, &class(""));
     conn.change_property32(
         PropMode::REPLACE,
         game,
@@ -507,14 +540,16 @@ fn x11_game((app_id, name): (u32, &str)) {
         &[app_id],
     )
     .expect("game id");
-    conn.change_property32(
-        PropMode::REPLACE,
-        game,
-        state,
-        AtomEnum::ATOM,
-        &[fullscreen],
-    )
-    .expect("fullscreen");
+    if small(name).is_none() {
+        conn.change_property32(
+            PropMode::REPLACE,
+            game,
+            state,
+            AtomEnum::ATOM,
+            &[fullscreen],
+        )
+        .expect("fullscreen");
+    }
     conn.map_window(game).expect("map");
     conn.flush().expect("flush");
     std::thread::sleep(Duration::from_secs(2));
@@ -532,8 +567,31 @@ fn x11_game((app_id, name): (u32, &str)) {
     say("game mapped");
     while !wants_window() {
         std::thread::sleep(Duration::from_millis(100));
+        if wants_to_leave(name) {
+            let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+            let leave = ClientMessageEvent::new(32, game, state, [0, fullscreen, 0, 1, 0]);
+            conn.send_event(false, screen.root, mask, leave)
+                .expect("leave full screen");
+            conn.flush().expect("flush");
+        }
     }
-    let second = window(RED, 640, 400, &class("-tool"));
+    let fills = window_fills();
+    let (w, h) = if fills {
+        (screen.width_in_pixels, screen.height_in_pixels)
+    } else {
+        (640, 400)
+    };
+    let second = window(later_colour(name, fills), w, h, &class("-tool"));
+    if fills {
+        conn.change_property32(
+            PropMode::REPLACE,
+            second,
+            state,
+            AtomEnum::ATOM,
+            &[fullscreen],
+        )
+        .expect("fullscreen");
+    }
     conn.change_property32(
         PropMode::REPLACE,
         second,
@@ -658,9 +716,12 @@ impl Client {
     fn game(mut self, name: &str) {
         self.app.talks = std::env::var_os(GAME_TALKS).is_some();
         load(name);
-        let (surface, game) = self.toplevel(colour_of(name), (1280, 720), name, None);
-        game.set_fullscreen(None);
-        surface.commit();
+        let size = small(name).unwrap_or((1280, 720));
+        let (surface_of_game, game) = self.toplevel(colour_of(name), size, name, None);
+        if small(name).is_none() {
+            game.set_fullscreen(None);
+        }
+        surface_of_game.commit();
         for _ in 0..60 {
             self.turn();
         }
@@ -669,9 +730,17 @@ impl Client {
         say("game mapped");
         while !wants_window() {
             self.turn();
+            if wants_to_leave(name) {
+                game.unset_fullscreen();
+                surface_of_game.commit();
+            }
         }
         let tool = format!("{name}-tool");
-        let (surface, _second) = self.toplevel(RED, (640, 400), &tool, None);
+        let fills = window_fills();
+        let (surface, second) = self.toplevel(later_colour(name, fills), (640, 400), &tool, None);
+        if fills {
+            second.set_fullscreen(None);
+        }
         surface.commit();
         self.turn();
         opened();
@@ -924,6 +993,17 @@ impl Client {
         manager.set_sticky(&handles[self.position(app_id)]);
         self.turn();
         say("sticky");
+    }
+
+    fn unfullscreen(mut self, app_id: &str) {
+        let manager: zcosmic_toplevel_manager_v1::ZcosmicToplevelManagerV1 = self
+            .globals
+            .bind(&self.qh, 1..=4, ())
+            .expect("toplevel manager");
+        let handles = self.handles();
+        manager.unset_fullscreen(&handles[self.position(app_id)]);
+        self.turn();
+        say("asked to leave full screen");
     }
 
     fn switcher(mut self, app_id: &str) {

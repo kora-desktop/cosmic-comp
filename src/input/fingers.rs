@@ -2,7 +2,10 @@
 
 //! The fingers down on a seat's touch screens, so they can be taken off what they hold.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, MutexGuard},
+};
 
 use smithay::{
     backend::input::{InputTime, TouchSlot},
@@ -10,24 +13,18 @@ use smithay::{
         Seat, SeatHandler,
         touch::{DownEvent, MotionEvent, UpEvent},
     },
-    utils::{Logical, Point},
+    utils::{Logical, Point, Serial},
 };
 
-/// Where each finger was last.
-#[derive(Default)]
-struct Fingers(Mutex<HashMap<TouchSlot, Point<f64, Logical>>>);
+/// The press of each finger, and where it was last.
+type Held = HashMap<TouchSlot, (Serial, Point<f64, Logical>)>;
 
-fn note<D: SeatHandler + 'static>(
-    seat: &Seat<D>,
-    slot: TouchSlot,
-    at: Option<Point<f64, Logical>>,
-) {
+#[derive(Default)]
+struct Fingers(Mutex<Held>);
+
+fn held<D: SeatHandler + 'static>(seat: &Seat<D>) -> MutexGuard<'_, Held> {
     let fingers = seat.user_data().get_or_insert_threadsafe(Fingers::default);
-    let mut fingers = fingers.0.lock().unwrap();
-    match at {
-        Some(at) => fingers.insert(slot, at),
-        None => fingers.remove(&slot),
-    };
+    fingers.0.lock().unwrap()
 }
 
 pub fn down<D: SeatHandler + 'static>(
@@ -36,7 +33,7 @@ pub fn down<D: SeatHandler + 'static>(
     focus: Option<(D::TouchFocus, Point<f64, Logical>)>,
     event: &DownEvent,
 ) {
-    note(seat, event.slot, Some(event.location));
+    held(seat).insert(event.slot, (event.serial, event.location));
     seat.get_touch().unwrap().down(data, focus, event);
 }
 
@@ -46,27 +43,39 @@ pub fn motion<D: SeatHandler + 'static>(
     focus: Option<(D::TouchFocus, Point<f64, Logical>)>,
     event: &MotionEvent,
 ) {
-    note(seat, event.slot, Some(event.location));
+    if let Some((_, location)) = held(seat).get_mut(&event.slot) {
+        *location = event.location;
+    }
     seat.get_touch().unwrap().motion(data, focus, event);
 }
 
+/// Whether the finger with that `slot` is down.
+pub fn is_down<D: SeatHandler + 'static>(seat: &Seat<D>, slot: TouchSlot) -> bool {
+    held(seat).contains_key(&slot)
+}
+
+/// Whether `press` is that of a finger that is down.
+pub fn holds<D: SeatHandler + 'static>(seat: &Seat<D>, press: Serial) -> bool {
+    held(seat).values().any(|(serial, _)| *serial == press)
+}
+
 pub fn up<D: SeatHandler + 'static>(seat: &Seat<D>, data: &mut D, event: &UpEvent) {
-    note(seat, event.slot, None);
+    held(seat).remove(&event.slot);
     seat.get_touch().unwrap().up(data, event);
 }
 
 /// Cancels every finger held on `seat`: what is under one hears no more of it.
 pub fn cancel<D: SeatHandler + 'static>(seat: &Seat<D>, data: &mut D) {
-    let (Some(touch), Some(fingers)) = (seat.get_touch(), seat.user_data().get::<Fingers>()) else {
+    let Some(touch) = seat.get_touch() else {
         return;
     };
-    let held = std::mem::take(&mut *fingers.0.lock().unwrap());
+    let held = std::mem::take(&mut *held(seat));
     if held.is_empty() {
         return;
     }
     // A cancel only reaches fingers with an event since the last frame, so each one first
     // moves to where it already is.
-    for (slot, location) in held {
+    for (slot, (_, location)) in held {
         let time = InputTime::now();
         touch.motion(
             data,

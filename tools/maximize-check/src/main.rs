@@ -1,8 +1,11 @@
-//! `maximize-check show EDGE [--fullscreen] [--auto-hide]`: a panel-like layer bar on EDGE
-//! (bottom, top, left or right) that reserves its width, and a flat-colour window that asks to be
-//! maximized (or fullscreen) before its first commit. Prints `configure W H` each time the window
-//! is drawn at a size the compositor gave it. With `--auto-hide` the bar reserves nothing and
-//! asks the compositor to hide it off EDGE, as the Kora panel does, printing `visible 0|1`.
+//! `maximize-check show EDGE [--fullscreen|--plain] [--drags] [--auto-hide|--hide-while FILE]`: a
+//! panel-like layer bar on EDGE (bottom, top, left or right) that reserves its width, and a
+//! flat-colour window that asks to be maximized (or fullscreen, or for neither) before its first
+//! commit. Prints `configure W H` each time the window is drawn at a size the compositor gave it.
+//! With `--auto-hide` the bar reserves nothing and asks the compositor to hide it off EDGE, as the
+//! Kora panel does, printing `visible 0|1`. With `--hide-while FILE` it does so once FILE appears,
+//! and stays and reserves again once FILE is gone. With `--drags` the window asks to be moved each
+//! time the pointer or a finger presses it.
 //!
 //! `maximize-check rect SHOT [bar]`: `x y w h` of the window's (or bar's) colour in a capture (PPM).
 
@@ -10,13 +13,18 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::fd::AsFd,
+    path::PathBuf,
     process::exit,
+    time::Duration,
 };
 
 use wayland_client::{
-    Connection, Dispatch, QueueHandle, delegate_noop,
+    Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+    protocol::{
+        wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+        wl_surface, wl_touch,
+    },
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
@@ -49,9 +57,18 @@ struct App {
     pending: (i32, i32),
     drawn: (i32, i32),
     files: Vec<File>,
+    drags: Option<(wl_seat::WlSeat, xdg_toplevel::XdgToplevel)>,
 }
 
 impl App {
+    fn pressed(&self, serial: u32) {
+        if let Some((seat, window)) = &self.drags {
+            window._move(seat, serial);
+            println!("asked to be moved");
+            std::io::stdout().flush().ok();
+        }
+    }
+
     fn draw(&mut self, surface: &wl_surface::WlSurface, (w, h): (u32, u32), rgb: [u8; 3]) {
         let dir = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
         let path = format!(
@@ -98,20 +115,33 @@ fn main() {
         Some("show") if args.len() >= 2 => show(
             &args[1],
             args.iter().any(|a| a == "--fullscreen"),
+            args.iter().any(|a| a == "--plain"),
+            args.iter().any(|a| a == "--drags"),
             args.iter().any(|a| a == "--auto-hide"),
+            args.iter()
+                .position(|a| a == "--hide-while")
+                .and_then(|at| args.get(at + 1))
+                .map(PathBuf::from),
         ),
         Some("rect") if args.len() == 2 => rect(&args[1], WINDOW),
         Some("rect") if args.len() == 3 && args[2] == "bar" => rect(&args[1], BAR),
         _ => {
             eprintln!(
-                "usage: maximize-check show bottom|top|left|right [--fullscreen] [--auto-hide] | rect SHOT [bar]"
+                "usage: maximize-check show bottom|top|left|right [--fullscreen|--plain] [--drags] [--auto-hide|--hide-while FILE] | rect SHOT [bar]"
             );
             exit(2);
         }
     }
 }
 
-fn show(edge: &str, fullscreen: bool, auto_hide: bool) {
+fn show(
+    edge: &str,
+    fullscreen: bool,
+    plain: bool,
+    drags: bool,
+    auto_hide: bool,
+    hide_while: Option<PathBuf>,
+) {
     use layer_auto_hide_v1::Edge;
     use zwlr_layer_surface_v1::Anchor;
     let (anchor, vertical, hide_edge) = match edge {
@@ -178,6 +208,31 @@ fn show(edge: &str, fullscreen: bool, auto_hide: bool) {
         layer.set_exclusive_zone(BAR_SIZE as i32);
     }
     bar.commit();
+    if let Some(file) = hide_while {
+        let manager: layer_auto_hide_manager_v1::LayerAutoHideManagerV1 =
+            globals.bind(&qh, 1..=2, ()).expect("layer auto-hide");
+        let hiding = manager.get_auto_hide(&bar, &qh, ());
+        let (conn, bar, layer) = (conn.clone(), bar.clone(), layer.clone());
+        std::thread::spawn(move || {
+            let mut hides = false;
+            loop {
+                std::thread::sleep(Duration::from_millis(10));
+                if file.exists() == hides {
+                    continue;
+                }
+                hides = !hides;
+                if hides {
+                    hiding.set_auto_hide(hide_edge, 4, layer_auto_hide_v1::Mode::Always);
+                    layer.set_exclusive_zone(0);
+                } else {
+                    hiding.unset_auto_hide();
+                    layer.set_exclusive_zone(BAR_SIZE as i32);
+                }
+                bar.commit();
+                conn.flush().expect("flush");
+            }
+        });
+    }
 
     let window = compositor.create_surface(&qh, ());
     let xdg = wm_base.get_xdg_surface(&window, &qh, ());
@@ -186,10 +241,16 @@ fn show(edge: &str, fullscreen: bool, auto_hide: bool) {
     toplevel.set_app_id("maximize-check".into());
     if fullscreen {
         toplevel.set_fullscreen(None);
-    } else {
+    } else if !plain {
         toplevel.set_maximized();
     }
     window.commit();
+    let drags = drags.then(|| {
+        let seat: wl_seat::WlSeat = globals.bind(&qh, 5..=9, ()).expect("wl_seat");
+        seat.get_pointer(&qh, ());
+        seat.get_touch(&qh, ());
+        (seat, toplevel)
+    });
 
     let mut app = App {
         qh,
@@ -201,6 +262,7 @@ fn show(edge: &str, fullscreen: bool, auto_hide: bool) {
         pending: (0, 0),
         drawn: (0, 0),
         files: Vec::new(),
+        drags,
     };
     loop {
         queue.blocking_dispatch(&mut app).expect("dispatch");
@@ -316,6 +378,38 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for App {
     }
 }
 
+impl Dispatch<wl_pointer::WlPointer, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Button { serial, state, .. } = event
+            && state == WEnum::Value(wl_pointer::ButtonState::Pressed)
+        {
+            app.pressed(serial);
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_touch::Event::Down { serial, .. } = event {
+            app.pressed(serial);
+        }
+    }
+}
+
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
     fn event(
         app: &mut Self,
@@ -366,6 +460,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for App {
 }
 
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
+delegate_noop!(App: ignore wl_seat::WlSeat);
 delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore wl_buffer::WlBuffer);

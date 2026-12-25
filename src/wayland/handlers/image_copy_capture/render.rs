@@ -50,10 +50,9 @@ use crate::{
     utils::prelude::{Global, OutputExt, PointExt, PointGlobalExt, RectExt, RectLocalExt, SeatExt},
     wayland::{
         handlers::image_copy_capture::{
-            LIVE_CAPTURE_TICK, ParkedTarget, SessionData, SessionUserData, ask_to_draw,
-            constraints_for_output_sized, constraints_for_toplevel, toplevel_capture_scale,
-            toplevel_capture_size, toplevel_damage_tracker, tracks_scale, workspace_capture_size,
-            workspace_damage_tracker,
+            LIVE_CAPTURE_TICK, ParkedTarget, SessionData, SessionUserData, WindowCapture,
+            ask_to_draw, constraints_for_output_sized, constraints_for_toplevel, tracks_scale,
+            workspace_capture_size, workspace_damage_tracker,
         },
         protocols::{kora_image_capture_size::capture_size_hint, workspace::WorkspaceHandle},
     },
@@ -781,8 +780,8 @@ pub fn render_window_to_buffer(
     let geometry = toplevel.geometry();
     let buffer_size = buffer_dimensions(&buffer).unwrap();
     let hint = capture_size_hint(&session.source());
-    let capture_size = toplevel_capture_size(toplevel, hint);
-    if buffer_size != capture_size {
+    let capture = WindowCapture::of(toplevel, hint);
+    if buffer_size != capture.size {
         let Some(constraints) = constraints_for_toplevel(toplevel, hint, &mut state.backend) else {
             toplevel.clone().remove_session(session);
             return;
@@ -790,19 +789,15 @@ pub fn render_window_to_buffer(
         session.update_constraints(constraints);
 
         if let Some(data) = session.user_data().get::<SessionData>() {
-            *data.lock().unwrap() =
-                SessionUserData::new(toplevel_damage_tracker(geometry.size, capture_size));
+            *data.lock().unwrap() = SessionUserData::new(capture.damage_tracker());
         }
         frame.fail(CaptureFailureReason::BufferConstraints);
         return;
     }
     if let Some(data) = session.user_data().get::<SessionData>() {
         let mut data = data.lock().unwrap();
-        if !tracks_scale(
-            &data.dt,
-            toplevel_capture_scale(geometry.size, capture_size),
-        ) {
-            data.dt = toplevel_damage_tracker(geometry.size, capture_size);
+        if !tracks_scale(&data.dt, capture.scale) {
+            data.dt = capture.damage_tracker();
         }
     }
 
@@ -835,7 +830,7 @@ pub fn render_window_to_buffer(
         common: &mut Common,
         toplevel: &CosmicSurface,
         geometry: Rectangle<i32, Logical>,
-        capture_size: Size<i32, BufferCoords>,
+        capture: WindowCapture,
     ) -> Result<
         (
             RenderOutputResult<'d>,
@@ -850,14 +845,13 @@ pub fn render_window_to_buffer(
         CosmicMappedRenderElement<R>: RenderElement<R>,
     {
         let _capture = CapturePass::begin();
-        // A preview-sized capture draws the window scaled down into it.
-        let scale = toplevel_capture_scale(geometry.size, capture_size);
+        let scale = capture.scale;
         let mut elements: Vec<_> = additional_damage
             .into_iter()
             .filter_map(|rect| {
                 // The damage tracker measures at `scale`, so buffer damage is shrunk back.
                 let logical_rect = rect
-                    .to_logical(1, Transform::Normal, &capture_size)
+                    .to_logical(1, Transform::Normal, &capture.size)
                     .to_f64()
                     .downscale(scale)
                     .to_i32_up();
@@ -875,12 +869,7 @@ pub fn render_window_to_buffer(
         let outputs = shell.outputs().map(|o| o.geometry()).collect::<Vec<_>>();
         let location = pointed_window_geometry(&shell, toplevel, &pointer)
             .filter(|global_geo| global_geo.contains(pointer_loc))
-            .map(|global_geo| {
-                (pointer_loc - global_geo.loc)
-                    .as_logical()
-                    .to_f64()
-                    .upscale(scale)
-            });
+            .map(|global_geo| (pointer_loc - global_geo.loc).as_logical().to_f64());
         std::mem::drop(shell);
 
         if let Some(location) = location {
@@ -917,7 +906,7 @@ pub fn render_window_to_buffer(
                             .placed_offset(pointer.current_location().as_global(), &outputs)
                             .to_f64())
                     .to_i32_round(),
-                    1.0,
+                    scale,
                     blur_strength,
                     &mut |elem| {
                         elements.push(
@@ -1014,7 +1003,7 @@ pub fn render_window_to_buffer(
                     common,
                     toplevel,
                     geometry,
-                    capture_size,
+                    capture,
                 )
             },
         ) {
@@ -1041,7 +1030,7 @@ pub fn render_window_to_buffer(
                     common,
                     toplevel,
                     geometry,
-                    capture_size,
+                    capture,
                 )
             },
         ) {

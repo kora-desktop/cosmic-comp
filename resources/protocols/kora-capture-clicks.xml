@@ -78,16 +78,16 @@
 
     <event name="press">
       <description summary="a pointer button went down inside the source">
-        A pointer button was pressed at x, y in the source's logical
-        coordinates: an output's own logical space with its origin at the
-        output's top-left corner as the user sees it, or a toplevel's window
-        geometry with its origin at the window's top-left corner.
+        A pointer button was pressed at x, y: in an output's own logical
+        space, with its origin at the output's top-left corner as the user
+        sees it, or in the pixels of a toplevel's capture buffer, with its
+        origin at the window's top-left corner.
 
         For a toplevel, a press is reported only when the toplevel is the
         window under the pointer.
       </description>
-      <arg name="x" type="fixed" summary="horizontal position, logical"/>
-      <arg name="y" type="fixed" summary="vertical position, logical"/>
+      <arg name="x" type="fixed" summary="horizontal position"/>
+      <arg name="y" type="fixed" summary="vertical position"/>
       <arg name="button" type="uint" summary="the button, a Linux input event code"/>
     </event>
   </interface>

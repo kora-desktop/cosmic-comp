@@ -83,6 +83,7 @@ use crate::{
         spring::{Spring, SpringParams},
     },
     config::Config,
+    input::press,
     utils::{prelude::*, process::workspaces_enabled, quirks::WORKSPACE_OVERVIEW_NAMESPACE},
     wayland::{
         handlers::{
@@ -546,6 +547,9 @@ pub struct GameMode {
     pub baselayer_appids: Vec<u32>,
     /// The game surface we fullscreened, so we can un-fullscreen it on exit.
     pub game_surface: Option<CosmicSurface>,
+    /// Whether the person filled the screen with that window: only one that fills it too takes
+    /// its place.
+    pub is_chosen: bool,
     pub presentation: std::sync::Arc<crate::backend::render::game::GamePresentation>,
     /// Windows that belong WITH the adopted game and are therefore allowed to
     /// render above it under strict control: its own dialogs, launcher/EULA
@@ -11408,6 +11412,7 @@ impl Shell {
                 (workspace, None)
             };
             workspace.map_fullscreen(&window, &seat, None, None, loop_handle);
+            crate::dbus::game_mode::note_filled(&window, loop_handle);
             if let Some(idx) = own_desktop {
                 if shows_its_fullscreen_desktop(active_handle, workspace_handle) {
                     let _ = self.activate(
@@ -12905,7 +12910,14 @@ impl Shell {
         evlh: &LoopHandle<'static, State>,
         client_initiated: bool,
     ) -> Option<(MoveGrab, Focus)> {
-        if self.overview_mode().0.is_active() {
+        // No desktop holds a window while it moves, only the seat, which has room for one.
+        let moving = |state: &SeatMoveGrabState| state.lock().unwrap().is_some();
+        if self.overview_mode().0.is_active()
+            || seat
+                .user_data()
+                .get::<SeatMoveGrabState>()
+                .is_some_and(moving)
+        {
             return None;
         }
 
@@ -12917,7 +12929,10 @@ impl Shell {
 
         // "Has the input moved yet?" — ask the device that started the grab. The pointer
         // sits wherever it was last left, which for a touch grab is the wrong device.
-        if client_initiated && start_data.distance(start_data.current_location(seat)) < 1. {
+        if client_initiated
+            && let Some(serial) = serial
+            && start_data.distance(start_data.current_location(seat)) < 1.
+        {
             return Some((
                 MoveGrab::delayed(
                     start_data,
@@ -14399,6 +14414,7 @@ impl Shell {
         // Trigger auto-hide for surfaces on the same output.
         self.refresh_auto_hide();
 
+        crate::dbus::game_mode::note_filled(&window, loop_handle);
         Some(KeyboardFocusTarget::Fullscreen(window))
     }
 
@@ -14429,6 +14445,17 @@ impl Shell {
         } else {
             None
         }
+    }
+
+    /// The same for the person, who wants an ordinary window: a game stays one when it is asked for.
+    pub fn leave_fullscreen(
+        &mut self,
+        surface: &CosmicSurface,
+        loop_handle: &LoopHandle<'static, State>,
+    ) -> Option<KeyboardFocusTarget> {
+        let target = self.unfullscreen_request(surface, loop_handle)?;
+        crate::dbus::game_mode::note_windowed(surface);
+        Some(target)
     }
 
     /// Bring `window`'s own fullscreen desktop, hidden on another screen, to `to`, the screen
@@ -15103,11 +15130,8 @@ pub fn check_grab_preconditions(
         };
 
     if let Some(surface) = client_initiated {
-        // Check that this surface has a click or touch down grab.
-        if !match serial {
-            Some(serial) => pointer.has_grab(serial) || touch.has_grab(serial),
-            None => pointer.is_grabbed() | touch.is_grabbed(),
-        } {
+        // The very press that the program names must still hold the window.
+        if serial.is_none_or(|serial| press::held(seat, serial) != Some(serial)) {
             return None;
         }
 
@@ -15696,6 +15720,16 @@ mod desktop_policy_tests {
             assert!(!static_workspaces_requested(off), "{off:?}");
         }
     }
+}
+
+/// Arrange `output`'s layers; true when windows have to be laid out again.
+/// `arrange` tells only of layers that moved, not of room a layer took or gave
+/// back in its place, as a bar that starts to hide does.
+pub fn arrange_layers(output: &Output) -> bool {
+    let mut map = layer_map_for_output(output);
+    let room = map.non_exclusive_zone();
+    let moved = map.arrange();
+    moved || map.non_exclusive_zone() != room
 }
 
 /// How far down to draw `layer`'s buffer of `buffer_height` so its bottom edge

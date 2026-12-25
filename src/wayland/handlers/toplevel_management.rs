@@ -333,7 +333,7 @@ impl ToplevelManagementHandler for State {
         window: &<Self as ToplevelInfoHandler>::Window,
     ) {
         let mut shell = self.common.shell.write();
-        let _ = shell.unfullscreen_request(window, &self.common.event_loop_handle);
+        let _ = shell.leave_fullscreen(window, &self.common.event_loop_handle);
         shell.settle_fullscreen_desktops(&mut self.common.workspace_state.update());
         // don't switch focus because of a programmatic action.
         // If the toplevel-management client intends to focus the now unfullscreened toplevel, it can send an `activate`-request.

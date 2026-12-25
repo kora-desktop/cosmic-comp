@@ -2,7 +2,8 @@
 # A panel-like layer bar and a window stay in a full-screen capture, and a drawer on the overlay
 # layer that marked itself, as GameFrame's quick settings do for their own screenshot, is left
 # out of it while it stays on screen. Once unmarked, without the mark, or from a client that
-# never binds the global, the drawer is captured. Runs CC_BIN in tools/headless.
+# never binds the global, the drawer is captured. The picture of one window has all its pixels on
+# a scaled display. Runs CC_BIN in tools/headless.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 hl=$here/../headless/headless.sh
@@ -43,3 +44,40 @@ check unmarked "$drawer" --exclude --unmark
 check flagless "$drawer"
 check no-global "$drawer" --exclude --no-global
 echo "capture exclusion: ok"
+
+# picture SCALE [--cursor]: the picture a window takes of itself has every pixel it drew, and the
+# pointer where it is on the window.
+picture() {
+	local scale=$1 log said left top x y
+	shift
+	"$hl" scale "$scale"
+	sleep 1
+	"$hl" run "$bin" picture "$@" >/dev/null
+	log=$(ls -t "$CC_STATE"/client-capture-check-*.log | head -n1)
+	for i in $(seq 100); do
+		grep -q "^picture" "$log" && break
+		# Down the middle of the screen, until the pointer is on the window.
+		[ $# = 0 ] || [ $((i % 10)) != 5 ] || "$hl" move 960 $((50 + i * 10))
+		sleep 0.1
+	done
+	sleep 0.2
+	said=$(cat "$log")
+	echo "at $scale: $said"
+	[[ $said =~ ^picture\ ([0-9x]+),\ window\ ([0-9x]+),\ ([0-9]+) ]] || { echo "at $scale: FAILED (no picture)" >&2; exit 1; }
+	[ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] || { echo "at $scale: FAILED (size)" >&2; exit 1; }
+	if [ $# = 0 ]; then
+		[ "${BASH_REMATCH[3]}" = 0 ] || { echo "at $scale: FAILED (not sharp)" >&2; exit 1; }
+		return
+	fi
+	[[ $said =~ drawn\ ([0-9]+),([0-9]+),\ pointer\ ([0-9]+),([0-9]+) ]]
+	left=${BASH_REMATCH[1]} top=${BASH_REMATCH[2]} x=${BASH_REMATCH[3]} y=${BASH_REMATCH[4]}
+	# The image begins up to its hotspot before the pointer.
+	[ $((x - left)) -ge -4 ] && [ $((x - left)) -le 24 ] && [ $((y - top)) -ge -4 ] && [ $((y - top)) -le 24 ] ||
+		{ echo "at $scale: FAILED (pointer)" >&2; exit 1; }
+}
+
+for scale in 1 1.5 2; do
+	picture "$scale"
+	picture "$scale" --cursor
+done
+echo "window pictures: ok"

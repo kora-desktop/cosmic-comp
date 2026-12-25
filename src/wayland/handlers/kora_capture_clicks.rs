@@ -6,12 +6,13 @@ use crate::{
     state::State,
     utils::prelude::{OutputExt, PointExt},
     wayland::{
-        handlers::image_copy_capture::pointed_window_geometry,
+        handlers::image_copy_capture::{WindowCapture, pointed_window_geometry},
         protocols::{
             image_capture_source::ImageCaptureSourceKind,
             kora_capture_clicks::{
                 CaptureClicksHandler, CaptureClicksState, delegate_kora_capture_clicks, press_in,
             },
+            kora_image_capture_size::capture_size_hint,
         },
     },
 };
@@ -45,15 +46,21 @@ pub fn report_press(state: &mut State, seat: &Seat<State>, button: u32) {
         if !capturing {
             continue;
         }
-        let area = match ImageCaptureSourceKind::from_source(&source) {
-            ImageCaptureSourceKind::Output(output) => output.upgrade().map(|o| o.geometry()),
-            ImageCaptureSourceKind::Toplevel(toplevel) => toplevel
-                .upgrade()
-                .and_then(|toplevel| pointed_window_geometry(&shell, &toplevel, &pointer)),
-            ImageCaptureSourceKind::Workspace(_) | ImageCaptureSourceKind::Destroyed => None,
+        let (area, scale) = match ImageCaptureSourceKind::from_source(&source) {
+            ImageCaptureSourceKind::Output(output) => (output.upgrade().map(|o| o.geometry()), 1.0),
+            ImageCaptureSourceKind::Toplevel(toplevel) => {
+                let Some(toplevel) = toplevel.upgrade() else {
+                    continue;
+                };
+                (
+                    pointed_window_geometry(&shell, &toplevel, &pointer),
+                    WindowCapture::of(&toplevel, capture_size_hint(&source)).scale,
+                )
+            }
+            ImageCaptureSourceKind::Workspace(_) | ImageCaptureSourceKind::Destroyed => continue,
         };
         if let Some(local) = area.and_then(|area| press_in(area, at)) {
-            report.press(local.x, local.y, button);
+            report.press(local.x * scale, local.y * scale, button);
         }
     }
 }

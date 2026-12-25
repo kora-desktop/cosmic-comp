@@ -19,6 +19,7 @@ use smithay::{
         SeatState,
         dnd::{DndFocus, Source},
         pointer::{ButtonEvent, MotionEvent},
+        touch::{DownEvent, UpEvent},
     },
     reexports::wayland_server::{
         Display, DisplayHandle,
@@ -37,7 +38,7 @@ use wayland_client::{
         wl_data_device::{self, WlDataDevice},
         wl_data_device_manager::WlDataDeviceManager,
         wl_data_offer::WlDataOffer,
-        wl_data_source::WlDataSource as CSource,
+        wl_data_source::{self, WlDataSource as CSource},
         wl_registry::{self, WlRegistry},
         wl_seat::WlSeat,
         wl_surface::WlSurface as CSurface,
@@ -120,10 +121,20 @@ impl WaylandDndGrabHandler for Server {
         self.drags.push(writer.as_ref().map(Client::id));
         let writer = writer.map(|writer| (Hander::Machine, writer));
         let (source, _) = dnd_hover::carry(&seat, source, writer, Default::default(), None, None);
-        let pointer = seat.get_pointer().unwrap();
-        let start_data = pointer.grab_start_data().unwrap();
-        let grab = DnDGrab::new_pointer(&self.dh, start_data, source, seat);
-        pointer.set_grab(self, grab, serial, Focus::Keep);
+        match type_ {
+            GrabType::Pointer => {
+                let pointer = seat.get_pointer().unwrap();
+                let start_data = pointer.grab_start_data().unwrap();
+                let grab = DnDGrab::new_pointer(&self.dh, start_data, source, seat);
+                pointer.set_grab(self, grab, serial, Focus::Keep);
+            }
+            GrabType::Touch => {
+                let touch = seat.get_touch().unwrap();
+                let start_data = touch.grab_start_data().unwrap();
+                let grab = DnDGrab::new_touch(&self.dh, start_data, source, seat);
+                touch.set_grab(self, grab, serial);
+            }
+        }
     }
 }
 
@@ -150,7 +161,7 @@ struct Globals {
     compositor: Option<WlCompositor>,
     seat: Option<WlSeat>,
     manager: Option<WlDataDeviceManager>,
-    /// What its data device heard of a drag, in order.
+    /// What its data device and its source heard of a drag, in order.
     heard: Vec<&'static str>,
 }
 
@@ -198,11 +209,25 @@ impl wayland_client::Dispatch<WlDataDevice, ()> for Globals {
     ]);
 }
 
+impl wayland_client::Dispatch<CSource, ()> for Globals {
+    fn event(
+        state: &mut Self,
+        _: &CSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_source::Event::Cancelled = event {
+            state.heard.push("cancelled");
+        }
+    }
+}
+
 wayland_client::delegate_noop!(Globals: ignore WlCompositor);
 wayland_client::delegate_noop!(Globals: ignore CSurface);
 wayland_client::delegate_noop!(Globals: ignore WlSeat);
 wayland_client::delegate_noop!(Globals: ignore WlDataDeviceManager);
-wayland_client::delegate_noop!(Globals: ignore CSource);
 wayland_client::delegate_noop!(Globals: ignore WlDataOffer);
 
 /// One connected program: its end of the socket, and the server's name for it.
@@ -265,6 +290,7 @@ impl Rig {
         let mut seats = SeatState::new();
         let mut seat = seats.new_wl_seat(&dh, "seat-0");
         seat.add_pointer();
+        seat.add_touch();
         let server = Server {
             dh: dh.clone(),
             compositor: CompositorState::new::<Server>(&dh),
@@ -334,6 +360,32 @@ impl Rig {
         press.serial
     }
 
+    /// A finger goes down on `surface`. The touch's serial.
+    fn finger_down(&mut self, surface: &WlSurface) -> Serial {
+        let touch = self.seat.get_touch().unwrap();
+        let down = DownEvent {
+            slot: Some(0).into(),
+            location: (5.0, 5.0).into(),
+            serial: SERIAL_COUNTER.next_serial(),
+            time: InputTime::from_millis(0),
+        };
+        let focus = Some((surface.clone(), Point::default()));
+        touch.down(&mut self.server, focus, &down);
+        touch.frame(&mut self.server);
+        down.serial
+    }
+
+    /// The finger is lifted.
+    fn finger_up(&mut self) {
+        let up = UpEvent {
+            slot: Some(0).into(),
+            serial: SERIAL_COUNTER.next_serial(),
+            time: InputTime::from_millis(0),
+        };
+        let touch = self.seat.get_touch().unwrap();
+        touch.up(&mut self.server, &up);
+    }
+
     /// The server's end of `source`, which `app` made.
     fn offered(&self, app: usize, source: &CSource) -> WlDataSource {
         let id = source.id().protocol_id();
@@ -345,9 +397,14 @@ impl Rig {
     fn files_drags_a_list(&mut self) {
         let (window, pressed) = self.surface(FILES);
         let press = self.press(&pressed);
+        self.files_asks(&window, press);
+    }
+
+    /// Files asks for a drag of a file list from `window`, begun by the press `serial` names.
+    fn files_asks(&mut self, window: &CSurface, serial: Serial) {
         let list = self.apps[FILES].file_list();
         let device = self.apps[FILES].device();
-        device.start_drag(Some(&list), &window, None, press.into());
+        device.start_drag(Some(&list), window, None, serial.into());
         self.pump();
     }
 
@@ -397,6 +454,7 @@ fn a_list_offered_over_another_clients_press_is_not_handed_over() {
     device.start_drag(Some(&list), &theirs, None, press.into());
     rig.pump();
     assert!(rig.server.drags.is_empty(), "the drag began");
+    assert_eq!(rig.apps[BOXED].globals.heard, ["cancelled"]);
     assert!(!dnd_hover::carries_list(&rig.seat));
     // Were that drag let through, its list would still be nobody's.
     let offered = rig.offered(BOXED, &list);
@@ -409,6 +467,41 @@ fn a_list_offered_over_another_clients_press_is_not_handed_over() {
     rig.pump();
     assert_eq!(rig.server.drags, [Some(rig.apps[FILES].client.id())]);
     assert!(dnd_hover::carries_list(&rig.seat));
+}
+
+/// A program asked with the serial of its last click while a finger was down. No drag began,
+/// and with no word of that it went on showing one.
+#[test]
+fn a_program_hears_that_its_drag_did_not_begin() {
+    let mut rig = Rig::new();
+    let (window, pressed) = rig.surface(FILES);
+    let click = SERIAL_COUNTER.next_serial();
+    rig.finger_down(&pressed);
+    rig.files_asks(&window, click);
+    assert!(rig.server.drags.is_empty(), "the drag began");
+    assert_eq!(rig.apps[FILES].globals.heard, ["cancelled"]);
+}
+
+#[test]
+fn a_drag_by_a_finger_ends_with_the_finger() {
+    for lifted in [true, false] {
+        let mut rig = Rig::new();
+        let (window, pressed) = rig.surface(FILES);
+        let touched = rig.finger_down(&pressed);
+        rig.files_asks(&window, touched);
+        assert!(dnd_hover::dragging(&rig.seat), "no drag began");
+        assert!(rig.apps[FILES].globals.heard.is_empty());
+
+        if lifted {
+            rig.finger_up();
+        } else {
+            let touch = rig.seat.get_touch().unwrap();
+            touch.cancel(&mut rig.server);
+        }
+        rig.pump();
+        assert!(!dnd_hover::dragging(&rig.seat), "lifted: {lifted}");
+        assert_eq!(rig.apps[FILES].globals.heard, ["cancelled"]);
+    }
 }
 
 /// A drag from an X11 app never begins here, so its drop would hand over a list the last

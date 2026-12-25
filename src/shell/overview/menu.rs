@@ -327,11 +327,7 @@ impl State {
                     on_idle(move |state| {
                         let evlh = state.common.event_loop_handle.clone();
                         let seat = state.common.shell.read().seats.last_active().clone();
-                        let target = state
-                            .common
-                            .shell
-                            .write()
-                            .unfullscreen_request(&surface, &evlh);
+                        let target = state.common.shell.write().leave_fullscreen(&surface, &evlh);
                         if let Some(target) = target {
                             Shell::set_focus(state, Some(&target), &seat, None, false);
                         }
