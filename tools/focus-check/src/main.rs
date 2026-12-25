@@ -1,6 +1,7 @@
 //! `focus-check window`: a flat-colour window that prints `activated true|false` when its
-//! state changes, and `keyboard enter|leave` and `key CODE` as its keyboard focus does. It copies
-//! some text when it first gets the keyboard, and on V prints `paste MIME`, what it was offered.
+//! state changes, `keyboard enter|leave` as its keyboard focus does, and `press CODE` and then
+//! `key CODE` as a key goes down and up. It copies some text when it first gets the keyboard,
+//! and on V prints `paste MIME`, what it was offered.
 //! `offered MIME` is what had come with the keyboard, before any key could. On R it reads the
 //! first picture it was ever offered, though it was offered others since, and prints
 //! `read BYTES`.
@@ -572,6 +573,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_keyboard::Event::Key {
+            key,
+            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+            ..
+        } = event
+        {
+            say(&format!("press {key}"));
+        }
         match event {
             wl_keyboard::Event::Enter {
                 surface, serial, ..
