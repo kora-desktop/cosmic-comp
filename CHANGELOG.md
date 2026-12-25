@@ -1,3 +1,10 @@
+## [2.21.3](https://github.com/kora-desktop/cosmic-comp/compare/v2.21.2...v2.21.3) (2026-12-25)
+
+
+### Bug Fixes
+
+* **capture:** save a window's screenshot at its display's scale ([eeeb0b4](https://github.com/kora-desktop/cosmic-comp/commit/eeeb0b4eec60525d2cc398b7f1a02b9d451e5ea7))
+
 ## [2.21.2](https://github.com/kora-desktop/cosmic-comp/compare/v2.21.1...v2.21.2) (2026-12-25)
 
 
