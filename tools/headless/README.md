@@ -143,6 +143,11 @@ popup of a panel-like bar closes. After an overlay that copies a picture and
 stays up without the keyboard, as a screenshot's flash does, the key is a paste
 and must find that picture, not the text copied before.
 
+`tools/focus-check/check-opening.sh` does the same for typing right after a shortcut that
+opens a surface which takes the keyboard. It fails unless a surface that is slow to come gets
+every key once and in order, and the window gets them when the surface never comes or the
+shortcut is pressed again.
+
 Inside a Kora workspace every client lands in that workspace's realm, which
 shows only while a registry calls it active: the check starts a stand-in one
 (`tools/headless/in-workspace.sh`).
