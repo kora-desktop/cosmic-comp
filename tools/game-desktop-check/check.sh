@@ -725,6 +725,23 @@ if wanted close-windowed; then
 	end
 fi
 
+# With its window on another desktop the launcher comes forward too, or nobody sees the question.
+if wanted close-elsewhere; then
+	begin close-elsewhere
+	start "asker up" asker taken
+	touch "$(cat "$CC_STATE/runtime")/asker-window"
+	saw "$(asker_log)" "keyboard enter" || FAIL "the launcher's window never opens"
+	start "keyboard enter" window windowed.app game
+	start windowed windowed
+	start activated activate windowed.app
+	hidden $red || FAIL "the launcher shows on the game's desktop"
+	"$hl" key super+q
+	asked 1 || FAIL "the launcher is not asked"
+	shows $red 200000 || FAIL "nobody sees the question"
+	window_open windowed.app || FAIL "the game closed though the launcher asks"
+	end
+fi
+
 # A game kept on every desktop hides the launcher, but not while that asks about it.
 if wanted close-kept; then
 	begin close-kept
