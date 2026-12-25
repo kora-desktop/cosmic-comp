@@ -42,7 +42,10 @@ use smithay::{
             LoopHandle, RegistrationToken,
             timer::{TimeoutAction, Timer},
         },
-        drm::control::{Device as ControlDevice, ModeTypeFlags, connector, crtc},
+        drm::{
+            Device as _,
+            control::{Device as ControlDevice, ModeTypeFlags, connector, crtc},
+        },
         gbm::BufferObjectFlags as GbmBufferFlags,
         rustix::fs::OFlags,
         wayland_server::DisplayHandle,
@@ -179,6 +182,16 @@ impl fmt::Debug for InnerDevice {
             .field("link_retrains", &self.link_retrains)
             .field("link_down", &self.link_down)
             .finish()
+    }
+}
+
+/// What a surface thread asks for. Mesa on Adreno accepts realtime, gives the default priority and
+/// still reports realtime, so ask it for high, its highest.
+fn surface_priority(driver: &str) -> ContextPriority {
+    if driver.starts_with("msm") {
+        ContextPriority::High
+    } else {
+        ContextPriority::RealTime
     }
 }
 
@@ -1480,15 +1493,16 @@ impl InnerDevice {
                     )
                 };
 
+                let priority = gbm
+                    .get_driver()
+                    .map_or(ContextPriority::RealTime, |driver| {
+                        surface_priority(&driver.name().to_string_lossy())
+                    });
                 surface.add_node(
                     render_node,
                     GbmAllocator::new(gbm, GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT),
-                    EGLContext::new_shared_with_priority(
-                        &egl.display,
-                        &egl.context,
-                        ContextPriority::RealTime,
-                    )
-                    .context("Failed to create shared EGL context")?,
+                    EGLContext::new_shared_with_priority(&egl.display, &egl.context, priority)
+                        .context("Failed to create shared EGL context")?,
                 );
             }
         }
@@ -1796,5 +1810,14 @@ mod tests {
             "Invalid argument"
         ))));
         assert_eq!(retrains, 0);
+    }
+
+    /// Adreno's driver takes realtime and gives the default priority.
+    #[test]
+    fn a_surface_asks_adreno_for_the_highest_priority_that_counts() {
+        assert_eq!(surface_priority("msm"), ContextPriority::High);
+        for driver in ["amdgpu", "i915", "xe", "nouveau", "nvidia-drm"] {
+            assert_eq!(surface_priority(driver), ContextPriority::RealTime);
+        }
     }
 }
