@@ -54,6 +54,21 @@ fn ordinary_desktop<H: Copy + PartialEq>(
         .map(|desktop| desktop.handle)
 }
 
+/// The desktop that shows when the person leaves a game: the first of `wanted` that is here and
+/// none of the `games`', else an ordinary one.
+fn desktop_beside_games<H: Copy + PartialEq>(
+    desktops: &[DesktopFacts<H>],
+    games: &[GameDesktop<H>],
+    wanted: impl IntoIterator<Item = H>,
+) -> Option<H> {
+    let is_here = |wanted: &H| desktops.iter().any(|desktop| desktop.handle == *wanted);
+    let is_game = |wanted: &H| games.iter().any(|(game, _)| game == wanted);
+    wanted
+        .into_iter()
+        .find(|wanted| is_here(wanted) && !is_game(wanted))
+        .or_else(|| ordinary_desktop(desktops, [], false))
+}
+
 /// A game's desktop, and those its session came from.
 pub type GameDesktop<H> = (H, [Option<H>; 2]);
 
@@ -206,6 +221,31 @@ impl Shell {
                 .filter(|own| own.window == *game || is_registered_game(&own.window))
                 .map(|own| own.home)
         })
+    }
+
+    /// The desktop of `output` that shows when the person leaves the game on it, made when every
+    /// other one is a game's: the one it was started from can be gone or another game's by now.
+    pub fn desktop_beside_games(
+        &mut self,
+        output: &Output,
+        state: &mut WorkspaceUpdateGuard<'_, State>,
+    ) -> Option<usize> {
+        let games = self.game_desktops();
+        let desktops: Vec<_> = self
+            .workspaces()
+            .spaces_for_output(output)
+            .map(|workspace| DesktopFacts {
+                handle: workspace.handle,
+                taken: games.iter().any(|(game, _)| *game == workspace.handle)
+                    || (workspace.get_fullscreen_surfaces())
+                        .any(|fullscreen| app_id_of(&fullscreen.surface) != 0),
+                empty: workspace.is_empty(),
+            })
+            .collect();
+        let wanted = [self.game_mode.home_workspace, self.game_mode.came_from];
+        let desktop = desktop_beside_games(&desktops, &games, wanted.into_iter().flatten())
+            .or_else(|| self.add_desktop(output, state))?;
+        self.workspaces().idx_for_handle(output, &desktop)
     }
 
     /// The empty desktop of `output` a game takes, if one is free.
@@ -435,7 +475,8 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::{
-        DesktopFacts, desktop_before_games, free_desktop, home_off_game, ordinary_desktop,
+        DesktopFacts, desktop_before_games, desktop_beside_games, free_desktop, home_off_game,
+        ordinary_desktop,
     };
 
     const MAIN: u32 = 1;
@@ -529,6 +570,37 @@ mod tests {
         ];
         let games = [(GAME, [None, None]), (SECOND, [None, None])];
         assert_eq!(home_off_game(&desktops, MAIN, SECOND, &games), Some(MAIN));
+    }
+
+    /// The second game takes the empty desktop that the first was started from. Leaving one of
+    /// them then showed the other.
+    #[test]
+    fn leaving_a_game_never_shows_another_one() {
+        let started_from = Some(MAIN);
+        for count in 1..=3 {
+            // Three games' desktops, with the start's among them or not.
+            for first in [MAIN, GAME] {
+                let games: Vec<_> = (0..count).map(|n| (first + 10 * n, [None; 2])).collect();
+                let of_games = || games.iter().map(|(game, _)| desktop(*game, true, false));
+                let shown = |others: &[DesktopFacts<u32>]| {
+                    let desktops: Vec<_> = of_games().chain(others.iter().copied()).collect();
+                    desktop_beside_games(&desktops, &games, started_from)
+                };
+                let start_is_a_games = first == MAIN;
+                assert_eq!(shown(&[]), None, "one is made");
+                assert_eq!(shown(&[desktop(SPARE, false, true)]), Some(SPARE));
+                let others = [desktop(SPARE, false, true), desktop(SECOND, false, false)];
+                assert_eq!(
+                    shown(&others),
+                    Some(SECOND),
+                    "with windows before an empty one"
+                );
+                if !start_is_a_games {
+                    let others = [others[0], others[1], desktop(MAIN, false, true)];
+                    assert_eq!(shown(&others), Some(MAIN));
+                }
+            }
+        }
     }
 
     /// The game's own desktop counted as the one it came from, so quitting the game started over it

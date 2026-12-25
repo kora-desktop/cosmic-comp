@@ -253,15 +253,14 @@ fn game_left_session(active: bool, shown: Option<u32>, next: u32) -> bool {
 /// Where Play comes forward when asked for during a game on `game_output`: on the screen it
 /// is on, given as that screen and Play's desktop. Taking the game's screen when Play was on
 /// another left focus on an empty desktop there, so the next Super opened the desktop launcher.
-/// With no Play window, the game's screen goes to `home`.
-pub(crate) fn launcher_destination<W: Copy>(
+/// With no Play window, the game's screen goes to a desktop without a game.
+pub(crate) fn launcher_destination<W>(
     game_output: &Output,
     launcher: Option<(&Output, W)>,
-    home: Option<W>,
 ) -> (Output, Option<W>) {
     match launcher {
         Some((on, desktop)) => (on.clone(), Some(desktop)),
-        None => (game_output.clone(), home),
+        None => (game_output.clone(), None),
     }
 }
 
@@ -3758,8 +3757,7 @@ impl State {
     /// app stays fullscreen on its own workspace.
     pub fn toggle_game_mode_desktop(&mut self) {
         let mut shell = self.common.shell.write();
-        let (Some(output), Some(game_ws)) =
-            (shell.game_mode.output.clone(), shell.game_mode.workspace)
+        let (Some(output), Some(_)) = (shell.game_mode.output.clone(), shell.game_mode.workspace)
         else {
             return;
         };
@@ -3769,24 +3767,10 @@ impl State {
             return;
         }
 
-        // The workspace game mode was entered from, else any that no game-mode app
-        // holds fullscreen.
-        let desktop = shell
-            .game_mode
-            .home_workspace
-            .filter(|home| *home != game_ws)
-            .and_then(|home| shell.workspaces().idx_for_handle(&output, &home))
-            .or_else(|| {
-                shell
-                    .workspaces()
-                    .spaces_for_output(&output)
-                    .position(|ws| {
-                        ws.handle != game_ws
-                            && ws
-                                .get_fullscreen_surfaces()
-                                .all(|f| app_id_of(&f.surface) == 0)
-                    })
-            });
+        let desktop = {
+            let mut state = self.common.workspace_state.update();
+            shell.desktop_beside_games(&output, &mut state)
+        };
         let Some(idx) = desktop else {
             warn!(target: GAMING_TARGET, "no desktop workspace to switch to from game mode");
             return;
@@ -3910,15 +3894,13 @@ impl State {
             }
             let launcher =
                 find_game_surface(&shell, LAUNCHER_APP_ID).filter(|(_, ws, ..)| *ws != game_ws);
-            let (on, desktop) = launcher_destination(
-                &output,
-                launcher.as_ref().map(|(_, ws, on, _)| (on, *ws)),
-                shell.game_mode.home_workspace.filter(|ws| *ws != game_ws),
-            );
+            let (on, desktop) =
+                launcher_destination(&output, launcher.as_ref().map(|(_, ws, on, _)| (on, *ws)));
             let target = desktop
                 .and_then(|ws| shell.workspaces().idx_for_handle(&on, &ws))
                 .or_else(|| {
-                    (shell.workspaces().spaces_for_output(&on)).position(|ws| ws.handle != game_ws)
+                    let mut state = self.common.workspace_state.update();
+                    shell.desktop_beside_games(&on, &mut state)
                 });
             let Some(idx) = target else {
                 return;

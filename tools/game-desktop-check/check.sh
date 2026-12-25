@@ -50,7 +50,7 @@ FAIL() {
 	fail=$((fail + 1)) ok=0
 	[ ! -e "$CC_STATE/shot.ppm" ] || cp "$CC_STATE/shot.ppm" "$CC_STATE/fail-$fail.ppm"
 }
-blue=2050e0 red=e02020 green=20c040 violet=9030d0
+blue=2050e0 red=e02020 green=20c040 violet=9030d0 grey=808080
 
 # apart: the window and the game are on two desktops.
 apart() {
@@ -755,6 +755,44 @@ for kind in x11 wayland; do
 		game_off
 		end
 	fi
+
+	# With one, two or three games that fill the screen, the launcher whose window is gone is asked
+	# for: each time a desktop without a game comes, whether the one the first game was started from
+	# holds a window or is another game's by now. Also with two displays.
+	for return in 1 2 3 1-empty 2-empty 3-empty 2-empty-displays; do
+		wanted "$kind-return-$return" || continue
+		case $return in
+		*-displays) begin "$kind-return-$return" CC_OUTPUTS=2 CC_SIZE=2560x720 ;;
+		*) begin "$kind-return-$return" ;;
+		esac
+		[ "$return" != "${return%-empty*}" ] || start "keyboard enter" window start.app grey
+		start "on screen: " running-games
+		running=$log
+		start "keyboard enter" window inc.kora.grid fullscreen
+		launcher=$log games=()
+		returned() {
+			start "asked for the launcher" launcher
+			hidden $red || FAIL "a red game is on screen $1"
+			[ "$(pixels $violet)" -lt 100 ] || FAIL "the violet game is on screen $1"
+			on_screen || FAIL "a game counts as on screen $1"
+			[ "$return" != "${return%-empty*}" ] || shows $grey 100000 || FAIL "the first desktop does not show $1"
+		}
+		for game in $(printf '%s\n' first violet third | head -n "${return%%-*}"); do
+			[ ${#games[@]} = 0 ] || returned "before $game"
+			start "game mode" play "$kind" "2:$game"
+			saw "$log" "game mapped" || FAIL "the $game game never started"
+			games+=("$(game_process)")
+			[ ${#games[@]} -gt 1 ] || quit inc.kora.grid "$launcher"
+			on_screen "${games[-1]}" || FAIL "the $game game is not on screen"
+		done
+		returned "after the last one"
+		for game in "${games[@]}"; do
+			start "asked to show" show-game "$game"
+			on_screen "$game" || FAIL "a game does not come when it is asked for"
+			returned "after it was asked for"
+		done
+		end
+	done
 
 	# An app opened while the game is on screen comes up on a desktop of its own.
 	if wanted "$kind-opened"; then
