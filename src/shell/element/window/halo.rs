@@ -165,7 +165,7 @@ pub(super) fn perform_action(
                 .unwrap_or_else(|| shell.seats.last_active().clone());
             // Fullscreen surfaces are no longer in the normal mapped-window list.
             // Restore that state first, including its saved output/workspace and size.
-            let restored = shell.unfullscreen_request(surface, &state.common.event_loop_handle);
+            let restored = shell.leave_fullscreen(surface, &state.common.event_loop_handle);
             shell.settle_fullscreen_desktops(&mut state.common.workspace_state.update());
             if restored.is_none()
                 && let Some(mapped) = shell.element_for_surface(surface).cloned()
@@ -184,7 +184,7 @@ pub(super) fn perform_action(
                 .unwrap_or_else(|| shell.seats.last_active().clone());
             let mut workspace_state = state.common.workspace_state.update();
             let target = if surface.is_fullscreen(false) {
-                let target = shell.unfullscreen_request(surface, &state.common.event_loop_handle);
+                let target = shell.leave_fullscreen(surface, &state.common.event_loop_handle);
                 shell.settle_fullscreen_desktops(&mut workspace_state);
                 target
             } else {

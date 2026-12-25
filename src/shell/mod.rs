@@ -14431,6 +14431,16 @@ impl Shell {
         }
     }
 
+    /// The same for the person, who wants an ordinary window: a game stays one when it is asked for.
+    pub fn leave_fullscreen(
+        &mut self,
+        surface: &CosmicSurface,
+        loop_handle: &LoopHandle<'static, State>,
+    ) -> Option<KeyboardFocusTarget> {
+        crate::dbus::game_mode::note_windowed(surface);
+        self.unfullscreen_request(surface, loop_handle)
+    }
+
     /// Bring `window`'s own fullscreen desktop, hidden on another screen, to `to`, the screen
     /// that asked for it. Returns its index there for the caller to show. One on screen and a
     /// game stay put.

@@ -593,6 +593,29 @@ for kind in x11 wayland; do
 		end
 	done
 
+	# A game that leaves full screen by itself once another one has game mode fills the screen again,
+	# in game mode, when it is asked for.
+	if wanted "$kind-leaves-by-itself"; then
+		begin "$kind-leaves-by-itself"
+		start "keyboard enter" window start.app grey
+		start "mode false false" mode
+		mode=$log
+		start "game mode" play "$kind" 2:first
+		saw "$log" "game mapped" || FAIL "the first game never started"
+		first=$(game_process)
+		start "game mode" play "$kind" 2:violet
+		saw "$log" "game mapped" || FAIL "the second game never started"
+		shows $violet 700000 || FAIL "the second game does not fill the screen"
+		touch "$(cat "$CC_STATE/runtime")/leave-first"
+		sleep 1
+		mode_is true true || FAIL "the second game loses game mode"
+		start "asked to show" show-game "$first"
+		saw "$log" "shown true" || FAIL "the answer is not that the first game is shown"
+		shows $red 700000 || FAIL "the first game does not fill the screen again"
+		mode_is true true || FAIL "the first game comes without game mode"
+		end
+	fi
+
 	# With a game behind and none in game mode, one that ends before it has a window brings the other
 	# neither in front nor to game mode.
 	if wanted "$kind-game-fails"; then

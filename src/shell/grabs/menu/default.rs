@@ -608,7 +608,7 @@ pub fn fullscreen_items(window: &CosmicSurface, config: &Config) -> impl Iterato
                 handle.insert_idle(move |state| {
                     let mut shell = state.common.shell.write();
                     if let Some(target) =
-                        shell.unfullscreen_request(&window, &state.common.event_loop_handle)
+                        shell.leave_fullscreen(&window, &state.common.event_loop_handle)
                     {
                         shell
                             .settle_fullscreen_desktops(&mut state.common.workspace_state.update());

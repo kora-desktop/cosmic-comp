@@ -7,7 +7,8 @@
 //! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`. A game named
 //! `violet` has that colour. It opens no window while a file `$XDG_RUNTIME_DIR/hold-NAME` is there.
 //! With a file `$XDG_RUNTIME_DIR/register-late` it fills the screen before game mode knows of it.
-//! Without CMD a Wayland game prints `keyboard enter|leave`.
+//! Without CMD a Wayland game prints `keyboard enter|leave`. Once a file `$XDG_RUNTIME_DIR/leave-NAME`
+//! is there it leaves full screen.
 //!
 //! `game-desktop-check window APP_ID [fullscreen|grey|header|game|wide|busy]`: a blue window, red when fullscreen, that prints `keyboard
 //! enter|leave`. A `busy` one draws all the time. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
@@ -102,7 +103,10 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 use x11rb::{
     connection::Connection as _,
-    protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass},
+    protocol::xproto::{
+        AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, PropMode,
+        WindowClass,
+    },
     wrapper::ConnectionExt as _,
 };
 
@@ -439,6 +443,11 @@ fn wants_window() -> bool {
     std::fs::remove_file(runtime_file("game-window")).is_ok()
 }
 
+/// Whether the game leaves full screen by itself, as some do without the keyboard.
+fn wants_to_leave(name: &str) -> bool {
+    std::fs::remove_file(runtime_file(&format!("leave-{name}"))).is_ok()
+}
+
 fn opened() {
     File::create(runtime_file("game-window-open")).expect("window file");
     say("game window");
@@ -532,6 +541,13 @@ fn x11_game((app_id, name): (u32, &str)) {
     say("game mapped");
     while !wants_window() {
         std::thread::sleep(Duration::from_millis(100));
+        if wants_to_leave(name) {
+            let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+            let leave = ClientMessageEvent::new(32, game, state, [0, fullscreen, 0, 1, 0]);
+            conn.send_event(false, screen.root, mask, leave)
+                .expect("leave full screen");
+            conn.flush().expect("flush");
+        }
     }
     let second = window(RED, 640, 400, &class("-tool"));
     conn.change_property32(
@@ -658,9 +674,9 @@ impl Client {
     fn game(mut self, name: &str) {
         self.app.talks = std::env::var_os(GAME_TALKS).is_some();
         load(name);
-        let (surface, game) = self.toplevel(colour_of(name), (1280, 720), name, None);
+        let (surface_of_game, game) = self.toplevel(colour_of(name), (1280, 720), name, None);
         game.set_fullscreen(None);
-        surface.commit();
+        surface_of_game.commit();
         for _ in 0..60 {
             self.turn();
         }
@@ -669,6 +685,10 @@ impl Client {
         say("game mapped");
         while !wants_window() {
             self.turn();
+            if wants_to_leave(name) {
+                game.unset_fullscreen();
+                surface_of_game.commit();
+            }
         }
         let tool = format!("{name}-tool");
         let (surface, _second) = self.toplevel(RED, (640, 400), &tool, None);

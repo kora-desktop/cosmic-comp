@@ -59,6 +59,8 @@ pub struct RegisteredGameProcess {
     pub workspace: Option<String>,
     /// Game mode has shown it.
     shown: AtomicBool,
+    /// The person or its launcher made it an ordinary window after that.
+    windowed: AtomicBool,
 }
 
 struct RegisteredGameTag(Mutex<std::sync::Weak<RegisteredGameProcess>>);
@@ -82,19 +84,30 @@ impl RegisteredGameProcess {
     }
 }
 
+fn registered_game(surface: &CosmicSurface) -> Option<Arc<RegisteredGameProcess>> {
+    let tag = surface.user_data().get::<RegisteredGameTag>()?;
+    tag.0.lock().unwrap().upgrade()
+}
+
 /// Notes that game mode shows the game of `surface`.
 fn note_shown(surface: &CosmicSurface) {
-    if let Some(tag) = surface.user_data().get::<RegisteredGameTag>()
-        && let Some(process) = tag.0.lock().unwrap().upgrade()
-    {
+    if let Some(process) = registered_game(surface) {
         process.shown.store(true, Ordering::Relaxed);
+        process.windowed.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Notes that the game of `surface` is to be an ordinary window. One that left full screen by
+/// itself, as some do without the keyboard, is not: it fills the screen again with game mode.
+pub fn note_windowed(surface: &CosmicSurface) {
+    if let Some(process) = registered_game(surface) {
+        process.windowed.store(true, Ordering::Relaxed);
     }
 }
 
 /// The process id of the registered game `surface` belongs to, while it runs.
 pub fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
-    let tag = surface.user_data().get::<RegisteredGameTag>()?;
-    let process = tag.0.lock().unwrap().upgrade()?;
+    let process = registered_game(surface)?;
     process.alive().then_some(process.pid)
 }
 
@@ -2126,7 +2139,11 @@ impl State {
                         // One that registers again, as after its controller's restart, is up.
                         let known = (shell.game_processes.iter())
                             .find(|entry| entry.pid == pid && entry.alive())
-                            .map(|entry| entry.shown.load(Ordering::Relaxed));
+                            .cloned();
+                        let was = |flag: fn(&RegisteredGameProcess) -> &AtomicBool| {
+                            let known = known.as_deref().map(flag);
+                            AtomicBool::new(known.is_some_and(|flag| flag.load(Ordering::Relaxed)))
+                        };
                         shell
                             .game_processes
                             .retain(|entry| entry.pid != pid && entry.alive());
@@ -2135,7 +2152,8 @@ impl State {
                             pid,
                             pidfd,
                             workspace: crate::workspace_tag::of_pid(pid),
-                            shown: AtomicBool::new(known.unwrap_or_default()),
+                            shown: was(|entry| &entry.shown),
+                            windowed: was(|entry| &entry.windowed),
                         }));
                         shell.refresh_game_processes();
                         if known.is_some() {
@@ -2194,10 +2212,7 @@ impl State {
                 if let GameModeCommand::ExitSession(id) = *cmd {
                     self.with_game_session(
                         |shell, _| shell.game_session_by_id(id),
-                        |state| {
-                            state.exit_game_mode();
-                            state.refresh_game_mode_state();
-                        },
+                        |state| state.exit_game_mode_asked_for(),
                     );
                     return;
                 }
@@ -2247,10 +2262,7 @@ impl State {
             GameModeCommand::ExitSession(id) => {
                 self.with_game_session(
                     |shell, _| shell.game_session_by_id(id),
-                    |state| {
-                        state.exit_game_mode();
-                        state.refresh_game_mode_state();
-                    },
+                    |state| state.exit_game_mode_asked_for(),
                 );
             }
             GameModeCommand::Enter { app_id } => {
@@ -2260,8 +2272,7 @@ impl State {
             }
             GameModeCommand::Exit => {
                 debug!(target: GAMING_TARGET, "cmd: exit game mode");
-                self.exit_game_mode();
-                self.refresh_game_mode_state();
+                self.exit_game_mode_asked_for();
             }
             GameModeCommand::SetFpsLimit(fps) => {
                 bridge.shared().lock().unwrap().fps_limit = fps;
@@ -2759,6 +2770,7 @@ impl State {
             let loop_handle = self.common.event_loop_handle.clone();
             let mut shell = self.common.shell.write();
             let _ = shell.fullscreen_request(&game, output, &loop_handle);
+            note_shown(&game);
             // Fullscreening configures the output's size, so the spoof has to be sent again.
             shell.game_mode.spoof_requested = None;
         }
@@ -3665,6 +3677,15 @@ impl State {
         }
     }
 
+    /// The controller ends game mode and lets its game go on as an ordinary window.
+    fn exit_game_mode_asked_for(&mut self) {
+        if let Some(game) = &self.common.shell.read().game_mode.game_surface {
+            note_windowed(game);
+        }
+        self.exit_game_mode();
+        self.refresh_game_mode_state();
+    }
+
     /// Fully leave game mode: un-fullscreen the current app (so its clean
     /// game-mode workspace empties and auto-reaps) and return to the normal
     /// desktop workspace we entered from. Nothing was minimized, so there is
@@ -3971,11 +3992,10 @@ impl State {
         }
     }
 
-    /// Bring the game registered with `process` to the front, in game mode when it fills the
-    /// screen or game mode has not shown it yet. One the person made an ordinary window stays one,
-    /// and comes as with a press in the taskbar. Whether it has a window.
+    /// Bring the game registered with `process` to the front, in game mode. One the person made an
+    /// ordinary window stays one, and comes as with a press in the taskbar. Whether it has a window.
     pub fn show_game(&mut self, process: u32) -> bool {
-        let (window, session, workspace, shown) = {
+        let (window, session, workspace, windowed) = {
             let shell = self.common.shell.read();
             let windows = (shell.every_window().map(|(window, _)| window))
                 .filter(|window| registered_game_pid(window) == Some(process))
@@ -3989,10 +4009,10 @@ impl State {
                 .find(|(game, ..)| *game == process)
                 .map_or(0, |(_, _, session, ..)| session);
             let game = (shell.game_processes.iter()).find(|game| game.pid == process);
-            let shown = game.is_some_and(|game| game.shown.load(Ordering::Relaxed));
+            let windowed = game.is_some_and(|game| game.windowed.load(Ordering::Relaxed));
             let workspace = (game.and_then(|game| game.workspace.clone()))
                 .or_else(|| shell.client_workspace(&window));
-            (window, session, workspace, shown)
+            (window, session, workspace, windowed)
         };
         info!(target: GAMING_TARGET, process, session, "showing the game asked for");
         if session != 0 {
@@ -4018,7 +4038,7 @@ impl State {
         }
         let dh = self.common.display_handle.clone();
         ToplevelManagementHandler::unminimize(self, &dh, &window);
-        if shown && !window.is_fullscreen(false) {
+        if windowed && !window.is_fullscreen(false) {
             ToplevelManagementHandler::activate(self, &dh, &window, None);
             return true;
         }
@@ -4923,6 +4943,7 @@ mod tests {
                 pidfd: Arc::new(rustix::process::pidfd_open(process, flags).unwrap()),
                 workspace: None,
                 shown: AtomicBool::default(),
+                windowed: AtomicBool::default(),
             })
         };
         let found = |processes: &[_], pid| nearest_registered(processes, pid).map(|p| p.pid);

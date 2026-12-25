@@ -1116,7 +1116,7 @@ impl State {
                             return;
                         }
                         if let Some(target) =
-                            shell.unfullscreen_request(&surface, &self.common.event_loop_handle)
+                            shell.leave_fullscreen(&surface, &self.common.event_loop_handle)
                         {
                             shell.settle_fullscreen_desktops(
                                 &mut self.common.workspace_state.update(),
