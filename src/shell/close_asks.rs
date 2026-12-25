@@ -27,7 +27,7 @@ use crate::{
     },
     logger::GAMING_TARGET,
     state::State,
-    wayland::protocols::workspace::{State as WState, WorkspaceHandle},
+    wayland::protocols::workspace::{State as WState, WorkspaceHandle, WorkspaceUpdateGuard},
 };
 
 /// How long a window waits for the launcher's answer. Without a graphics card it may take a second
@@ -175,6 +175,8 @@ pub struct CloseAsks<W, K> {
     coming: Vec<Coming<W, K>>,
     /// Until the question is over, or the person went to another window from it.
     asked: Vec<Asked<W>>,
+    /// The slide that brought a launcher's desktop up, and the game asked about.
+    slid: Option<(Instant, W)>,
     last_request: u32,
 }
 
@@ -186,6 +188,7 @@ impl<W, K> Default for CloseAsks<W, K> {
             open: Vec::new(),
             coming: Vec::new(),
             asked: Vec::new(),
+            slid: None,
             last_request: 0,
         }
     }
@@ -340,6 +343,13 @@ impl<W: Clone + PartialEq, K: Clone + PartialEq> CloseAsks<W, K> {
         self.open.retain(|open| keep(&open.window));
         self.coming.retain(|coming| keep(&coming.game));
         self.asked.retain(|asked| keep(&asked.game));
+        self.slid.take_if(|(_, game)| !keep(game));
+    }
+
+    /// Whether a press in `window`, on the desktop that `slide` takes away, keeps the person
+    /// there: the slide is that of a question, and the press not a second one on the game's Close.
+    fn stays_in(&self, window: &W, slide: Instant) -> bool {
+        (self.slid.as_ref()).is_some_and(|(begun, game)| *begun == slide && game != window)
     }
 
     /// `asker` asks about `game` and has no window in `realm` yet.
@@ -579,6 +589,29 @@ impl Shell {
         )
     }
 
+    /// The person pressed in `window`. When a question slides its desktop away, they stay there
+    /// and the question waits behind.
+    pub fn stay_with(
+        &mut self,
+        window: &CosmicSurface,
+        marks: &mut WorkspaceUpdateGuard<'_, State>,
+    ) {
+        let left = self.workspaces().sets.iter().find_map(|(output, set)| {
+            let Some((from, WorkspaceDelta::Shortcut(slide))) = set.previously_active else {
+                return None;
+            };
+            let stays = self.close_asks.stays_in(window, slide)
+                && windows_on(set.workspaces.get(from)?).any(|w| w == *window);
+            stays.then(|| (output.clone(), from, set.workspaces[set.active].handle))
+        });
+        if let Some((output, idx, launchers)) = left
+            && (self.activate(&output, idx, WorkspaceDelta::new_shortcut(), marks)).is_ok()
+        {
+            info!(target: GAMING_TARGET, "the person went on; the launcher's question waits behind");
+            marks.add_workspace_state(&launchers, WState::Urgent);
+        }
+    }
+
     /// Whether the launcher draws its question over `game`: game mode has it on the screen.
     /// Over one in an ordinary window, also one kept on every desktop, it has to come forward.
     fn launcher_draws_over(&self, game: &CosmicSurface, desktop: &WorkspaceHandle) -> bool {
@@ -751,6 +784,12 @@ impl State {
                     &mut self.common.workspace_state.update(),
                 );
             }
+            let set = shell.workspaces().sets.get(&output);
+            let slid = match set.and_then(|set| set.previously_active) {
+                Some((_, WorkspaceDelta::Shortcut(slide))) => Some((slide, game.clone())),
+                _ => None,
+            };
+            shell.close_asks.slid = slid;
             let target = match shell.element_for_surface(&launcher) {
                 Some(mapped) => {
                     mapped.focus_window(&launcher);
@@ -1154,6 +1193,22 @@ mod tests {
     fn a_prompt_that_opened_since_is_not_disturbed() {
         assert_eq!(after_a_close_in_the_menu(&['p'], None), Comes::Marked);
         assert_eq!(after_a_close_in_the_menu(&['m', 'p'], None), Comes::Marked);
+    }
+
+    #[test]
+    fn a_press_beside_the_game_while_its_question_slides_in_keeps_the_person_there() {
+        let (mut asks, now) = asking();
+        let earlier = now - Duration::from_secs(1);
+        assert!(!asks.stays_in(&5, now), "no question slid in");
+        asks.slid = Some((now, 1));
+        assert!(asks.stays_in(&5, now));
+        assert!(
+            !asks.stays_in(&1, now),
+            "a double click on the game's Close"
+        );
+        assert!(!asks.stays_in(&5, earlier), "the person's own slide");
+        asks.retain(|window| *window != 1);
+        assert!(!asks.stays_in(&5, now), "the game is gone");
     }
 
     #[test]

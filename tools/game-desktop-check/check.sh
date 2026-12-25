@@ -337,6 +337,38 @@ for kind in x11 wayland; do
 		end
 	fi
 
+	# A click in the window beside while the desktop with the question slides in: the person stays
+	# in that window. A click that comes too late to reach it is tried again.
+	if wanted "$kind-close-click-beside"; then
+		for _ in $(seq 8); do
+			begin "$kind-close-click-beside"
+			start "keyboard enter" window start.app grey wide
+			beside=$log
+			start "keyboard enter" window other.app
+			start "game mode" play "$kind" 4242
+			saw "$log" "game mapped" || FAIL "the game never started"
+			start "asker up" asker taken
+			start activated activate other.app
+			shows $blue 200000 || FAIL "the other window does not show"
+			start "asked to close" close game
+			asker=$(asker_log)
+			saw "$asker" answered || FAIL "the launcher never answered"
+			"$hl" move 300 400
+			enters=$(grep -c "keyboard enter" "$beside" || true)
+			touch "$(cat "$CC_STATE/runtime")/asker-window"
+			for _ in $(seq 1000); do ! grep -qx "keyboard enter" "$asker" || break; sleep 0.002; done
+			"$hl" press; "$hl" release
+			sleep 1
+			[ "$(grep -c "keyboard enter" "$beside" || true)" = "$enters" ] || break
+			"$hl" down
+		done
+		grep -qx "keyboard enter" "$asker" || FAIL "the launcher's window does not have the keyboard"
+		has_keyboard "$beside" || FAIL "the window that was clicked does not have the keyboard"
+		! has_keyboard "$asker" || FAIL "the launcher took the keyboard back"
+		hidden $red || FAIL "the question is over the window that was clicked"
+		end
+	fi
+
 	# Close is pressed in a menu that stays open: the launcher comes up behind it, and has the
 	# keyboard once it closes. A question that opened since is not disturbed, also over that menu,
 	# nor is a panel that is typed in.

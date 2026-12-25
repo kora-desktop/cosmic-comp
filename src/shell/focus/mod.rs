@@ -288,6 +288,10 @@ impl Shell {
                 return;
             }
             shell.end_aside_for(&window.clone().into(), &output);
+            if serial.is_some() {
+                let marks = &mut state.common.workspace_state.update();
+                shell.stay_with(&window.window(), marks);
+            }
             shell.append_focus_stack(window, seat);
             drop(shell);
         }
