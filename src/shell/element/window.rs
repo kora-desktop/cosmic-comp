@@ -2186,7 +2186,10 @@ impl Program for CosmicWindowInternal {
                     });
                 }
             }
-            Message::Close => self.window.close(),
+            Message::Close => {
+                let surface = self.window.clone();
+                loop_handle.insert_idle(move |state| state.close_by_person(surface));
+            }
             Message::RunChip => {
                 let surface = self.window.clone();
                 loop_handle.insert_idle(move |state| runs::chip_toast(state, &surface));

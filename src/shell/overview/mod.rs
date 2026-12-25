@@ -290,6 +290,14 @@ impl State {
         self.common.shell.read().update_suspended();
     }
 
+    /// Closes the overview if it shows, as its own way out does.
+    pub fn leave_overview(&mut self) {
+        let shown = (self.common.shell.read().outputs()).any(|o| with(o, |s| s.is_opening()));
+        if shown {
+            self.toggle_overview();
+        }
+    }
+
     /// Opens the overview on the active output, or closes it wherever it shows.
     pub fn toggle_overview(&mut self) {
         let shell = self.common.shell.read();

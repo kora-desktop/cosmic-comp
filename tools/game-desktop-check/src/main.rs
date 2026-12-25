@@ -4,10 +4,17 @@
 //! launcher that pauses games does, it asks for the game again each time its desktop is shown, and
 //! when the game opens a window while game mode does not say it shows the game. The game opens one
 //! once a file `$XDG_RUNTIME_DIR/game-window` is there. Prints game mode's `state ACTIVE APP_ID`.
+//! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`.
 //!
-//! `game-desktop-check window APP_ID [fullscreen|grey]`: a blue window, red when fullscreen, that prints `keyboard
+//! `game-desktop-check window APP_ID [fullscreen|grey|game]`: a blue window, red when fullscreen, that prints `keyboard
 //! enter|leave`. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
 //! and activates itself, as an app does when the shell starts it again. `quit-APP_ID` closes it.
+//! With `game` its process is a registered game, without game mode.
+//!
+//! `game-desktop-check prompt NAME`: an overlay that holds the keyboard, as a menu or a password
+//! prompt does, until a file `$XDG_RUNTIME_DIR/quit-NAME` is there. Prints `keyboard enter|leave`.
+//!
+//! `game-desktop-check sticky APP_ID`: keeps the window on every desktop.
 //!
 //! `game-desktop-check activate APP_ID`: activates the window as a taskbar does.
 //!
@@ -84,6 +91,7 @@ use auto_hide::{layer_auto_hide_manager_v1, layer_auto_hide_v1};
 
 /// Game mode's id for the launcher itself.
 const LAUNCHER: u32 = 769;
+const WINDOWED_GAME: u32 = 77;
 const RED: [u8; 3] = [0xe0, 0x20, 0x20];
 const GREEN: [u8; 3] = [0x20, 0xc0, 0x40];
 const VIOLET: [u8; 3] = [0x90, 0x30, 0xd0];
@@ -99,19 +107,24 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["play", kind, app_id, cmd @ ..] => play(kind, app_id.parse().expect("app id"), cmd),
-        ["game", "x11", app_id] => x11_game(app_id.parse().expect("app id")),
-        ["game", "wayland", _] => Client::new().game(),
+        ["play", kind, game, cmd @ ..] => play(kind, game, cmd),
+        ["game", "x11", game] => x11_game(named(game)),
+        ["game", "wayland", game] => Client::new().game(named(game).1),
         ["window", app_id, how @ ..] => Client::new().window(app_id, how),
         ["activate", app_id] => Client::new().activate(app_id),
         ["switcher", app_id] => Client::new().switcher(app_id),
+        ["close", app_id] => Client::new().close(app_id),
+        ["prompt", name] => Client::new().prompt(name),
+        ["sticky", app_id] => Client::new().sticky(app_id),
+        ["open", app_id] => Client::new().open(app_id),
         ["launcher"] => ask_for_launcher(),
+        ["asker", how] => asker(how),
         ["bar"] => Client::new().bar(),
         ["together", a, b] => Client::new().together(a, b),
         ["count", file, colour] => count(file, colour),
         _ => {
             eprintln!(
-                "usage: game-desktop-check play | window | activate | switcher | launcher | bar | together | count"
+                "usage: game-desktop-check play | window | activate | switcher | prompt | sticky | close | open | launcher | asker | bar | together | count"
             );
             exit(2);
         }
@@ -136,22 +149,70 @@ fn ask_for_launcher() {
     say("asked for the launcher");
 }
 
-fn play(kind: &str, app_id: u32, cmd: &[&str]) {
-    let me = std::env::current_exe().expect("own path");
-    let mut game = Command::new(me)
-        .args(["game", kind, &app_id.to_string()])
-        .spawn()
-        .expect("the game");
-    let pid = rustix::process::Pid::from_child(&game);
+/// Asked before a game's window closes, as its launcher is: `taken`, `refused` or `silent`, until
+/// the check wants it gone. Opens the launcher's window, a red one, when the check asks for it.
+fn asker(how: &str) {
+    let proxy = game_mode();
+    let requests = proxy
+        .receive_signal("AppCloseRequested")
+        .expect("AppCloseRequested");
+    proxy
+        .call_method("SetCloseAsker", &(true,))
+        .expect("register");
+    say("asker up");
+    std::thread::spawn(|| {
+        while std::fs::remove_file(runtime_file("asker-window")).is_err() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Client::new().window("inc.kora.grid", &["red"]);
+    });
+    std::thread::spawn(|| {
+        while std::fs::remove_file(runtime_file("asker-leave")).is_err() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        say("asker gone");
+        exit(0);
+    });
+    for signal in requests {
+        let (request, _workspace, app_id, process): (u32, String, u32, u32) =
+            signal.body().deserialize().expect("request");
+        say(&format!("asked about {app_id}"));
+        say(&format!("asked about process {process}"));
+        if how != "silent" {
+            proxy
+                .call_method("AnswerAppClose", &(request, how == "taken"))
+                .expect("answer");
+        }
+    }
+}
+
+/// The id and the name of `APP_ID[:NAME]`.
+fn named(game: &str) -> (u32, &str) {
+    let (app_id, name) = game.split_once(':').unwrap_or((game, "game"));
+    (app_id.parse().expect("app id"), name)
+}
+
+fn register(proxy: &zbus::blocking::Proxy<'_>, app_id: u32, pid: rustix::process::Pid) {
     let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
         .expect("the game's pidfd");
-    let proxy = game_mode();
     proxy
         .call_method(
             "RegisterGameProcess",
             &(app_id, zbus::zvariant::Fd::from(pidfd.as_fd())),
         )
         .expect("register the game");
+}
+
+fn play(kind: &str, name: &str, cmd: &[&str]) {
+    let app_id = named(name).0;
+    let me = std::env::current_exe().expect("own path");
+    let mut game = Command::new(me)
+        .args(["game", kind, name])
+        .spawn()
+        .expect("the game");
+    say(&format!("game process {}", game.id()));
+    let proxy = game_mode();
+    register(&proxy, app_id, rustix::process::Pid::from_child(&game));
     // Give the game's window time to be an ordinary one first, as one that starts slowly is.
     std::thread::sleep(Duration::from_millis(700));
     proxy
@@ -220,7 +281,8 @@ fn opened() {
     say("game window");
 }
 
-fn x11_game(app_id: u32) {
+fn x11_game((app_id, name): (u32, &str)) {
+    let class = |suffix: &str| format!("{name}{suffix}\0{name}{suffix}\0").into_bytes();
     let (conn, screen) = x11rb::connect(None).expect("no X display");
     let screen = &conn.setup().roots[screen];
     let atom = |name: &str| {
@@ -271,7 +333,7 @@ fn x11_game(app_id: u32) {
         RED,
         screen.width_in_pixels,
         screen.height_in_pixels,
-        b"game\0game\0",
+        &class(""),
     );
     conn.change_property32(
         PropMode::REPLACE,
@@ -307,7 +369,7 @@ fn x11_game(app_id: u32) {
     while !wants_window() {
         std::thread::sleep(Duration::from_millis(100));
     }
-    let second = window(RED, 640, 400, b"game\0game\0");
+    let second = window(RED, 640, 400, &class("-tool"));
     conn.change_property32(
         PropMode::REPLACE,
         second,
@@ -426,8 +488,8 @@ impl Client {
         std::thread::sleep(Duration::from_millis(30));
     }
 
-    fn game(mut self) {
-        let (surface, game) = self.toplevel(RED, (1280, 720), "game", None);
+    fn game(mut self, name: &str) {
+        let (surface, game) = self.toplevel(RED, (1280, 720), name, None);
         game.set_fullscreen(None);
         surface.commit();
         for _ in 0..60 {
@@ -439,7 +501,8 @@ impl Client {
         while !wants_window() {
             self.turn();
         }
-        let (surface, _second) = self.toplevel(RED, (640, 400), "game", None);
+        let tool = format!("{name}-tool");
+        let (surface, _second) = self.toplevel(RED, (640, 400), &tool, None);
         surface.commit();
         self.turn();
         opened();
@@ -451,13 +514,16 @@ impl Client {
     fn window(mut self, app_id: &str, how: &[&str]) {
         self.app.talks = true;
         let fullscreen = how.contains(&"fullscreen");
-        let colour = if fullscreen {
+        let colour = if fullscreen || how.contains(&"red") {
             RED
         } else if how.contains(&"grey") {
             GREY
         } else {
             BLUE
         };
+        if how.contains(&"game") {
+            register(&game_mode(), WINDOWED_GAME, rustix::process::getpid());
+        }
         let (surface, toplevel) = self.toplevel(colour, (700, 500), app_id, None);
         if fullscreen {
             toplevel.set_fullscreen(None);
@@ -544,6 +610,24 @@ impl Client {
         say("activated");
     }
 
+    fn close(mut self, app_id: &str) {
+        let manager: zcosmic_toplevel_manager_v1::ZcosmicToplevelManagerV1 = self
+            .globals
+            .bind(&self.qh, 1..=4, ())
+            .expect("toplevel manager");
+        let handles = self.handles();
+        manager.close(&handles[self.position(app_id)]);
+        self.turn();
+        say("asked to close");
+    }
+
+    /// Whether a window is open.
+    fn open(mut self, app_id: &str) {
+        self.handles();
+        let open = self.app.windows.iter().any(|(_, id)| id == app_id);
+        say(if open { "yes" } else { "no" });
+    }
+
     fn bar(mut self) {
         let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 =
             self.globals.bind(&self.qh, 1..=4, ()).expect("layer shell");
@@ -580,7 +664,14 @@ impl Client {
         }
     }
 
-    fn switcher(mut self, app_id: &str) {
+    /// An overlay that holds the keyboard.
+    fn overlay(
+        &mut self,
+        name: &str,
+    ) -> (
+        wl_surface::WlSurface,
+        zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    ) {
         let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 =
             self.globals.bind(&self.qh, 1..=4, ()).expect("layer shell");
         let (id, surface) = self.surface(GREY, (400, 120));
@@ -588,13 +679,39 @@ impl Client {
             &surface,
             None,
             zwlr_layer_shell_v1::Layer::Overlay,
-            "switcher".into(),
+            name.into(),
             &self.qh,
             id,
         );
         layer.set_size(400, 120);
         layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
         surface.commit();
+        (surface, layer)
+    }
+
+    fn prompt(mut self, name: &str) {
+        self.app.talks = true;
+        let _shown = self.overlay(name);
+        let quit = runtime_file(&format!("quit-{name}"));
+        while std::fs::remove_file(&quit).is_err() {
+            self.turn();
+        }
+        say("quit");
+    }
+
+    fn sticky(mut self, app_id: &str) {
+        let manager: zcosmic_toplevel_manager_v1::ZcosmicToplevelManagerV1 = self
+            .globals
+            .bind(&self.qh, 3..=4, ())
+            .expect("toplevel manager");
+        let handles = self.handles();
+        manager.set_sticky(&handles[self.position(app_id)]);
+        self.turn();
+        say("sticky");
+    }
+
+    fn switcher(mut self, app_id: &str) {
+        let (surface, layer) = self.overlay("switcher");
         for _ in 0..15 {
             self.turn();
         }

@@ -1,0 +1,955 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Asking a game's launcher before a person's Close reaches the game's window, so that it can ask
+//! "Quit the game?" first (`SetCloseAsker` on `inc.kora.GameMode`). With nobody registered, or no
+//! answer in time, the close goes through as for any window.
+
+use std::time::{Duration, Instant};
+
+use smithay::{
+    reexports::{
+        calloop::timer::{TimeoutAction, Timer},
+        wayland_server::backend::ObjectId,
+    },
+    utils::IsAlive,
+};
+use tracing::{info, warn};
+
+use super::{
+    CosmicMapped, CosmicSurface, Shell, Workspace, WorkspaceDelta, Workspaces, focus::FocusTarget,
+    seats::SeatExt,
+};
+use crate::{
+    dbus::game_mode::{
+        LAUNCHER_APP_ID, app_id_of, base_candidate_rank, is_launcher_window, is_launchers_own,
+        launcher_client_of,
+    },
+    logger::GAMING_TARGET,
+    state::State,
+    wayland::protocols::workspace::{State as WState, WorkspaceHandle},
+};
+
+/// How long a window waits for the launcher's answer. Without a graphics card it may take a second
+/// for each of its frames.
+const ANSWER_WAIT: Duration = Duration::from_secs(5);
+
+/// How long after its answer the launcher may take to open the window it asks in. It gives its
+/// question up after ten seconds itself, and would come forward without one.
+const WINDOW_WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+struct Asker {
+    /// Its unique bus name.
+    name: String,
+    pid: u32,
+    /// The Kora workspace it runs in.
+    workspace: Option<String>,
+}
+
+#[derive(Debug)]
+struct Game<W> {
+    window: W,
+    workspace: Option<String>,
+    app_id: u32,
+}
+
+#[derive(Debug)]
+struct Open<W, K> {
+    request: u32,
+    asker: String,
+    window: W,
+    /// What held the keyboard exclusively when the person pressed Close.
+    holders: Vec<K>,
+}
+
+/// A launcher that asks about `game` and has no window yet.
+#[derive(Debug)]
+struct Coming<W, K> {
+    game: W,
+    realm: String,
+    asker: String,
+    pid: u32,
+    until: Instant,
+    /// The window the person had in front when the launcher answered.
+    front: Option<W>,
+    /// The person has worked in a window or started something since.
+    moved_on: bool,
+    holders: Vec<K>,
+}
+
+/// How the launcher comes to ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comes {
+    /// In front, with the keyboard.
+    InFront,
+    /// On screen, behind what the person pressed Close in, such as a menu that stays open. That
+    /// keeps the keyboard, and hands it to the launcher when it closes.
+    Behind,
+    /// Not on screen: its desktop is marked.
+    Marked,
+}
+
+impl Comes {
+    /// By what held the keyboard at the press and holds it `now`. One that opened since, such as
+    /// a password prompt, is not disturbed.
+    fn past<K: PartialEq>(at_press: &[K], now: &[K]) -> Self {
+        if now.is_empty() {
+            Self::InFront
+        } else if now.iter().all(|holder| at_press.contains(holder)) {
+            Self::Behind
+        } else {
+            Self::Marked
+        }
+    }
+}
+
+/// What to send the launcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    pub request: u32,
+    pub asker: String,
+    pub workspace: Option<String>,
+    pub app_id: u32,
+    /// The registered process the window belongs to.
+    pub process: Option<u32>,
+}
+
+/// What a person's Close on a window does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Press {
+    /// It goes to the window.
+    Close,
+    /// The launcher is asked first.
+    Ask(Ask),
+    /// The launcher was already asked and has not answered.
+    Waits,
+}
+
+#[derive(Debug)]
+pub struct CloseAsks<W, K> {
+    askers: Vec<Asker>,
+    /// The windows game mode took and those of registered games, the newest last.
+    games: Vec<Game<W>>,
+    open: Vec<Open<W, K>>,
+    coming: Vec<Coming<W, K>>,
+    last_request: u32,
+}
+
+impl<W, K> Default for CloseAsks<W, K> {
+    fn default() -> Self {
+        Self {
+            askers: Vec::new(),
+            games: Vec::new(),
+            open: Vec::new(),
+            coming: Vec::new(),
+            last_request: 0,
+        }
+    }
+}
+
+impl<W: Clone + PartialEq, K: Clone + PartialEq> CloseAsks<W, K> {
+    /// The newest connection to register in a workspace is the one asked, and once it leaves the
+    /// one before. Whether it is new.
+    pub fn add_asker(&mut self, name: String, pid: u32, workspace: Option<String>) -> bool {
+        let new = self.askers.iter().all(|asker| asker.name != name);
+        self.askers.retain(|asker| asker.name != name);
+        self.askers.push(Asker {
+            name,
+            pid,
+            workspace,
+        });
+        new
+    }
+
+    /// The windows still waiting for this connection, which nobody answers for now.
+    pub fn drop_asker(&mut self, name: &str) -> Vec<W> {
+        self.askers.retain(|asker| asker.name != name);
+        self.coming.retain(|coming| coming.asker != name);
+        (self.open.extract_if(.., |open| open.asker == name))
+            .map(|open| open.window)
+            .collect()
+    }
+
+    /// A window known already keeps its place, and its workspace when none is known this time.
+    pub fn add_game(&mut self, window: W, workspace: Option<String>, app_id: u32) {
+        if let Some(game) = self.games.iter_mut().find(|game| game.window == window) {
+            game.workspace = workspace.or(game.workspace.take());
+            game.app_id = app_id;
+            return;
+        }
+        self.games.push(Game {
+            window,
+            workspace,
+            app_id,
+        });
+    }
+
+    /// Only the window that stands for its game asks, the one with the highest `rank` and of
+    /// equals the newest. The game's others close directly, as does one without a rank.
+    /// Games of other stores share one app id, so windows with a registered `process` are told
+    /// apart by it alone.
+    pub fn press<R: Ord>(
+        &mut self,
+        window: &W,
+        process: impl Fn(&W) -> Option<u32>,
+        rank: impl Fn(&W) -> Option<R>,
+    ) -> Press {
+        if self.open.iter().any(|open| open.window == *window) {
+            return Press::Waits;
+        }
+        let Some(game) = self.games.iter().find(|game| game.window == *window) else {
+            return Press::Close;
+        };
+        let own = process(window);
+        let same_game = |other: &&Game<W>| match (own, process(&other.window)) {
+            (None, None) => other.app_id == game.app_id && other.workspace == game.workspace,
+            (own, other) => own == other,
+        };
+        let stands_for_game = (self.games.iter())
+            .filter(same_game)
+            .filter_map(|other| Some((rank(&other.window)?, &other.window)))
+            .max_by(|(a, _), (b, _)| a.cmp(b))
+            .is_some_and(|(_, best)| best == window);
+        // One outside every workspace answers for all of them, one inside only for its own.
+        let asker = [&game.workspace, &None]
+            .into_iter()
+            .find_map(|workspace| (self.askers.iter().rev()).find(|a| a.workspace == *workspace));
+        let Some(asker) = asker.filter(|_| stands_for_game) else {
+            return Press::Close;
+        };
+        self.last_request += 1;
+        self.open.push(Open {
+            request: self.last_request,
+            asker: asker.name.clone(),
+            window: window.clone(),
+            holders: Vec::new(),
+        });
+        Press::Ask(Ask {
+            request: self.last_request,
+            asker: asker.name.clone(),
+            workspace: game.workspace.clone(),
+            app_id: game.app_id,
+            process: own,
+        })
+    }
+
+    /// `holders` held the keyboard exclusively at the press that asked `request`.
+    fn pressed_under(&mut self, request: u32, holders: Vec<K>) {
+        if let Some(open) = self.open.iter_mut().find(|open| open.request == request) {
+            open.holders = holders;
+        }
+    }
+
+    fn holders_at_press(&self, request: u32) -> Vec<K> {
+        let open = self.open.iter().find(|open| open.request == request);
+        open.map(|open| open.holders.clone()).unwrap_or_default()
+    }
+
+    /// The window an answer is about; none when it is late, unknown or from someone else.
+    pub fn answer(&mut self, name: &str, request: u32) -> Option<W> {
+        let at = (self.open.iter()).position(|o| o.request == request && o.asker == name)?;
+        Some(self.open.remove(at).window)
+    }
+
+    /// The window whose request got no answer in time.
+    pub fn give_up(&mut self, request: u32) -> Option<W> {
+        let at = self.open.iter().position(|o| o.request == request)?;
+        Some(self.open.remove(at).window)
+    }
+
+    /// Forgets every window that is not kept, and what was asked about it.
+    pub fn retain(&mut self, keep: impl Fn(&W) -> bool) {
+        self.games.retain(|game| keep(&game.window));
+        self.open.retain(|open| keep(&open.window));
+        self.coming.retain(|coming| keep(&coming.game));
+    }
+
+    /// `asker` asks about `game` and has no window in `realm` yet, with `front` the window the
+    /// person has in front, and `holders` as at the press.
+    fn expect_launcher(
+        &mut self,
+        asker: &str,
+        realm: String,
+        game: W,
+        front: Option<W>,
+        holders: Vec<K>,
+        now: Instant,
+    ) {
+        self.coming.retain(|coming| coming.realm != realm);
+        let Some(asker) = self.askers.iter().find(|a| a.name == asker) else {
+            return;
+        };
+        self.coming.push(Coming {
+            game,
+            realm,
+            asker: asker.name.clone(),
+            pid: asker.pid,
+            until: now + WINDOW_WAIT,
+            front,
+            moved_on: false,
+            holders,
+        });
+    }
+
+    pub fn awaits_launcher(&self) -> bool {
+        !self.coming.is_empty()
+    }
+
+    /// The person works in a window or started something: a launcher still to come does not take
+    /// the keyboard from it.
+    pub fn person_moved_on(&mut self) {
+        for coming in &mut self.coming {
+            coming.moved_on = true;
+        }
+    }
+
+    /// The game that a launcher whose first window opens in `realm` asks about, and how it comes
+    /// with `holders` having the keyboard now. `own` tells whether the window is the launcher's
+    /// with that pid.
+    fn launcher_came(
+        &mut self,
+        realm: &str,
+        front: Option<&W>,
+        holders: &[K],
+        now: Instant,
+        own: impl Fn(u32) -> bool,
+    ) -> Option<(W, Comes)> {
+        self.coming.retain(|coming| now < coming.until);
+        let at = (self.coming.iter()).position(|c| c.realm == realm && own(c.pid))?;
+        let coming = self.coming.remove(at);
+        let comes = if coming.moved_on || coming.front.as_ref() != front {
+            Comes::Marked
+        } else {
+            Comes::past(&coming.holders, holders)
+        };
+        Some((coming.game, comes))
+    }
+}
+
+/// What a person asked to close.
+#[derive(Debug, Clone)]
+pub enum CloseTarget {
+    Window(CosmicSurface),
+    /// The active window of an element.
+    Element(CosmicMapped),
+}
+
+impl CloseTarget {
+    fn surface(&self) -> CosmicSurface {
+        match self {
+            CloseTarget::Window(window) => window.clone(),
+            CloseTarget::Element(mapped) => mapped.active_window(),
+        }
+    }
+
+    fn send_close(&self) {
+        match self {
+            CloseTarget::Window(window) => window.close(),
+            CloseTarget::Element(mapped) => mapped.send_close(),
+        }
+    }
+}
+
+impl From<CosmicSurface> for CloseTarget {
+    fn from(window: CosmicSurface) -> Self {
+        CloseTarget::Window(window)
+    }
+}
+
+impl From<CosmicMapped> for CloseTarget {
+    fn from(mapped: CosmicMapped) -> Self {
+        CloseTarget::Element(mapped)
+    }
+}
+
+fn windows_on(desktop: &Workspace) -> impl Iterator<Item = CosmicSurface> + '_ {
+    (desktop.get_fullscreen_surfaces().map(|f| f.surface.clone()))
+        .chain(
+            desktop
+                .mapped()
+                .flat_map(|m| m.windows().map(|(window, _)| window)),
+        )
+        .chain(desktop.minimized_windows.iter().flat_map(|m| m.windows()))
+}
+
+/// Every window with its desktop. One kept on all of them is on the one that shows.
+pub(super) fn windows_in(
+    desktops: &Workspaces,
+) -> impl Iterator<Item = (CosmicSurface, WorkspaceHandle)> + '_ {
+    desktops.sets.values().flat_map(|set| {
+        let shown = set.workspaces.get(set.active).map(|desktop| desktop.handle);
+        let kept = (set.sticky_layer.mapped())
+            .flat_map(|mapped| mapped.windows().map(|(window, _)| window))
+            .chain(set.minimized_windows.iter().flat_map(|m| m.windows()))
+            .filter_map(move |window| Some((window, shown?)));
+        (set.workspaces.iter())
+            .flat_map(|desktop| windows_on(desktop).map(|window| (window, desktop.handle)))
+            .chain(kept)
+    })
+}
+
+impl Shell {
+    fn realm_and_desktop_of(&self, window: &CosmicSurface) -> Option<(&str, WorkspaceHandle)> {
+        self.realms.iter().find_map(|(realm, desktops)| {
+            let (_, desktop) = windows_in(desktops).find(|(w, _)| w == window)?;
+            Some((realm.as_str(), desktop))
+        })
+    }
+
+    /// How well `window` stands for its game: the one game mode controls first, then as game mode
+    /// picks a game's window. None for one with a parent or on no desktop.
+    fn game_window_rank(&self, window: &CosmicSurface) -> Option<impl Ord + use<>> {
+        if window.is_useless() || window.has_parent() || self.realm_and_desktop_of(window).is_none()
+        {
+            return None;
+        }
+        let controlled = self.game_mode_controls(window) || self.another_sessions_game(window);
+        Some((controlled, base_candidate_rank(window)))
+    }
+
+    /// What a person's Close on `window` does.
+    fn press_close(&mut self, window: &CosmicSurface) -> Press {
+        let mut asks = std::mem::take(&mut self.close_asks);
+        let press = asks.press(
+            window,
+            |window| self.registered_game_pid(window),
+            |window| self.game_window_rank(window),
+        );
+        if let Press::Ask(ask) = &press {
+            asks.pressed_under(ask.request, self.keyboard_holders());
+        }
+        self.close_asks = asks;
+        press
+    }
+
+    fn launcher_in_realm(&self, realm: &str) -> Option<(CosmicSurface, WorkspaceHandle)> {
+        windows_in(self.realms.get(realm)?).find(|(w, _)| {
+            w.alive()
+                && !w.is_useless()
+                && app_id_of(w) == LAUNCHER_APP_ID
+                && launcher_client_of(w).is_some()
+        })
+    }
+
+    /// The window the person has in front: the one with the keyboard, else the one that gets it
+    /// back from a panel or the overview.
+    fn window_in_front(&self) -> Option<CosmicSurface> {
+        let seat = self.seats.last_active();
+        let focused = (seat.get_keyboard())
+            .and_then(|keyboard| keyboard.current_focus())
+            .and_then(|focus| focus.active_window());
+        focused.or_else(|| {
+            // Not where the pointer is: a panel there leaves the window in front on its own screen.
+            let desktop = self.active_space(&seat.active_window_output())?;
+            Some(match desktop.focus_stack.get(seat).last()? {
+                FocusTarget::Window(mapped) => mapped.active_window(),
+                FocusTarget::Fullscreen(window) => window.clone(),
+            })
+        })
+    }
+
+    /// Before `window` maps: the game its launcher asks about in it, and how it comes.
+    pub fn launcher_came(&mut self, window: &CosmicSurface) -> Option<(CosmicSurface, Comes)> {
+        if !self.close_asks.awaits_launcher() || !is_launcher_window(window) || window.has_parent()
+        {
+            return None;
+        }
+        let client = launcher_client_of(window)?;
+        let realm = crate::workspace_tag::realm_for(
+            self.client_workspace(window).as_deref(),
+            self.active_realm(),
+        );
+        let (front, holders) = (self.window_in_front(), self.keyboard_holders());
+        self.close_asks.retain(|window| window.alive());
+        (self.close_asks).launcher_came(&realm, front.as_ref(), &holders, Instant::now(), |pid| {
+            is_launchers_own(&client, pid)
+        })
+    }
+}
+
+impl State {
+    /// Closes what a person asked to close, a game's window once its launcher agrees. What the
+    /// compositor closes by itself calls `CosmicSurface::close`.
+    pub fn close_by_person(&mut self, target: impl Into<CloseTarget>) {
+        let target = target.into();
+        let window = target.surface();
+        let press = self.common.shell.write().press_close(&window);
+        let ask = match press {
+            Press::Close => return target.send_close(),
+            Press::Waits => return,
+            Press::Ask(ask) => ask,
+        };
+        let request = ask.request;
+        info!(target: GAMING_TARGET, request, app_id = ask.app_id, process = ask.process, "asking the launcher before closing the game");
+        self.common.game_mode_bridge.notify_app_close_requested(ask);
+        let timer = self.common.event_loop_handle.insert_source(
+            Timer::from_duration(ANSWER_WAIT),
+            move |_, _, state| {
+                state.close_unanswered(request);
+                TimeoutAction::Drop
+            },
+        );
+        if let Err(err) = timer {
+            warn!(?err, "Cannot wait for the launcher's answer");
+            self.close_unanswered(request);
+        }
+    }
+
+    fn close_unanswered(&mut self, request: u32) {
+        let window = self.common.shell.write().close_asks.give_up(request);
+        if let Some(window) = window.filter(|window| window.alive()) {
+            info!(target: GAMING_TARGET, request, "no answer from the launcher; closing the game's window");
+            window.close();
+        }
+    }
+
+    pub fn set_close_asker(&mut self, name: String, pid: u32, workspace: Option<String>, on: bool) {
+        if on {
+            info!(target: GAMING_TARGET, %name, ?workspace, "asked before a game's window closes");
+            let new =
+                (self.common.shell.write().close_asks).add_asker(name.clone(), pid, workspace);
+            if new {
+                self.common.game_mode_bridge.watch_close_asker(name);
+            }
+        } else {
+            self.drop_close_asker(&name);
+        }
+    }
+
+    pub fn drop_close_asker(&mut self, name: &str) {
+        let waiting = self.common.shell.write().close_asks.drop_asker(name);
+        for window in waiting.iter().filter(|window| window.alive()) {
+            window.close();
+        }
+    }
+
+    pub fn answer_app_close(&mut self, name: &str, request: u32, taken: bool) {
+        let (window, holders) = {
+            let asks = &mut self.common.shell.write().close_asks;
+            let holders = asks.holders_at_press(request);
+            (asks.answer(name, request), holders)
+        };
+        let Some(window) = window.filter(|window| window.alive()) else {
+            return;
+        };
+        info!(target: GAMING_TARGET, request, taken, "the launcher answered");
+        if !taken {
+            window.close();
+            return;
+        }
+        self.show_launcher_asking_about(&window, name, holders);
+        self.leave_overview();
+    }
+
+    /// Brings the launcher forward to ask about `game`: the person's click on Close asked for it.
+    /// Without a window yet, its first one comes forward.
+    fn show_launcher_asking_about(
+        &mut self,
+        game: &CosmicSurface,
+        asker: &str,
+        holders: Vec<ObjectId>,
+    ) {
+        let (launcher, comes) = {
+            let mut shell = self.common.shell.write();
+            let Some((realm, desktop)) = shell.realm_and_desktop_of(game) else {
+                return;
+            };
+            let launcher = shell.launcher_in_realm(realm);
+            let comes = Comes::past(&holders, &shell.keyboard_holders());
+            if launcher.is_none() && shell.workspaces().output_showing(&desktop).is_none() {
+                let (realm, front) = (realm.to_owned(), shell.window_in_front());
+                info!(target: GAMING_TARGET, realm, "the launcher that asks has no window yet");
+                (shell.close_asks).expect_launcher(
+                    asker,
+                    realm,
+                    game.clone(),
+                    front,
+                    holders,
+                    Instant::now(),
+                );
+            }
+            (launcher, comes)
+        };
+        if let Some((launcher, _)) = launcher {
+            self.show_launcher_over_apps(launcher, game, comes);
+        }
+    }
+
+    /// Over a game on screen the launcher draws the question itself. One in another workspace only
+    /// gets marked.
+    pub fn show_launcher_over_apps(
+        &mut self,
+        launcher: CosmicSurface,
+        game: &CosmicSurface,
+        comes: Comes,
+    ) {
+        let (desktop, here, shown) = {
+            let shell = self.common.shell.read();
+            let on_screen = (shell.realm_and_desktop_of(game))
+                .is_none_or(|(_, desktop)| shell.workspaces().output_showing(&desktop).is_some());
+            if on_screen {
+                return;
+            }
+            let Some((realm, desktop)) = shell.realm_and_desktop_of(&launcher) else {
+                return;
+            };
+            let here = realm == shell.active_realm();
+            let shown = here && shell.workspaces().output_showing(&desktop).is_some();
+            (desktop, here, shown)
+        };
+        if !here || comes == Comes::Marked {
+            if shown {
+                return;
+            }
+            let mut update = self.common.workspace_state.update();
+            update.add_workspace_state(&desktop, WState::Urgent);
+            return;
+        }
+        let (seat, output, target) = {
+            let mut shell = self.common.shell.write();
+            let seat = shell.seats.last_active().clone();
+            shell.unminimize_request(&launcher, &seat, &self.common.event_loop_handle);
+            let Some(output) = (shell.workspaces().space_for_handle(&desktop))
+                .map(|desktop| desktop.output().clone())
+            else {
+                return;
+            };
+            if let Some(idx) = shell.workspaces().idx_for_handle(&output, &desktop) {
+                let _ = shell.activate(
+                    &output,
+                    idx,
+                    WorkspaceDelta::new_shortcut(),
+                    &mut self.common.workspace_state.update(),
+                );
+            }
+            let target = match shell.element_for_surface(&launcher) {
+                Some(mapped) => {
+                    mapped.focus_window(&launcher);
+                    FocusTarget::Window(mapped.clone())
+                }
+                None => FocusTarget::Fullscreen(launcher),
+            };
+            (seat, output, target)
+        };
+        if comes == Comes::InFront {
+            Shell::set_focus(self, Some(&target.into()), &seat, None, true);
+        } else {
+            let mut shell = self.common.shell.write();
+            shell.focus_next(target, &seat, &output);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{Ask, CloseAsks, Comes, Press};
+
+    const PLAY: &str = ":1.7";
+    const PLAY_PID: u32 = 71;
+
+    /// By window, and by what holds the keyboard.
+    type Asks = CloseAsks<u32, char>;
+
+    /// Every window of one process.
+    fn one(_: &u32) -> Option<u32> {
+        Some(700)
+    }
+
+    /// Every window as good as the next.
+    fn even(_: &u32) -> Option<u32> {
+        Some(0)
+    }
+
+    fn home() -> Option<String> {
+        Some("home".into())
+    }
+
+    /// The launcher of "home" registered, with game 42 in window 1.
+    fn asks() -> Asks {
+        let mut asks = Asks::default();
+        assert!(asks.add_asker(PLAY.into(), PLAY_PID, home()));
+        asks.add_game(1, home(), 42);
+        asks
+    }
+
+    fn request(press: Press) -> u32 {
+        match press {
+            Press::Ask(ask) => ask.request,
+            press => panic!("the launcher is not asked: {press:?}"),
+        }
+    }
+
+    #[test]
+    fn a_registered_launcher_is_asked_with_the_games_workspace_and_id() {
+        let mut asks = asks();
+        let expected = Ask {
+            request: 1,
+            asker: PLAY.into(),
+            workspace: home(),
+            app_id: 42,
+            process: Some(700),
+        };
+        assert_eq!(asks.press(&1, one, even), Press::Ask(expected));
+        assert_eq!(asks.answer(PLAY, 1), Some(1));
+    }
+
+    #[test]
+    fn without_a_launcher_it_closes_at_once() {
+        let mut asks = asks();
+        assert!(asks.drop_asker(PLAY).is_empty());
+        assert_eq!(asks.press(&1, one, even), Press::Close);
+    }
+
+    #[test]
+    fn a_silent_launcher_is_given_up_and_its_late_answer_does_nothing() {
+        let mut asks = asks();
+        let first = request(asks.press(&1, one, even));
+        assert_eq!(asks.give_up(first), Some(1));
+        assert_eq!(asks.answer(PLAY, first), None);
+        // Answered in time, the wait ends without a close, and the next press asks anew.
+        let second = request(asks.press(&1, one, even));
+        assert_ne!(first, second);
+        assert_eq!(asks.answer(PLAY, second), Some(1));
+        assert_eq!(asks.give_up(second), None);
+    }
+
+    #[test]
+    fn a_launcher_that_leaves_the_bus_lets_go_of_what_waits_for_it() {
+        let mut asks = asks();
+        let open = request(asks.press(&1, one, even));
+        assert_eq!(asks.drop_asker(PLAY), [1]);
+        assert_eq!(asks.give_up(open), None);
+        assert_eq!(asks.press(&1, one, even), Press::Close);
+    }
+
+    #[test]
+    fn once_the_newest_launcher_leaves_the_one_before_is_asked() {
+        let mut asks = asks();
+        assert!(asks.add_asker(":1.9".into(), 91, home()));
+        let asker = |press| match press {
+            Press::Ask(ask) => ask.asker,
+            press => panic!("no launcher is asked: {press:?}"),
+        };
+        assert_eq!(asker(asks.press(&1, one, even)), ":1.9");
+        assert_eq!(asks.drop_asker(":1.9"), [1]);
+        assert_eq!(asker(asks.press(&1, one, even)), PLAY);
+    }
+
+    #[test]
+    fn a_second_press_waits_for_the_first() {
+        let mut asks = asks();
+        request(asks.press(&1, one, even));
+        assert_eq!(asks.press(&1, one, even), Press::Waits);
+    }
+
+    #[test]
+    fn two_games_with_one_id_in_one_workspace_ask_apart() {
+        let mut asks = Asks::default();
+        asks.add_asker(PLAY.into(), PLAY_PID, home());
+        asks.add_game(1, home(), 2);
+        asks.add_game(2, home(), 2);
+        for (window, process) in [(1, 700), (2, 800)] {
+            match asks.press(&window, |w| Some([700, 800][*w as usize - 1]), even) {
+                Press::Ask(ask) => assert_eq!((ask.app_id, ask.process), (2, Some(process))),
+                press => panic!("window {window} is not asked about: {press:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn of_one_processs_windows_only_the_one_that_stands_for_the_game_asks() {
+        // The game, a small window it opened later and a dialog, which has no rank.
+        let rank = |window: &u32| [None, Some(9), Some(1), None][*window as usize];
+        let mut asks = asks();
+        asks.add_game(2, home(), 42);
+        asks.add_game(3, home(), 42);
+        assert_eq!(asks.press(&2, one, rank), Press::Close);
+        assert_eq!(asks.press(&3, one, rank), Press::Close);
+        request(asks.press(&1, one, rank));
+        // With the game gone, the small one is what is left of it.
+        asks.retain(|window| *window != 1);
+        request(asks.press(&2, one, rank));
+    }
+
+    #[test]
+    fn of_equal_windows_the_newest_asks() {
+        let mut asks = asks();
+        asks.add_game(2, home(), 42);
+        // Seen again, the first keeps its place.
+        asks.add_game(1, home(), 42);
+        assert_eq!(asks.press(&1, one, even), Press::Close);
+        assert_eq!(asks.press(&9, one, even), Press::Close);
+        request(asks.press(&2, one, even));
+        asks.retain(|window| *window != 2);
+        request(asks.press(&1, one, even));
+    }
+
+    #[test]
+    fn without_a_process_the_id_and_the_workspace_tell_games_apart() {
+        let mut asks = Asks::default();
+        asks.add_asker(PLAY.into(), PLAY_PID, None);
+        asks.add_game(1, home(), 42);
+        asks.add_game(2, home(), 42);
+        asks.add_game(3, home(), 43);
+        asks.add_game(4, Some("work".into()), 42);
+        assert_eq!(asks.press(&1, |_| None, even), Press::Close);
+        for window in [2, 3, 4] {
+            request(asks.press(&window, |_| None, even));
+        }
+    }
+
+    #[test]
+    fn a_window_with_a_process_and_one_without_are_two_games() {
+        let mut asks = asks();
+        asks.add_game(2, home(), 42);
+        let first = |window: &u32| (*window == 1).then_some(700);
+        request(asks.press(&1, first, even));
+        request(asks.press(&2, first, even));
+    }
+
+    #[test]
+    fn a_window_that_went_away_is_forgotten() {
+        let mut asks = asks();
+        let open = request(asks.press(&1, one, even));
+        asks.retain(|window| *window != 1);
+        assert_eq!(asks.answer(PLAY, open), None);
+        assert_eq!(asks.give_up(open), None);
+    }
+
+    #[test]
+    fn two_games_in_two_workspaces_ask_apart() {
+        let mut asks = asks();
+        asks.add_game(2, Some("work".into()), 42);
+        // Not the launcher of another workspace, but one outside all of them.
+        assert_eq!(asks.press(&2, |_| None, even), Press::Close);
+        assert!(asks.add_asker(":1.9".into(), 91, None));
+        let work = request(asks.press(&2, |_| None, even));
+        let home = request(asks.press(&1, |_| None, even));
+        assert_eq!(asks.answer(PLAY, work), None);
+        assert_eq!(asks.answer(":1.9", work), Some(2));
+        assert_eq!(asks.answer(PLAY, home), Some(1));
+    }
+
+    /// The launcher of "home" asks about window 1 without a window of its own, with window 5 in
+    /// front.
+    fn asking() -> (Asks, Instant) {
+        let (mut asks, now) = (asks(), Instant::now());
+        asks.expect_launcher(PLAY, "home".into(), 1, Some(5), Vec::new(), now);
+        (asks, now)
+    }
+
+    fn plays(pid: u32) -> bool {
+        pid == PLAY_PID
+    }
+
+    #[test]
+    fn the_first_window_of_the_launcher_that_asks_comes_forward() {
+        let (mut asks, now) = asking();
+        let later = now + Duration::from_secs(4);
+        let came = asks.launcher_came("home", Some(&5), &[], later, plays);
+        assert_eq!(came, Some((1, Comes::InFront)));
+        assert_eq!(
+            asks.launcher_came("home", Some(&5), &[], later, plays),
+            None
+        );
+    }
+
+    #[test]
+    fn a_window_that_only_names_itself_the_launcher_is_not_the_one_awaited() {
+        let (mut asks, now) = asking();
+        assert_eq!(
+            asks.launcher_came("home", Some(&5), &[], now, |_| false),
+            None
+        );
+        let came = asks.launcher_came("home", Some(&5), &[], now, plays);
+        assert_eq!(
+            came,
+            Some((1, Comes::InFront)),
+            "nor does it stand in its way"
+        );
+    }
+
+    #[test]
+    fn a_launcher_in_another_workspace_is_not_the_one_awaited() {
+        let (mut asks, now) = asking();
+        assert_eq!(asks.launcher_came("work", Some(&5), &[], now, plays), None);
+        assert!(
+            asks.launcher_came("home", Some(&5), &[], now, plays)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_launcher_that_takes_too_long_is_an_ordinary_window() {
+        let (mut asks, now) = asking();
+        let late = now + Duration::from_secs(10);
+        assert_eq!(asks.launcher_came("home", Some(&5), &[], late, plays), None);
+    }
+
+    #[test]
+    fn a_launcher_is_not_awaited_once_the_game_is_gone() {
+        let (mut asks, now) = asking();
+        asks.retain(|window| *window != 1);
+        assert_eq!(asks.launcher_came("home", Some(&5), &[], now, plays), None);
+    }
+
+    #[test]
+    fn a_launcher_is_not_awaited_once_it_left_the_bus() {
+        let (mut asks, now) = asking();
+        asks.drop_asker(PLAY);
+        assert_eq!(asks.launcher_came("home", Some(&5), &[], now, plays), None);
+    }
+
+    #[test]
+    fn the_launcher_does_not_come_forward_when_the_person_works_on() {
+        let (mut asks, now) = asking();
+        asks.person_moved_on();
+        let came = asks.launcher_came("home", Some(&5), &[], now, plays);
+        assert_eq!(came, Some((1, Comes::Marked)));
+    }
+
+    #[test]
+    fn the_launcher_does_not_come_forward_over_another_window_than_before() {
+        for front in [Some(6), None] {
+            let (mut asks, now) = asking();
+            let came = asks.launcher_came("home", front.as_ref(), &[], now, plays);
+            assert_eq!(came, Some((1, Comes::Marked)));
+        }
+    }
+
+    /// Close was pressed in the menu, which stays open or not; the launcher's window opens then.
+    fn after_a_close_in_the_menu(holders: &[char]) -> Comes {
+        let (mut asks, now) = (asks(), Instant::now());
+        let request = request(asks.press(&1, one, even));
+        asks.pressed_under(request, vec!['m']);
+        let at_press = asks.holders_at_press(request);
+        assert_eq!(asks.answer(PLAY, request), Some(1));
+        asks.expect_launcher(PLAY, "home".into(), 1, Some(5), at_press, now);
+        let came = asks.launcher_came("home", Some(&5), holders, now, plays);
+        came.expect("it is awaited").1
+    }
+
+    #[test]
+    fn the_menu_that_close_was_pressed_in_keeps_the_keyboard() {
+        assert_eq!(after_a_close_in_the_menu(&['m']), Comes::Behind);
+        assert_eq!(after_a_close_in_the_menu(&[]), Comes::InFront);
+    }
+
+    #[test]
+    fn a_prompt_that_opened_since_is_not_disturbed() {
+        assert_eq!(after_a_close_in_the_menu(&['p']), Comes::Marked);
+        assert_eq!(after_a_close_in_the_menu(&['m', 'p']), Comes::Marked);
+    }
+
+    #[test]
+    fn a_new_press_on_close_awaits_the_launcher_anew() {
+        let (mut asks, now) = asking();
+        asks.person_moved_on();
+        asks.expect_launcher(PLAY, "home".into(), 1, Some(6), Vec::new(), now);
+        let came = asks.launcher_came("home", Some(&6), &[], now, plays);
+        assert_eq!(came, Some((1, Comes::InFront)));
+        assert_eq!(asks.launcher_came("home", Some(&6), &[], now, plays), None);
+    }
+}
