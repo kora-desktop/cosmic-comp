@@ -193,8 +193,11 @@ writes the compositor's `maximized_padding` key: 0, 24 px, off, the theme's defa
 bar's work area less the padding on every side, follows each write without being remapped, and a
 fullscreen window ignores the key. Then it puts an auto-hiding bar on each edge in turn: hidden,
 the bar reserves nothing, so the maximized window fills the output less the padding; the pointer
-at that edge shows the bar, and leaving it hides the bar again. Inside a Kora workspace it serves a stand-in registry from
-`tools/grants-check` (`GRANTS_CHECK` names a prebuilt one) so the window's realm is on screen.
+at that edge shows the bar, and leaving it hides the bar again. Last, a bar on the bottom, then the
+left edge, starts and stops hiding while the window is open, at rest and half way through its slide:
+a maximized window, and a tiled one, must take the bar's room and give it back each time. Inside a
+Kora workspace it serves a stand-in registry from `tools/grants-check` (`GRANTS_CHECK` names a
+prebuilt one) so the window's realm is on screen.
 
 ## The command palette
 

@@ -1,4 +1,4 @@
-use super::{bottom_pin_deficit, layer_bottom_pin, raise_layer};
+use super::{arrange_layers, bottom_pin_deficit, layer_bottom_pin, raise_layer};
 use smithay::{
     desktop::{LayerSurface, layer_map_for_output},
     output::{Mode, Output, PhysicalProperties, Subpixel},
@@ -92,14 +92,25 @@ fn commit_popover(height: u32) -> (Display<Model>, Model, UnixStream, LayerSurfa
         (LAYER, 1, vec![Anchor::BOTTOM.bits()]),
         (SURFACE, 6, vec![]),
     ] {
-        let mut message: Vec<u8> = object.to_ne_bytes().to_vec();
-        message.extend((((8 + 4 * args.len() as u32) << 16) | opcode).to_ne_bytes());
-        message.extend(args.iter().flat_map(|word| word.to_ne_bytes()));
-        socket.write_all(&message).unwrap();
-        display.dispatch_clients(&mut model).unwrap();
+        request(&mut display, &mut model, &mut socket, object, opcode, &args);
     }
     let layer = LayerSurface::new(model.layers.pop().unwrap(), "pop".into());
     (display, model, socket, layer)
+}
+
+fn request(
+    display: &mut Display<Model>,
+    model: &mut Model,
+    socket: &mut UnixStream,
+    object: u32,
+    opcode: u32,
+    args: &[u32],
+) {
+    let mut message: Vec<u8> = object.to_ne_bytes().to_vec();
+    message.extend((((8 + 4 * args.len() as u32) << 16) | opcode).to_ne_bytes());
+    message.extend(args.iter().flat_map(|word| word.to_ne_bytes()));
+    socket.write_all(&message).unwrap();
+    display.dispatch_clients(model).unwrap();
 }
 
 fn screen(height: i32) -> Output {
@@ -139,6 +150,24 @@ fn a_clamped_popover_is_drawn_where_it_takes_input() {
     assert_eq!(arranged, Some(720));
 
     assert_eq!(layer_bottom_pin(&layer, 720), 0);
+}
+
+/// A bar that hides or stays gives back or takes its room without moving itself: a maximized
+/// window kept its old size.
+#[test]
+fn room_given_back_or_taken_lays_the_windows_out_again() {
+    let (mut display, mut model, mut socket, bar) = commit_popover(52);
+    let output = screen(720);
+    layer_map_for_output(&output).map_layer(&bar).unwrap();
+    for (zone, room) in [(52, 668), (0, 720), (52, 668)] {
+        for (object, opcode, args) in [(LAYER, 2, vec![zone]), (SURFACE, 6, vec![])] {
+            request(&mut display, &mut model, &mut socket, object, opcode, &args);
+        }
+        assert!(arrange_layers(&output), "a zone of {zone}");
+        let left = layer_map_for_output(&output).non_exclusive_zone();
+        assert_eq!(left.size.h, room);
+        assert!(!arrange_layers(&output), "nothing changed since");
+    }
 }
 
 /// While the buffer catches up to a new size, its bottom edge stays put.

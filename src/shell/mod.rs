@@ -15698,6 +15698,16 @@ mod desktop_policy_tests {
     }
 }
 
+/// Arrange `output`'s layers; true when windows have to be laid out again.
+/// `arrange` tells only of layers that moved, not of room a layer took or gave
+/// back in its place, as a bar that starts to hide does.
+pub fn arrange_layers(output: &Output) -> bool {
+    let mut map = layer_map_for_output(output);
+    let room = map.non_exclusive_zone();
+    let moved = map.arrange();
+    moved || map.non_exclusive_zone() != room
+}
+
 /// How far down to draw `layer`'s buffer of `buffer_height` so its bottom edge
 /// sits where arrange() put it.
 fn layer_bottom_pin(layer: &LayerSurface, buffer_height: i32) -> i32 {

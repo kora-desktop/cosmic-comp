@@ -534,8 +534,7 @@ impl CompositorHandler for State {
             // shrinks below the min viewport (the panel surface may still overlap it).
             shell.cap_chat_panel_exclusive_zone(output);
 
-            let changed = layer_map_for_output(output).arrange();
-            if changed {
+            if crate::shell::arrange_layers(output) {
                 shell.workspaces_mut().recalculate();
             }
             // Drop the post-grab resize "settle" once the client's buffer has caught up,

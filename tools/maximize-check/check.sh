@@ -2,8 +2,9 @@
 # A maximized window keeps the `maximized_padding` space on every side, inside the work area a
 # bar on any edge leaves, and follows a change to the key at once. Off, it meets the work area;
 # a fullscreen window ignores the key. An auto-hiding bar on any edge reserves nothing, shows when
-# the pointer reaches its edge and hides when it leaves. Runs CC_BIN in tools/headless at
-# 1920x1080, scale 1.
+# the pointer reaches its edge and hides when it leaves. A bar that starts or stops hiding, also half
+# way through its slide, gives a maximized or tiled window its room or takes it back. Runs CC_BIN in
+# tools/headless at 1920x1080, scale 1.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 hl=$here/../headless/headless.sh
@@ -112,3 +113,38 @@ for edge in bottom top left right; do
 	stop
 done
 echo "auto-hide on every edge: ok"
+
+# turns NAME ROOMY TIGHT: the window is ROOMY while the bar hides and TIGHT while it stays.
+turns() {
+	touch "$hides"
+	expect "$1-hides" "$2"
+	rm "$hides"
+	expect "$1-stays" "$3"
+	# Broken off on the way out, then on the way back in.
+	touch "$hides"; sleep 0.1; rm "$hides"
+	expect "$1-stays-after-all" "$3"
+	touch "$hides"; sleep 1; rm "$hides"; sleep 0.05; touch "$hides"
+	expect "$1-hides-after-all" "$2"
+	rm "$hides"
+}
+
+hides=$CC_STATE/hides
+padding '(enabled: true, size: Some(0))'
+for edge in bottom left; do
+	case $edge in bottom) tight="0 0 1920 1028" ;; left) tight="52 0 1868 1080" ;; esac
+	start "$edge" --hide-while "$hides"
+	expect "turn-$edge" "$tight"
+	turns "turn-$edge" "0 0 1920 1080" "$tight"
+	stop
+done
+printf true >"$cfg/autotile"
+sleep 0.5
+start bottom --plain --hide-while "$hides"
+sleep 1.5
+"$hl" shot "$CC_STATE/tiled.ppm"
+read -r x y w h < <("$bin" rect "$CC_STATE/tiled.ppm")
+echo "tiled: $x $y $w $h"
+[ "$w" -gt 1800 ] && [ "$h" -gt 950 ] || { echo "tiled: FAILED, the window is not tiled" >&2; exit 1; }
+turns tiled "$x $y $w $((h + 52))" "$x $y $w $h"
+stop
+echo "a bar that starts and stops hiding: ok"
