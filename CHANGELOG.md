@@ -1,3 +1,33 @@
+# [2.21.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.20.0...v2.21.0) (2026-12-25)
+
+
+### Bug Fixes
+
+* **close:** leave the keyboard where the person went before the answer ([d9ce65c](https://github.com/kora-desktop/cosmic-comp/commit/d9ce65c9ba16e8d01fc3c523c782c078259ba72b))
+* **focus:** keep the keyboard where the person types in a panel ([a9c515c](https://github.com/kora-desktop/cosmic-comp/commit/a9c515cb41e0abd5e1123afc1ffb59a6fedeb1ed))
+* **focus:** leave the keyboard to an open menu, prompt or panel field ([964c9e4](https://github.com/kora-desktop/cosmic-comp/commit/964c9e41f22e95a9fc0daaeb7f09baeca968088b))
+* **focus:** let a click on a window take the keyboard from an overlay ([b8ccb58](https://github.com/kora-desktop/cosmic-comp/commit/b8ccb5889b0999d2c599927d29bdc878cadc4285))
+* **game-mode:** go back to the desktop before the games ([d845039](https://github.com/kora-desktop/cosmic-comp/commit/d8450394c16778887b9f10ff63964e1cda6ffca5))
+* **game-mode:** keep the request for a game that still loads ([4637899](https://github.com/kora-desktop/cosmic-comp/commit/46378993f399a0f965c888eb766e996f341e1c18))
+* **game-mode:** leave another game off the screen when one ends ([176caf6](https://github.com/kora-desktop/cosmic-comp/commit/176caf6ce7a99deed32c847163c7e57ba9bcdece))
+* **game-mode:** let no other game follow one that ended ([25faa8b](https://github.com/kora-desktop/cosmic-comp/commit/25faa8be23f3e8a48db4df4e9b86753de8c1a8ee))
+* **game-mode:** show a game that no session is on in game mode ([bf60383](https://github.com/kora-desktop/cosmic-comp/commit/bf60383ce782dc5e929dd2da83c2d4f3d7e8e81f))
+* **game-mode:** show no other game when one is left ([476b49a](https://github.com/kora-desktop/cosmic-comp/commit/476b49a6b2f45cb5883bd5186c7f311257d3db08))
+* **game:** bring a second game with the same id in front ([01f246f](https://github.com/kora-desktop/cosmic-comp/commit/01f246f823e8876bffba295d150b92137b8b1f2e))
+* **game:** bring the launcher forward for a game in an ordinary window ([575fb0a](https://github.com/kora-desktop/cosmic-comp/commit/575fb0a2747631f07f5f1d7efd6e43edf2b8c898))
+* **game:** draw the launcher's question over a game kept on every desktop ([676c963](https://github.com/kora-desktop/cosmic-comp/commit/676c96360d072a3f16150df2ed435a83b281d345))
+* **game:** open the desktop's menu with Super where no launcher hears it ([cda9bca](https://github.com/kora-desktop/cosmic-comp/commit/cda9bcaef9d4c203ddf3518e709745d95d81cefb))
+* **icons:** find the glyphs of the badges before their first use ([4f43336](https://github.com/kora-desktop/cosmic-comp/commit/4f43336816b811c23c5b2e2772b2e6b78da008b5))
+* **input:** keep keys only for the surface the shortcut opens ([4cd6c30](https://github.com/kora-desktop/cosmic-comp/commit/4cd6c30cd3f6308270c3682e6f78b842409633b1))
+* **input:** keep what is typed while a shell surface opens ([82a185f](https://github.com/kora-desktop/cosmic-comp/commit/82a185f1085b89f1c404d0efb88485e04912a35a))
+* **shell:** give no keyboard to a full screen window that is not drawn ([60ae6dc](https://github.com/kora-desktop/cosmic-comp/commit/60ae6dcea0142759ce25aa8275a594803edfab12))
+* **window:** look for an app's icon off the main thread ([57eafe7](https://github.com/kora-desktop/cosmic-comp/commit/57eafe7294c5440bc5a08cad8d58b660c1b930a7))
+
+
+### Features
+
+* **game:** name the running games on screen, and show one by its process ([fc7c1cf](https://github.com/kora-desktop/cosmic-comp/commit/fc7c1cf6418244f26e17b92e93cea04c5ee7c4ca))
+
 # [2.20.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.19.1...v2.20.0) (2026-12-25)
 
 
