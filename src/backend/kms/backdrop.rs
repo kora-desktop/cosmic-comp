@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use cosmic_config::ConfigGet as _;
+use cosmic_config::{Config, ConfigGet as _};
 use image::imageops::FilterType;
 use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
 use smithay::backend::allocator::{Fourcc, Modifier};
@@ -182,9 +182,25 @@ fn machine_wallpaper(size: Pixels) -> Option<Vec<u8>> {
     }
     let until = *UNTIL.get_or_init(|| Instant::now() + DISK_WAIT);
     workspaces::in_time(until, move || {
-        let config = cosmic_config::Config::new("com.system76.CosmicBackground", 1).ok()?;
-        config.get::<Entry>("all").ok()?.source.pixels(size)
+        // A wallpaper client that keeps an entry for each theme mode ships a default for each.
+        let modes = Config::system("com.system76.CosmicBackground.Dark", 1)
+            .is_ok_and(|system| system.get_system_default::<Entry>("all").is_ok());
+        let mode = modes.then(|| {
+            Config::new("com.system76.CosmicTheme.Mode", 1)
+                .and_then(|mode| mode.get("is_dark"))
+                .map_or("Dark", |dark| if dark { "Dark" } else { "Light" })
+        });
+        let entry = machine_entry(mode, |name| Config::new(name, 1).ok())?;
+        entry.source.pixels(size)
     })
+}
+
+/// What the wallpaper client shows: the user's entry for the theme's `mode`, if it has
+/// modes, else the one they shared before.
+fn machine_entry(mode: Option<&str>, config: impl Fn(&str) -> Option<Config>) -> Option<Entry> {
+    mode.and_then(|mode| config(&format!("com.system76.CosmicBackground.{mode}")))
+        .and_then(|own| own.get_local("all").ok())
+        .or_else(|| config("com.system76.CosmicBackground")?.get("all").ok())
 }
 
 /// Every plane goes in: a compressed buffer keeps its compression state in planes of
@@ -256,6 +272,32 @@ mod tests {
         assert_eq!(red.pixels((8, 4)).unwrap(), [0, 0, 255, 255].repeat(32));
         let gradient = entry("Color(Gradient((colors: [(1.0, 0.0, 0.0)], radius: 90.0)))");
         assert!(gradient.pixels((8, 4)).is_none());
+    }
+
+    #[test]
+    fn the_machines_wallpaper_is_the_one_of_the_themes_mode() {
+        let dir = std::env::temp_dir().join(format!("modes-{}", std::process::id()));
+        let config = |name: &str| Config::with_custom_path(name, 1, dir.clone()).ok();
+        let choose = |name: &str, blue: &str| {
+            let entry = format!("(output: \"all\", source: Color(Single((0.0, 0.0, {blue}))))");
+            let own = dir.join(format!("cosmic/com.system76.CosmicBackground{name}/v1"));
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::write(own.join("all"), entry).unwrap();
+        };
+        let shown = |mode| match machine_entry(mode, config)?.source {
+            Source::Color(Color::Single([_, _, blue])) => Some(blue),
+            _ => None,
+        };
+        assert_eq!(shown(Some("Dark")), None);
+        choose("", "0.1");
+        assert_eq!(shown(Some("Dark")), Some(0.1));
+        choose(".Dark", "0.2");
+        choose(".Light", "0.3");
+        assert_eq!(shown(Some("Dark")), Some(0.2));
+        assert_eq!(shown(Some("Light")), Some(0.3));
+        // An older client does not know them.
+        assert_eq!(shown(None), Some(0.1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
