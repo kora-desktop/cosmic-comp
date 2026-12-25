@@ -3,7 +3,7 @@ authors = ["Victoria Brekenfeld"]
 edition = "2024"
 license = "GPL-3.0-only"
 name = "cosmic-comp"
-version = "2.19.1"
+version = "2.20.0"
 rust-version = "1.93"
 
 [workspace]
@@ -108,7 +108,7 @@ zbus = "5.14.0"
 kora-capture-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
 kora-notifications-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
 kora-stt-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "a941eca208d2518ba78fb33dd7bbe45c44bcc570" }
-kora-game-mode-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
+kora-game-mode-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "0478bc5cce828f052f492bc038a0bbc0e5400363" }
 kora-workspaces-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
 kora-window-places-client = { git = "ssh://git@github.com/playtron-os/kora-sdk.git", rev = "751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d" }
 memmap2 = "0.9"

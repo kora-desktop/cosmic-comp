@@ -103,6 +103,7 @@ use crate::{
 };
 
 pub mod auto_hide;
+pub mod close_asks;
 pub mod edge_reveal;
 pub mod element;
 pub mod focus;
@@ -126,6 +127,7 @@ pub mod summon;
 pub mod window_motion;
 mod workspace;
 pub mod zoom;
+use self::close_asks::CloseTarget;
 pub use self::element::{CosmicMapped, CosmicMappedRenderElement, CosmicSurface, X11Key};
 pub use self::seats::*;
 pub use self::workspace::*;
@@ -775,6 +777,8 @@ pub struct Shell {
     pub game_mode: GameMode,
     /// The game sessions not on the focused output (`game_sessions`).
     pub game_sessions: game_sessions::GameSessions,
+    /// Closes a game's launcher is asked about first (`close_asks`).
+    pub close_asks: close_asks::CloseAsks<CosmicSurface, ObjectId>,
     /// Where windows an app closed to reopen come back (`inc.kora.WindowPlaces1`).
     pub expected_places: crate::dbus::window_places::Expected,
     pub game_processes: Vec<std::sync::Arc<crate::dbus::game_mode::RegisteredGameProcess>>,
@@ -4461,6 +4465,7 @@ impl Shell {
                             .flat_map(|m| m.windows().map(|(s, _)| s)),
                     );
                 for surface in leftovers {
+                    self.close_asks.retain(|window| *window != surface);
                     surface.close();
                     toplevel_info.remove_toplevel(&surface);
                     closed += 1;
@@ -4483,6 +4488,7 @@ impl Shell {
                         )
                         .collect::<Vec<_>>();
                     for surface in surfaces {
+                        self.close_asks.retain(|window| *window != surface);
                         surface.close();
                         toplevel_info.remove_toplevel(&surface);
                         closed += 1;
@@ -5228,6 +5234,7 @@ impl Shell {
             zoom_state: None,
             game_mode: GameMode::default(),
             game_sessions: Default::default(),
+            close_asks: Default::default(),
             expected_places: Default::default(),
             game_processes: Vec::new(),
             tearing_allowed: false,
@@ -5490,32 +5497,26 @@ impl Shell {
     }
 
     /// Whether `pid` is `ancestor`, or descends from it.
+    fn process_descends_from(pid: u32, ancestor: u32) -> bool {
+        Self::process_and_ancestors(pid).any(|process| process == ancestor)
+    }
+
+    /// `pid`, its parent and so on upwards.
     ///
     /// Walks `/proc/<pid>/stat`'s parent field upward. Bounded so a malformed or
     /// cyclic chain cannot spin.
-    fn process_descends_from(pid: u32, ancestor: u32) -> bool {
-        let mut current = pid;
-        for _ in 0..32 {
-            if current == ancestor {
-                return true;
-            }
+    pub(crate) fn process_and_ancestors(pid: u32) -> impl Iterator<Item = u32> {
+        std::iter::successors(Some(pid), |&current| {
             if current <= 1 {
-                return false;
+                return None;
             }
             // Field 4 of /proc/<pid>/stat is the parent pid. The comm field (2) can
             // contain spaces and parentheses, so parse after the final ')'.
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{current}/stat")) else {
-                return false;
-            };
-            let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
-                return false;
-            };
-            let Some(ppid) = rest.split_whitespace().nth(1).and_then(|p| p.parse().ok()) else {
-                return false;
-            };
-            current = ppid;
-        }
-        false
+            let stat = std::fs::read_to_string(format!("/proc/{current}/stat")).ok()?;
+            let (_, rest) = stat.rsplit_once(')')?;
+            rest.split_whitespace().nth(1)?.parse().ok()
+        })
+        .take(32)
     }
 
     /// Whether `output` shows game mode, rather than a desktop workspace the user
@@ -5915,17 +5916,28 @@ impl Shell {
                 .is_some_and(|controlled| controlled == surface)
     }
 
-    pub fn tag_game_surface(&self, surface: &CosmicSurface) {
-        let Some(pid) = surface.pid() else {
-            return;
-        };
-        if let Some(process) = self
-            .game_processes
-            .iter()
-            .rev()
-            .find(|p| p.alive() && Self::process_descends_from(pid, p.pid))
-        {
+    /// `surface`'s process if it is registered, else the nearest registered one above it.
+    fn game_process_of(
+        &self,
+        surface: &CosmicSurface,
+    ) -> Option<&std::sync::Arc<crate::dbus::game_mode::RegisteredGameProcess>> {
+        crate::dbus::game_mode::nearest_registered(&self.game_processes, surface.pid()?)
+    }
+
+    /// The registered process `surface` belongs to. What it was tagged with goes first: a game
+    /// can lose its parent, and with it the way up to that process.
+    pub fn registered_game_pid(&self, surface: &CosmicSurface) -> Option<u32> {
+        crate::dbus::game_mode::registered_game_pid(surface)
+            .or_else(|| Some(self.game_process_of(surface)?.pid))
+    }
+
+    pub fn tag_game_surface(&mut self, surface: &CosmicSurface) {
+        if let Some(process) = self.game_process_of(surface).cloned() {
             process.tag(surface);
+            // Asked about as a game also while game mode is on another one.
+            let workspace = (process.workspace.clone()).or_else(|| self.client_workspace(surface));
+            let app_id = crate::dbus::game_mode::app_id_of(surface);
+            (self.close_asks).add_game(surface.clone(), workspace, app_id);
         }
     }
 
@@ -5934,15 +5946,11 @@ impl Shell {
         if self.game_processes.is_empty() {
             return;
         }
-        for workspace in self.workspaces().spaces() {
-            for fullscreen in workspace.get_fullscreen_surfaces() {
-                self.tag_game_surface(&fullscreen.surface);
-            }
-            for mapped in workspace.mapped() {
-                for (surface, _) in mapped.windows() {
-                    self.tag_game_surface(&surface);
-                }
-            }
+        let windows: Vec<_> = (self.realms.values())
+            .flat_map(close_asks::windows_in)
+            .collect();
+        for (window, _) in &windows {
+            self.tag_game_surface(window);
         }
     }
 
@@ -6339,42 +6347,25 @@ impl Shell {
         }
     }
 
-    /// Close the focused keyboard focus target
-    /// If the target is an embedded window, close the parent instead
-    pub fn close_focused(&self, focus_target: &KeyboardFocusTarget) {
+    /// What Close acts on with this keyboard focus: for an embedded window its parent.
+    pub fn close_target(&self, focus_target: &KeyboardFocusTarget) -> Option<CloseTarget> {
+        use crate::wayland::handlers::surface_embed::get_parent_surface_id;
+        let parent_of = |surface: &CosmicSurface| {
+            let parent = get_parent_surface_id(surface)?;
+            self.element_for_surface_id(&parent).cloned()
+        };
         match focus_target {
-            KeyboardFocusTarget::Group(_group) => {
-                //TODO: decide if we want close actions to apply to groups
-            }
-            KeyboardFocusTarget::Fullscreen(surface) => {
-                // Check if this surface is embedded - if so, close parent
-                if let Some(parent_surface_id) =
-                    crate::wayland::handlers::surface_embed::get_parent_surface_id(surface)
-                {
-                    // Find the parent element and close it
-                    if let Some(parent) = self.element_for_surface_id(&parent_surface_id) {
-                        parent.send_close();
-                        return;
-                    }
-                }
-                surface.close();
-            }
+            //TODO: decide if we want close actions to apply to groups
+            KeyboardFocusTarget::Group(_group) => None,
+            KeyboardFocusTarget::Fullscreen(surface) => Some(
+                parent_of(surface).map_or_else(|| surface.clone().into(), CloseTarget::Element),
+            ),
             x => {
-                if let Some(mapped) = self.focused_element(x) {
-                    // Check if any window in the mapped element is embedded - if so, close parent
-                    for (surface, _) in mapped.windows() {
-                        if let Some(parent_surface_id) =
-                            crate::wayland::handlers::surface_embed::get_parent_surface_id(&surface)
-                        {
-                            // Find the parent element and close it
-                            if let Some(parent) = self.element_for_surface_id(&parent_surface_id) {
-                                parent.send_close();
-                                return;
-                            }
-                        }
-                    }
-                    mapped.send_close();
-                }
+                let mapped = self.focused_element(x)?;
+                let parent = mapped
+                    .windows()
+                    .find_map(|(surface, _)| parent_of(&surface));
+                Some(CloseTarget::Element(parent.unwrap_or(mapped)))
             }
         }
     }

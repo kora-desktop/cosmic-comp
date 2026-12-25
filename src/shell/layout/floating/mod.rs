@@ -4443,9 +4443,12 @@ mod tests {
         for reduced in [false, true] {
             let mut motion = crate::comp_theme::CompTheme::default().motion;
             motion.reduced = reduced;
-            for fraction in [0.3, 0.7] {
-                let start = Instant::now() - motion.minimize.mul_f32(fraction);
-                for restoring in [true, false] {
+            for (fraction, restoring) in [(0.3, true), (0.3, false), (0.7, true), (0.7, false)] {
+                // Every step reads the clock, and the window moves 4 pixels a millisecond here:
+                // measure again when the machine paused in between.
+                let ((g1, a1), (g2, a2)) = loop {
+                    let begun = Instant::now();
+                    let start = begun - motion.minimize.mul_f32(fraction);
                     let (first, second) = if restoring {
                         let minimize = Animation::Minimize {
                             start,
@@ -4477,16 +4480,19 @@ mod tests {
                         let g = a.geometry(output, window, None, (0, 0), false, motion);
                         (g, a.alpha(motion))
                     };
-                    let ((g1, a1), (g2, a2)) = (at_cut(&first), at_cut(&second));
-                    let label = format!("reduced={reduced} at {fraction} restoring={restoring}");
-                    assert!((a1 - a2).abs() < 0.05, "{label}: opacity {a1} -> {a2}");
-                    for (p, q) in [
-                        (g1.loc.x, g2.loc.x),
-                        (g1.loc.y, g2.loc.y),
-                        (g1.size.w, g2.size.w),
-                    ] {
-                        assert!((p - q).abs() <= 8, "{label}: {g1:?} -> {g2:?}");
+                    let measured = (at_cut(&first), at_cut(&second));
+                    if begun.elapsed() < Duration::from_micros(500) {
+                        break measured;
                     }
+                };
+                let label = format!("reduced={reduced} at {fraction} restoring={restoring}");
+                assert!((a1 - a2).abs() < 0.05, "{label}: opacity {a1} -> {a2}");
+                for (p, q) in [
+                    (g1.loc.x, g2.loc.x),
+                    (g1.loc.y, g2.loc.y),
+                    (g1.size.w, g2.size.w),
+                ] {
+                    assert!((p - q).abs() <= 8, "{label}: {g1:?} -> {g2:?}");
                 }
             }
         }

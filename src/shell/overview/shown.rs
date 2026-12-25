@@ -14,8 +14,8 @@ use smithay::{
 use super::chrome::Badge;
 use crate::{
     shell::{
-        CosmicMapped, CosmicSurface, Shell, Workspace, WorkspaceSet, element::CosmicWindow,
-        focus::target::KeyboardFocusTarget,
+        CosmicMapped, CosmicSurface, Shell, Workspace, WorkspaceSet, close_asks::CloseTarget,
+        element::CosmicWindow, focus::target::KeyboardFocusTarget,
     },
     utils::prelude::*,
 };
@@ -44,10 +44,10 @@ impl Shown {
         }
     }
 
-    pub fn send_close(&self) {
+    pub fn close_target(&self) -> CloseTarget {
         match self {
-            Shown::Mapped(mapped) => mapped.send_close(),
-            Shown::Fullscreen(surface, _) => surface.close(),
+            Shown::Mapped(mapped) => mapped.clone().into(),
+            Shown::Fullscreen(surface, _) => surface.clone().into(),
         }
     }
 

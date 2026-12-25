@@ -29,6 +29,30 @@ use std::{os::unix::process::CommandExt, thread};
 
 use super::gestures;
 
+/// Whether a key's command takes the person elsewhere. The volume, brightness, media and device
+/// keys leave what is on screen as it is.
+fn moves_on(action: &shortcuts::action::System) -> bool {
+    use shortcuts::action::System;
+    !matches!(
+        action,
+        System::BrightnessDown
+            | System::BrightnessUp
+            | System::InputSourceSwitch
+            | System::KeyboardBrightnessDown
+            | System::KeyboardBrightnessUp
+            | System::KeyboardBrightnessToggle
+            | System::Mute
+            | System::MuteMic
+            | System::PlayPause
+            | System::PlayNext
+            | System::PlayPrev
+            | System::ScreenReader
+            | System::TouchpadToggle
+            | System::VolumeLower
+            | System::VolumeRaise
+    )
+}
+
 fn propagate_by_default(action: &shortcuts::Action) -> bool {
     matches!(
         action,
@@ -245,7 +269,10 @@ impl State {
                     return;
                 }
                 if let Some(focus_target) = seat.get_keyboard().unwrap().current_focus() {
-                    self.common.shell.read().close_focused(&focus_target);
+                    let target = self.common.shell.read().close_target(&focus_target);
+                    if let Some(target) = target {
+                        self.close_by_person(target);
+                    }
                 }
             }
 
@@ -1224,6 +1251,9 @@ impl State {
             Action::System(system) => {
                 if let Some(command) = self.common.config.system_actions.get(&system) {
                     let command = command.clone();
+                    if moves_on(&system) {
+                        self.common.shell.write().close_asks.person_moved_on();
+                    }
                     // The Chat shortcut asks about the selection only when the focused window set it.
                     let selection = system == shortcuts::action::System::ChatPanel
                         && crate::wayland::handlers::selection::focused_owns_primary_selection(
@@ -1343,6 +1373,7 @@ impl State {
     }
 
     pub fn spawn_command(&mut self, command: String) {
+        self.common.shell.write().close_asks.person_moved_on();
         self.spawn_command_with_env(command, None);
     }
 
@@ -1489,8 +1520,18 @@ fn to_previous_workspace(
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, allowed_while_locked, allowed_without_outputs, shortcuts};
+    use super::{Action, allowed_while_locked, allowed_without_outputs, moves_on, shortcuts};
     use shortcuts::action::System;
+
+    #[test]
+    fn a_volume_or_media_key_leaves_the_person_where_they_are() {
+        for key in [System::VolumeRaise, System::Mute, System::PlayPause] {
+            assert!(!moves_on(&key), "{key:?}");
+        }
+        for key in [System::Terminal, System::Launcher, System::WindowSwitcher] {
+            assert!(moves_on(&key), "{key:?}");
+        }
+    }
 
     #[test]
     fn the_lock_shortcut_works_while_locked_only_to_replace_a_missing_lock_screen() {

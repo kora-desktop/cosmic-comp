@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "cosmic-comp"
-version = "2.19.1"
+version = "2.20.0"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -3835,7 +3835,7 @@ dependencies = [
 [[package]]
 name = "kora-game-mode-client"
 version = "1.0.0"
-source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d#751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d"
+source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=0478bc5cce828f052f492bc038a0bbc0e5400363#0478bc5cce828f052f492bc038a0bbc0e5400363"
 dependencies = [
  "futures-util",
  "zbus",

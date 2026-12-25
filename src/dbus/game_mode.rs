@@ -79,9 +79,24 @@ impl RegisteredGameProcess {
 }
 
 /// The process id of the registered game `surface` belongs to, while it runs.
-fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
+pub fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
     let tag = surface.user_data().get::<RegisteredGameTag>()?;
-    tag.0.lock().unwrap().upgrade().map(|process| process.pid)
+    let process = tag.0.lock().unwrap().upgrade()?;
+    process.alive().then_some(process.pid)
+}
+
+/// The game that last had the keyboard: `focused` now, else the one `before` while it `runs`.
+fn last_game(focused: Option<u32>, before: u32, runs: impl Fn(u32) -> bool) -> u32 {
+    focused.unwrap_or(if runs(before) { before } else { 0 })
+}
+
+/// The registered process that is `pid` or its nearest ancestor and still runs.
+pub fn nearest_registered(
+    processes: &[Arc<RegisteredGameProcess>],
+    pid: u32,
+) -> Option<&Arc<RegisteredGameProcess>> {
+    Shell::process_and_ancestors(pid)
+        .find_map(|pid| processes.iter().find(|p| p.pid == pid && p.alive()))
 }
 
 /// Whether `surface` was adopted as a registered game's window.
@@ -253,10 +268,21 @@ pub fn is_session_launcher_window(shell: &Shell, window: &CosmicSurface) -> bool
 }
 
 /// The client of `window`, if it may draw the launcher.
-fn launcher_client_of(
+pub fn launcher_client_of(
     window: &CosmicSurface,
 ) -> Option<smithay::reexports::wayland_server::Client> {
     (window.wl_surface()?.client()).filter(client_may_be_launcher)
+}
+
+/// Whether `client` is the launcher itself: boxed by the registry as the launcher app, or outside
+/// a box the process `asker` or one started as that app.
+pub fn is_launchers_own(client: &smithay::reexports::wayland_server::Client, asker: u32) -> bool {
+    client_may_be_launcher(client)
+        && (client.get_data::<crate::state::ClientState>()).is_some_and(|state| {
+            state.security_context.is_some()
+                || state.pid == Some(asker)
+                || (state.launched_app.as_deref()).is_some_and(|app| names_launcher(false, app))
+        })
 }
 
 /// Whether `client` may draw the launcher: unboxed, or boxed by the workspace registry as
@@ -491,6 +517,8 @@ pub struct GameModeShared {
     pub active_app_id: u32,
     /// The app currently focused (the game, the launcher shell, or 0).
     pub focused_app_id: u32,
+    /// The registered process of the game whose window last had the keyboard, for `LastGameProcess`.
+    pub last_game_process: u32,
     /// Whether game mode's desktop is the one its output shows.
     pub on_screen: bool,
     pub overlay_visible: bool,
@@ -985,6 +1013,21 @@ pub enum GameModeCommand {
     StartRecording(RecordingReply),
     /// Finish every recording running.
     StopRecording(RecordingReply),
+    /// Ask this connection before a game's window closes, or no longer; its `pid` and `workspace`
+    /// are the authorized caller's.
+    SetCloseAsker {
+        name: String,
+        pid: u32,
+        workspace: Option<String>,
+        on: bool,
+    },
+    AnswerAppClose {
+        name: String,
+        request: u32,
+        taken: bool,
+    },
+    /// The connection asked before a close left the bus.
+    CloseAskerGone(String),
 }
 
 /// Where a recording request is answered; `Err` carries a failure code.
@@ -1216,6 +1259,42 @@ impl GameModeBridge {
         });
     }
 
+    /// `AppCloseRequested`, to the one connection that asked for it.
+    pub fn notify_app_close_requested(&self, ask: crate::shell::close_asks::Ask) {
+        let Some(conn) = self.conn.get().cloned() else {
+            return;
+        };
+        self.spawn(async move {
+            let workspace = ask.workspace.unwrap_or_default();
+            let sent = async {
+                let emitter = SignalEmitter::new(&conn, OBJECT_PATH)?
+                    .set_destination(zbus::names::BusName::try_from(ask.asker)?);
+                GameModeInterface::app_close_requested(
+                    &emitter,
+                    ask.request,
+                    &workspace,
+                    ask.app_id,
+                    ask.process.unwrap_or_default(),
+                )
+                .await
+            };
+            if let Err(err) = sent.await {
+                warn!(target: GAMING_TARGET, ?err, "Cannot ask before closing a game");
+            }
+        });
+    }
+
+    /// Tells the event loop once `name` has left the bus.
+    pub fn watch_close_asker(&self, name: String) {
+        let io = self.io.clone();
+        self.spawn(async move {
+            if let Err(err) = super::stream_output::owner_left(&name).await {
+                warn!(target: GAMING_TARGET, %name, ?err, "Cannot follow the launcher's connection");
+            }
+            io.send(GameModeCommand::CloseAskerGone(name));
+        });
+    }
+
     /// `Games` changed.
     pub fn notify_games_changed(&self) {
         let Some(conn) = self.conn.get().cloned() else {
@@ -1246,6 +1325,22 @@ impl GameModeBridge {
             {
                 let e = iref.signal_emitter().clone();
                 let _ = iref.get().await.launchers_changed(&e).await;
+            }
+        });
+    }
+
+    pub fn notify_last_game_changed(&self) {
+        let Some(conn) = self.conn.get().cloned() else {
+            return;
+        };
+        self.spawn(async move {
+            if let Ok(iref) = conn
+                .object_server()
+                .interface::<_, GameModeInterface>(OBJECT_PATH)
+                .await
+            {
+                let e = iref.signal_emitter().clone();
+                let _ = iref.get().await.last_game_process_changed(&e).await;
             }
         });
     }
@@ -1324,6 +1419,40 @@ impl GameModeInterface {
     async fn exit_game_mode(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
         let sender = header.sender().map(|name| name.to_string());
         self.io.send_from(GameModeCommand::Exit, sender).await;
+    }
+
+    /// Send this connection `AppCloseRequested` when a person closes a game's window, until it
+    /// says no or leaves the bus. The newest connection of a workspace is asked.
+    async fn set_close_asker(&self, on: bool, #[zbus(header)] header: zbus::message::Header<'_>) {
+        let Some(name) = header.sender().map(|name| name.to_string()) else {
+            return;
+        };
+        let cmd = GameModeCommand::SetCloseAsker {
+            name: name.clone(),
+            pid: 0,
+            workspace: None,
+            on,
+        };
+        self.io.send_from(cmd, Some(name)).await;
+    }
+
+    /// Answer `AppCloseRequested`: with `taken` the launcher asks the person and the window
+    /// stays, else it closes now. A late or unknown answer does nothing.
+    async fn answer_app_close(
+        &self,
+        request: u32,
+        taken: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) {
+        let Some(name) = header.sender().map(|name| name.to_string()) else {
+            return;
+        };
+        let cmd = GameModeCommand::AnswerAppClose {
+            name: name.clone(),
+            request,
+            taken,
+        };
+        self.io.send_from(cmd, Some(name)).await;
     }
 
     /// Leave game mode in one session of `Games`.
@@ -1583,6 +1712,13 @@ impl GameModeInterface {
         self.io.with_shared(|s| s.focused_app_id)
     }
 
+    /// The registered process of the game whose window last had the keyboard, 0 once it ended.
+    /// Tells games apart that share an app id, as those of most stores do.
+    #[zbus(property)]
+    async fn last_game_process(&self) -> u32 {
+        self.io.with_shared(|s| s.last_game_process)
+    }
+
     /// Whether a session's launcher may put quick access over its game in a window named for
     /// it: the only window of an app in a workspace drawn over the game.
     #[zbus(property)]
@@ -1745,6 +1881,19 @@ impl GameModeInterface {
     /// the session, such as helpers or a crash reporter.
     #[zbus(signal)]
     async fn app_force_quit(emitter: &SignalEmitter<'_>, app_id: u32) -> zbus::Result<()>;
+
+    /// A person closes the window of `app_id`, a game of `workspace` as in `Games`; `process` is
+    /// the one given to `RegisterGameProcess` that is the window's or its nearest ancestor and
+    /// still runs, 0 if none. Sent only to the connection that called `SetCloseAsker`; without
+    /// its answer in 2 s the window closes.
+    #[zbus(signal)]
+    async fn app_close_requested(
+        emitter: &SignalEmitter<'_>,
+        request: u32,
+        workspace: &str,
+        app_id: u32,
+        process: u32,
+    ) -> zbus::Result<()>;
 }
 
 // ──────────────────────────── lifecycle / wiring ───────────────────────────
@@ -1849,8 +1998,25 @@ impl State {
                 pid,
                 workspace: caller,
                 first,
-                cmd,
+                mut cmd,
             } => {
+                // Asking before a close is no session's.
+                if let GameModeCommand::SetCloseAsker {
+                    pid: asker,
+                    workspace,
+                    ..
+                } = &mut *cmd
+                {
+                    *asker = pid;
+                    *workspace = caller.clone();
+                }
+                if matches!(
+                    *cmd,
+                    GameModeCommand::SetCloseAsker { .. } | GameModeCommand::AnswerAppClose { .. }
+                ) {
+                    self.handle_game_mode_command(*cmd);
+                    return;
+                }
                 // A game belongs to the workspace it runs in, whoever registers it.
                 let shows = match &*cmd {
                     GameModeCommand::Enter { app_id } => Some(*app_id),
@@ -1903,6 +2069,18 @@ impl State {
                     },
                 );
             }
+            GameModeCommand::SetCloseAsker {
+                name,
+                pid,
+                workspace,
+                on,
+            } => self.set_close_asker(name, pid, workspace, on),
+            GameModeCommand::AnswerAppClose {
+                name,
+                request,
+                taken,
+            } => self.answer_app_close(&name, request, taken),
+            GameModeCommand::CloseAskerGone(name) => self.drop_close_asker(&name),
             GameModeCommand::ExitSession(id) => {
                 self.with_game_session(
                     |shell, _| shell.game_session_by_id(id),
@@ -2103,6 +2281,7 @@ impl State {
         {
             let mut shell = self.common.shell.write();
             shell.game_processes.retain(|process| process.alive());
+            shell.close_asks.retain(|window| window.alive());
             // Any other move of a game's desktop, as to another output by hand.
             shell.follow_game_desktops();
         }
@@ -2195,19 +2374,24 @@ impl State {
 
         // Focused app id: the `STEAM_GAME` app id of the focused window (0 if it
         // is untagged — e.g. a native Wayland toplevel; see `LAUNCHER_APP_ID`).
-        let focused_app_id = shell
+        let focused = shell
             .seats
             .last_active()
             .get_keyboard()
             .and_then(|kbd| kbd.current_focus())
-            .map(|target| match target {
+            .and_then(|target| match target {
                 // A fullscreen game's focus target is `Fullscreen`, which
                 // `focused_element` can't resolve — read the app id directly.
-                KeyboardFocusTarget::Fullscreen(surface) => app_id_of(&surface),
-                KeyboardFocusTarget::Element(mapped) => app_id_of(&mapped.active_window()),
-                _ => 0,
-            })
-            .unwrap_or(0);
+                KeyboardFocusTarget::Fullscreen(surface) => Some(surface),
+                KeyboardFocusTarget::Element(mapped) => Some(mapped.active_window()),
+                _ => None,
+            });
+        let focused_app_id = focused.as_ref().map_or(0, app_id_of);
+        let last_game_process = last_game(
+            focused.as_ref().and_then(registered_game_pid),
+            bridge.with(|s| s.last_game_process),
+            |pid| shell.game_processes.iter().any(|game| game.pid == pid),
+        );
         let overlay_visible = shell.game_mode.overlay_active;
         let on_screen = active
             && shell
@@ -2258,7 +2442,14 @@ impl State {
         // HDR has no output pipeline yet, so it is never supported.
         let hdr_supported = false;
 
-        let (state_changed, focus_changed, caps_changed, games_changed, launchers_changed) = {
+        let (
+            state_changed,
+            focus_changed,
+            caps_changed,
+            games_changed,
+            launchers_changed,
+            last_game_changed,
+        ) = {
             let mut s = bridge.shared().lock().unwrap();
             let state_changed = s.active != active || s.active_app_id != active_app_id;
             let focus_changed = s.focused_app_id != focused_app_id
@@ -2286,6 +2477,8 @@ impl State {
             s.games = games;
             let launchers_changed = s.launchers != launchers;
             s.launchers = launchers;
+            let last_game_changed = s.last_game_process != last_game_process;
+            s.last_game_process = last_game_process;
 
             (
                 state_changed,
@@ -2293,6 +2486,7 @@ impl State {
                 caps_changed,
                 games_changed,
                 launchers_changed,
+                last_game_changed,
             )
         };
 
@@ -2310,6 +2504,9 @@ impl State {
         }
         if launchers_changed {
             bridge.notify_launchers_changed();
+        }
+        if last_game_changed {
+            bridge.notify_last_game_changed();
         }
     }
 
@@ -2924,7 +3121,14 @@ impl State {
         // isn't mapped yet (resolved later from the refresh tick / property hook).
         let resolved = {
             let shell = self.common.shell.read();
-            find_game_surface(&shell, app_id)
+            // Two games on the desktop they switched to can share the id.
+            let game = match entry {
+                Entry::Shown(desktop) => last_used_game(&shell, desktop, app_id),
+                Entry::Asked => None,
+            };
+            find_game_surface_where(&shell, app_id, |surface| {
+                crate::shell::game_sessions::same_game(game, registered_game_pid(surface))
+            })
         };
         let Some((game, source_ws, output, is_fullscreen)) = resolved else {
             if entry != Entry::Asked {
@@ -3117,6 +3321,10 @@ impl State {
                         fullscreen.animate_game_mode_entry(true);
                     }
                 }
+            }
+            if app_id != LAUNCHER_APP_ID {
+                let workspace = shell.game_mode.controller_workspace.clone();
+                shell.close_asks.add_game(game.clone(), workspace, app_id);
             }
             let presentation = shell.game_mode.presentation.clone();
             if entry == Entry::Asked {
@@ -4085,6 +4293,20 @@ fn followed_app(
         .filter(|&app_id| Some(app_id) != shown_app_id)
 }
 
+/// The registered process of the game with `app_id` the person was in last on `desktop`.
+fn last_used_game(shell: &Shell, desktop: WorkspaceHandle, app_id: u32) -> Option<u32> {
+    let desktop = shell.workspaces().space_for_handle(&desktop)?;
+    let stack = desktop.focus_stack.get(shell.seats.last_active());
+    let game = stack
+        .iter()
+        .map(|target| match target {
+            FocusTarget::Fullscreen(surface) => surface.clone(),
+            FocusTarget::Window(mapped) => mapped.active_window(),
+        })
+        .find(|surface| app_id_of(surface) == app_id)?;
+    registered_game_pid(&game)
+}
+
 /// A live game window anywhere, including one minimized or left behind the launcher.
 fn any_game_surface(shell: &Shell) -> Option<CosmicSurface> {
     shell.workspaces().spaces().find_map(|ws| {
@@ -4279,7 +4501,7 @@ fn resolve_game_children(shell: &Shell, base: &CosmicSurface, app_id: u32) -> Ve
 ///
 /// This is what keeps a game's loading banner from being adopted (and then
 /// fullscreened) in place of the real game window that maps a moment later.
-fn base_candidate_rank(surface: &CosmicSurface) -> (u8, u8, i64) {
+pub fn base_candidate_rank(surface: &CosmicSurface) -> (u8, u8, i64) {
     use smithay::desktop::space::SpaceElement as _;
 
     let substantial = u8::from(!surface.is_useless());
@@ -4346,6 +4568,36 @@ fn reported_focus(focused: u32, on_screen: bool, shown: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_belongs_to_the_nearest_registered_process() {
+        let launcher = std::process::id();
+        let mut child = (std::process::Command::new("sleep").arg("60").spawn()).unwrap();
+        let game = child.id();
+        let register = |pid: u32| {
+            let process = rustix::process::Pid::from_raw(pid as i32).unwrap();
+            let flags = rustix::process::PidfdFlags::empty();
+            Arc::new(RegisteredGameProcess {
+                app_id: 2,
+                pid,
+                pidfd: Arc::new(rustix::process::pidfd_open(process, flags).unwrap()),
+                workspace: None,
+            })
+        };
+        let found = |processes: &[_], pid| nearest_registered(processes, pid).map(|p| p.pid);
+        // A game started by a registered launcher, and the launcher's own window.
+        let both = [register(launcher), register(game)];
+        let game_only = [both[1].clone()];
+        assert_eq!(found(&both, game), Some(game));
+        assert_eq!(found(&both, launcher), Some(launcher));
+        assert_eq!(found(&game_only, launcher), None);
+        // The launcher registered again after the game.
+        assert_eq!(found(&[both[1].clone(), both[0].clone()], game), Some(game));
+        assert_eq!(found(&both[..1], game), Some(launcher));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found(&game_only, game), None);
+    }
     use crate::state::ClientState;
     use smithay::{
         reexports::{
@@ -4496,6 +4748,12 @@ mod tests {
         }
         for client in games.iter().chain([&other_app]) {
             assert!(!client_may_be_launcher(client));
+        }
+
+        // Whose window it opens itself, asked for the launcher that runs as process 7.
+        assert!(is_launchers_own(&launcher, 7));
+        for client in games.iter().chain([&other_app, &untagged]) {
+            assert!(!is_launchers_own(client, 7));
         }
 
         // Xwayland's client, behind every X11 window, carries no app's state.
@@ -4977,6 +5235,14 @@ mod tests {
         assert!(key.update(false));
     }
 
+    #[test]
+    fn the_last_game_is_the_one_the_person_came_from() {
+        let runs = |pid| [700, 800].contains(&pid);
+        assert_eq!(last_game(Some(800), 700, runs), 800);
+        assert_eq!(last_game(None, 800, runs), 800, "another app is in front");
+        assert_eq!(last_game(None, 900, runs), 0, "it ended");
+    }
+
     /// Address the test server directly so it cannot replace a live compositor's bus name.
     #[test]
     fn interface_over_bus() {
@@ -5039,6 +5305,7 @@ mod tests {
                 "Active",
                 "ActiveAppId",
                 "FocusedAppId",
+                "LastGameProcess",
                 "OnScreen",
                 "FpsLimit",
                 "Tearing",
