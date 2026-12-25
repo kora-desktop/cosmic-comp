@@ -262,6 +262,8 @@ struct GlobalGeometry(Mutex<Option<Rectangle<i32, Global>>>);
 pub enum Recording {
     #[default]
     Idle,
+    /// Asked the capture app; the recorder says when it starts.
+    Asked,
     /// Asked the recorder; no id yet.
     Starting,
     Active {

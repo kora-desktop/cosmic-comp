@@ -3,6 +3,8 @@ use std::{
     time::Duration,
 };
 
+use futures_util::FutureExt;
+use kora_capture_client::app;
 use kora_capture_client::engine::{PATH, Recording};
 
 use super::*;
@@ -184,4 +186,125 @@ fn an_engine_that_goes_away_ends_every_recording_it_listed() {
             ended: Vec::new(),
         }
     );
+}
+
+/// Plays the capture app: what it says to a title bar, and the presses it was told.
+#[derive(Clone)]
+struct App {
+    answer: Option<bool>,
+    told: Arc<Mutex<Vec<String>>>,
+}
+
+#[zbus::interface(name = "inc.kora.CaptureApp1")]
+impl App {
+    fn record_window(&self, identifier: &str, app_id: &str) -> zbus::fdo::Result<bool> {
+        self.hear(format!("record {identifier} {app_id}"))
+    }
+
+    fn screenshot_window(&self, identifier: &str, app_id: &str) -> zbus::fdo::Result<bool> {
+        self.hear(format!("screenshot {identifier} {app_id}"))
+    }
+}
+
+impl App {
+    fn hear(&self, press: String) -> zbus::fdo::Result<bool> {
+        self.told.lock().unwrap().push(press);
+        self.answer
+            .ok_or_else(|| zbus::fdo::Error::Failed("no word from it".into()))
+    }
+}
+
+/// One from before it took a title bar's buttons.
+struct OldApp;
+
+#[zbus::interface(name = "inc.kora.CaptureApp1")]
+impl OldApp {
+    fn toolbar(&self) {}
+}
+
+async fn serve_app(bus: &PrivateBus, app: impl zbus::object_server::Interface) -> zbus::Connection {
+    zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .serve_at(app::PATH, app)
+        .unwrap()
+        .name(app::BUS_NAME)
+        .unwrap()
+        .build()
+        .await
+        .unwrap()
+}
+
+/// A tenth of the real limit.
+fn after(limit: Duration) -> impl Future<Output = ()> {
+    let (tx, rx) = futures_channel::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        std::thread::sleep(limit / 10);
+        let _ = tx.send(());
+    });
+    rx.map(|_| ())
+}
+
+#[test]
+fn a_title_bar_goes_by_what_the_capture_app_says() {
+    let Some(bus) = PrivateBus::start() else {
+        eprintln!("no dbus-daemon; skipping");
+        return;
+    };
+    zbus::block_on(async {
+        let client = bus.connect().await;
+        let asked = std::time::Instant::now();
+        let press = |button| offer(&client, button, "w-1", "foot", after);
+        assert_eq!(press(Button::Record).await, Taken::No, "nobody is there");
+        assert!(asked.elapsed() < READY_WITHIN / 10, "and nobody waits");
+        for (answer, taken) in [
+            (Some(true), Taken::Yes),
+            (Some(false), Taken::No),
+            (
+                None,
+                Taken::Unknown("org.freedesktop.DBus.Error.Failed: no word from it".into()),
+            ),
+        ] {
+            let told = Arc::default();
+            let app = App {
+                answer,
+                told: Arc::clone(&told),
+            };
+            let served = serve_app(&bus, app).await;
+            assert_eq!(press(Button::Record).await, taken);
+            assert_eq!(press(Button::Screenshot).await, taken);
+            assert_eq!(
+                *told.lock().unwrap(),
+                ["record w-1 foot", "screenshot w-1 foot"]
+            );
+            served.close().await.unwrap();
+        }
+        let _old = serve_app(&bus, OldApp).await;
+        assert_eq!(press(Button::Record).await, Taken::No);
+    });
+}
+
+// The compositor records by itself by then: a late app must have nothing to start.
+#[test]
+fn a_capture_app_that_answers_late_was_never_told_to_capture() {
+    let Some(bus) = PrivateBus::start() else {
+        eprintln!("no dbus-daemon; skipping");
+        return;
+    };
+    zbus::block_on(async {
+        let client = bus.connect().await;
+        // It has the name and answers nothing, as an app that hangs.
+        let hung = bus.connect().await;
+        let mut heard = zbus::MessageStream::from(&hung);
+        hung.request_name(app::BUS_NAME).await.unwrap();
+        let taken = offer(&client, Button::Record, "w-1", "foot", after).await;
+        assert_eq!(taken, Taken::No);
+        let mut calls = Vec::new();
+        while let Some(Some(message)) = within(after(READY_WITHIN), heard.next()).await {
+            let message = message.unwrap();
+            if message.message_type() == zbus::message::Type::MethodCall {
+                calls.push(message.header().member().unwrap().to_string());
+            }
+        }
+        assert_eq!(calls, ["Introspect"]);
+    });
 }
