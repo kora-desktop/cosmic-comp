@@ -45,6 +45,14 @@ pub(crate) struct Looks {
 }
 
 impl Looks {
+    fn new(of: Of) -> Self {
+        Self {
+            of,
+            entry: OnceLock::new(),
+            icon: OnceLock::new(),
+        }
+    }
+
     pub fn of_app(app_id: &str) -> Arc<Self> {
         FINDER.find(Of::App(app_id.to_owned()))
     }
@@ -54,8 +62,20 @@ impl Looks {
         FINDER.find(Of::Icon(name.to_owned()))
     }
 
+    /// [`Self::of_icon`], looked for on this thread, never the main one.
+    pub fn of_icon_here(name: &str) -> Arc<Self> {
+        let looks = Self::new(Of::Icon(name.to_owned()));
+        looks.look_up();
+        Arc::new(looks)
+    }
+
     pub fn icon(&self) -> Option<AppIcon> {
         self.icon.get().cloned().flatten()
+    }
+
+    /// Whether the search found no icon. It may be installed later.
+    pub fn has_no_icon(&self) -> bool {
+        matches!(self.icon.get(), Some(None))
     }
 
     pub fn app(&self) -> Option<&DesktopApp> {
@@ -160,17 +180,12 @@ impl Finder {
     /// The looks of `of`, which another thread completes. Returns at once.
     fn find(&'static self, of: Of) -> Arc<Looks> {
         let mut searches = self.searches.lock().unwrap();
-        // An icon that was not there may have been installed since.
         if let Some(looks) = searches.shown.get(&of).and_then(Weak::upgrade)
-            && !matches!(looks.icon.get(), Some(None))
+            && !looks.has_no_icon()
         {
             return looks;
         }
-        let looks = Arc::new(Looks {
-            of,
-            entry: OnceLock::new(),
-            icon: OnceLock::new(),
-        });
+        let looks = Arc::new(Looks::new(of));
         let (Of::App(name) | Of::Icon(name)) = &looks.of;
         if name.is_empty() {
             looks.give_up();
@@ -278,11 +293,7 @@ mod tests {
 
     #[test]
     fn a_window_shows_its_own_icon_once_no_entry_forces_another() {
-        let looks = Looks {
-            of: app("a"),
-            entry: OnceLock::new(),
-            icon: OnceLock::new(),
-        };
+        let looks = Looks::new(app("a"));
         assert!(looks.forces_icon(), "not known yet");
         for (forced_icon, forces) in [(None, false), (Some("b".to_owned()), true)] {
             let looks = Looks {

@@ -19,13 +19,36 @@ pub fn resolve_icon_path(name: &str, size: f32) -> Option<std::path::PathBuf> {
     icetron_p::utils::icons::lookup_icon(name, size)
 }
 
+/// The glyphs of the resize, swap and stack badges.
+const BADGE_GLYPHS: [&str; 6] = [
+    "go-previous-symbolic",
+    "go-next-symbolic",
+    "go-up-symbolic",
+    "go-down-symbolic",
+    "window-swap-symbolic",
+    "window-stack-symbolic",
+];
+
+static GLYPHS: LazyLock<Mutex<HashMap<String, Arc<Looks>>>> = LazyLock::new(Default::default);
+
+/// Finds the glyphs of the badges, which are drawn once, before their first use. Reads the disk,
+/// so never on the main thread.
+pub fn find_badge_glyphs() {
+    for name in BADGE_GLYPHS {
+        let looks = Looks::of_icon_here(name);
+        GLYPHS.lock().unwrap().insert(name.to_owned(), looks);
+    }
+}
+
 /// Create an SVG handle for one of the compositor's own glyphs, once another thread found it.
 fn icon_handle(name: &str) -> Option<svg::Handle> {
-    static GLYPHS: LazyLock<Mutex<HashMap<String, Arc<Looks>>>> = LazyLock::new(Default::default);
     let mut glyphs = GLYPHS.lock().unwrap();
     let looks = glyphs
         .entry(name.to_owned())
         .or_insert_with(|| Looks::of_icon(name));
+    if looks.has_no_icon() {
+        *looks = Looks::of_icon(name);
+    }
     match looks.icon()? {
         AppIcon::Svg { bytes, .. } => Some(svg::Handle::from_memory(bytes)),
         AppIcon::Image(_) => None,

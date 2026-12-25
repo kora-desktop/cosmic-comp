@@ -285,7 +285,10 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
         .handle()
         .insert_source(fonts, |(), _, state| theme::apply_theme(state))
         .map_err(|_| anyhow::anyhow!("Failed to wait for the fonts"))?;
-    utils::iced::load_system_fonts(move || loaded.ping());
+    utils::iced::load_system_fonts(move || {
+        loaded.ping();
+        utils::xdg_icon::find_badge_glyphs();
+    });
 
     if let Err(err) = theme::watch_theme(event_loop.handle()) {
         warn!(?err, "Failed to watch theme");
