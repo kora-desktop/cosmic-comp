@@ -641,8 +641,15 @@ impl Client {
             BLUE
         };
         if how.contains(&"game") {
-            register(&game_mode(), WINDOWED_GAME, rustix::process::getpid());
+            let game_mode = game_mode();
+            register(&game_mode, WINDOWED_GAME, rustix::process::getpid());
             say(&format!("game process {}", std::process::id()));
+            if how.contains(&"beside") {
+                // Before it has a window: that opens as any other's, on the desktop on screen.
+                game_mode
+                    .call_method("ExitGameMode", &())
+                    .expect("end game mode");
+            }
         }
         let width = if how.contains(&"wide") { 1100 } else { 700 };
         let (surface, toplevel) = self.toplevel(colour, (width, 500), app_id, None);

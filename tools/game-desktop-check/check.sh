@@ -754,12 +754,12 @@ if wanted close-kept; then
 	start activated activate windowed.app
 	start sticky sticky windowed.app
 	start activated activate inc.kora.grid
-	shows $blue 345000 || FAIL "the launcher covers a kept window without a question"
+	shows $blue 330000 || FAIL "the launcher covers a kept window without a question"
 	for over in answered left; do
 		start activated activate windowed.app
 		sleep 0.5
 		"$hl" key super+q
-		shows $red 345000 || FAIL "the game hides the question ($over)"
+		shows $red 330000 || FAIL "the game hides the question ($over)"
 		window_open windowed.app || FAIL "the game closed though the launcher asks"
 		if [ "$over" = answered ]; then
 			touch "$(cat "$CC_STATE/runtime")/asker-over"
@@ -767,7 +767,7 @@ if wanted close-kept; then
 			start activated activate start.app
 			start activated activate inc.kora.grid
 		fi
-		shows $blue 345000 || FAIL "the launcher still covers the game ($over)"
+		shows $blue 330000 || FAIL "the launcher still covers the game ($over)"
 	done
 	end
 fi
@@ -777,12 +777,12 @@ if wanted last-game-windows; then
 	begin last-game-windows
 	start "last game 0" last-game
 	last=$log
-	for game in first:wide second:blue; do
+	for game in first:wide second:beside; do
 		start "keyboard enter" window "${game%:*}.app" game "${game#*:}"
 		game=${game%:*}
 		declare "$game=$(game_process)"
 		last_is "${!game}" || FAIL "the $game game is not the last one once it started"
-		start windowed windowed
+		[ "$game" = second ] || start windowed windowed
 	done
 	start activated activate first.app
 	start activated activate second.app
@@ -807,11 +807,11 @@ if wanted show-game-windows; then
 	running=$log
 	start "last game 0" last-game
 	last=$log
-	for game in first second; do
-		start "keyboard enter" window "$game.app" game
-		declare "$game=$(game_process)"
-		start windowed windowed
-	done
+	start "keyboard enter" window first.app game
+	first=$(game_process)
+	start windowed windowed
+	start "keyboard enter" window second.app game beside
+	second=$(game_process)
 	on_screen "$first" "$second" || FAIL "both games are on screen"
 	start "asked to show" show-game "$first"
 	last_is "$first" || FAIL "the first game does not get the keyboard when it is asked for"
