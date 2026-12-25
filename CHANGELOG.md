@@ -1,3 +1,10 @@
+## [2.21.4](https://github.com/kora-desktop/cosmic-comp/compare/v2.21.3...v2.21.4) (2026-12-25)
+
+
+### Bug Fixes
+
+* **kms:** open the session on the wallpaper of the theme's mode ([fce5fde](https://github.com/kora-desktop/cosmic-comp/commit/fce5fde6e9b3b2e700c4a35f8b96a46071ade23f))
+
 ## [2.21.3](https://github.com/kora-desktop/cosmic-comp/compare/v2.21.2...v2.21.3) (2026-12-25)
 
 

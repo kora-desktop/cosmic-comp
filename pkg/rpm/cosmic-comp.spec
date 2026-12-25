@@ -1,6 +1,6 @@
 Name:           cosmic-comp
 Epoch:          1
-Version: 2.21.3
+Version: 2.21.4
 Release:        1%{?dist}
 Summary:        COSMIC Wayland Compositor (Playtron fork)
 
