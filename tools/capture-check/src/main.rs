@@ -4,9 +4,10 @@
 //! out of captures; `--unmark` then puts it back, as quick settings do once the screenshot
 //! taken from them is answered; `--no-global` acts as a client that never heard of the protocol.
 //!
-//! `capture-check picture [--cursor]`: a window of one-pixel stripes, drawn at its display's
-//! scale, takes a picture of itself. Prints the sizes of both, how many pixels differ, and with
-//! `--cursor` where the pointer is drawn.
+//! `capture-check picture [--cursor | --stay]`: a window of one-pixel stripes, drawn at its
+//! display's scale, takes a picture of itself. Prints the sizes of both, how many pixels differ,
+//! and with `--cursor` where the pointer is drawn. `--stay` takes none: it prints the window's
+//! size and leaves it open, for a picture taken from its title bar.
 //!
 //! `capture-check count SHOT`: how many pixels of each colour a capture (PPM) or the X screen
 //! under the nested compositor (XWD) holds.
@@ -164,11 +165,14 @@ fn main() {
             args.iter().any(|a| a == "--unmark"),
             args.iter().any(|a| a == "--no-global"),
         ),
-        Some("picture") => picture::picture(args.iter().any(|a| a == "--cursor")),
+        Some("picture") => picture::picture(
+            args.iter().any(|a| a == "--cursor"),
+            args.iter().any(|a| a == "--stay"),
+        ),
         Some("count") if args.len() == 2 => count(&args[1]),
         _ => {
             eprintln!(
-                "usage: capture-check show [--exclude] [--unmark] [--no-global] | picture [--cursor] | count SHOT"
+                "usage: capture-check show [--exclude] [--unmark] [--no-global] | picture [--cursor | --stay] | count SHOT"
             );
             exit(2);
         }

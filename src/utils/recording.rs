@@ -24,7 +24,10 @@ use crate::{
     shell::element::{CosmicSurface, surface::Recording},
     state::State,
     utils::captures::{self, CaptureKind},
-    wayland::protocols::toplevel_info::{foreign_toplevel_identifier, mapped_toplevel_identifier},
+    wayland::{
+        handlers::image_copy_capture::WindowCapture,
+        protocols::toplevel_info::{foreign_toplevel_identifier, mapped_toplevel_identifier},
+    },
 };
 
 /// A freedesktop icon name for the toasts.
@@ -472,7 +475,8 @@ fn write_poster(state: &mut State, surface: &CosmicSurface, poster: &Path) {
         Ok(file) => file,
         Err(err) => return warn!(?err, "Failed to create the recording's poster"),
     };
-    crate::utils::screenshot::write_window(state, surface, 1.0, file, move |written| {
+    let scale = WindowCapture::of(surface, None).scale;
+    crate::utils::screenshot::write_window(state, surface, scale, file, move |written| {
         if let Err(err) = written {
             warn!(%err, "Failed to write the recording's poster");
             let _ = std::fs::remove_file(&poster);
