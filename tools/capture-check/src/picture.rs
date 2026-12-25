@@ -101,7 +101,8 @@ fn stripes((w, h): (u32, u32)) -> Vec<u8> {
 
 /// Prints `picture WxH, window WxH, N pixels differ`, and where the first of them is. With
 /// `cursor` the pointer is in the picture, and its place on the window is printed as well.
-pub fn picture(cursor: bool) {
+/// With `stay` it prints `window WxH` and only stays open.
+pub fn picture(cursor: bool, stay: bool) {
     let conn = Connection::connect_to_env().expect("no Wayland display");
     let (globals, mut queue) = registry_queue_init::<App>(&conn).expect("registry");
     let qh = queue.handle();
@@ -150,6 +151,11 @@ pub fn picture(cursor: bool) {
     until(&mut queue, &mut app, |app| {
         app.drawn && app.toplevel.is_some()
     });
+    if stay {
+        println!("window {}x{}", pixels.0, pixels.1);
+        std::io::stdout().flush().ok();
+        until(&mut queue, &mut app, |_| false);
+    }
     if cursor {
         until(&mut queue, &mut app, |app| app.pointer.is_some());
     }

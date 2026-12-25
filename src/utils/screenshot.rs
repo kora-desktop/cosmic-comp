@@ -28,7 +28,7 @@ use smithay::{
     },
     desktop::utils::bbox_from_surface_tree,
     input::Seat,
-    utils::{Buffer, Physical, Rectangle, Scale, Size, Transform},
+    utils::{Buffer, Logical, Physical, Rectangle, Scale, Size, Transform},
     wayland::seat::WaylandFocus,
 };
 use tracing::warn;
@@ -40,6 +40,7 @@ use crate::{
     shell::element::CosmicSurface,
     state::{State, advertised_node_for_surface},
     utils::captures::{self, CaptureKind},
+    wayland::handlers::image_copy_capture::WindowCapture,
 };
 
 /// Icon name shared with `cosmic-screenshot`, so both notifications look the same.
@@ -116,8 +117,9 @@ pub fn captured_elsewhere(state: &mut State, identifier: &str) {
 }
 
 pub fn screenshot_window(state: &mut State, surface: &CosmicSurface) {
-    let capture = capture(state, surface, 1.0);
-    let mut capture = match capture {
+    // As sharp as on its display: at 1 the picture was soft on a scaled one.
+    let scale = WindowCapture::of(surface, None).scale;
+    let mut capture = match capture(state, surface, scale) {
         Ok(capture) => capture,
         Err(err) => {
             warn!(?err, "Failed to take screenshot");
@@ -230,6 +232,21 @@ fn toast(state: &State, message: String) {
         .system_toast_or(message, Tone::Neutral, notification);
 }
 
+/// The pixels a window at `area` covers at `scale`, rounded as it rounds its own buffer.
+fn picture_area(
+    area: Rectangle<i32, Logical>,
+    scale: f64,
+    fullscreen: bool,
+) -> Rectangle<i32, Physical> {
+    if fullscreen {
+        // At a fractional scale it is a part of a logical pixel wider than the
+        // output, and rounding adds a column.
+        area.to_physical_precise_down(scale)
+    } else {
+        area.to_physical_precise_round(scale)
+    }
+}
+
 fn capture_window<R>(
     renderer: &mut R,
     window: &CosmicSurface,
@@ -240,11 +257,11 @@ where
     R::TextureId: Send + Clone + 'static,
     R::Error: Send + Sync + 'static,
 {
-    // Down, not round: a fullscreen window at a fractional scale is a part of
-    // a logical pixel wider than the output, and rounding adds a column.
-    let bbox: Rectangle<i32, Physical> =
-        bbox_from_surface_tree(&window.wl_surface().unwrap(), (0, 0))
-            .to_physical_precise_down(scale);
+    let bbox = picture_area(
+        bbox_from_surface_tree(&window.wl_surface().unwrap(), (0, 0)),
+        scale,
+        window.is_fullscreen(false),
+    );
     let mut elements = Vec::new();
     let _capture = CapturePass::begin();
     window.push_render_elements(
@@ -360,6 +377,19 @@ mod tests {
     fn file_names_count_up_after_the_first() {
         assert_eq!(file_name("a", 0), "a.png");
         assert_eq!(file_name("a", 3), "a_3.png");
+    }
+
+    /// A window with an odd side lost its last row and column at 1.5.
+    #[test]
+    fn a_picture_has_every_pixel_of_the_window_and_none_past_the_screen() {
+        let pixels = |size, fullscreen| {
+            let area = picture_area(Rectangle::from_size(Size::from(size)), 1.5, fullscreen);
+            (area.size.w, area.size.h)
+        };
+        assert_eq!(pixels((1000, 640), false), (1500, 960));
+        assert_eq!(pixels((321, 201), false), (482, 302));
+        // Fullscreen on 2560 by 1440.
+        assert_eq!(pixels((1707, 960), true), (2560, 1440));
     }
 
     #[test]

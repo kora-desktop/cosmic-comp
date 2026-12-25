@@ -3,7 +3,8 @@
 # layer that marked itself, as GameFrame's quick settings do for their own screenshot, is left
 # out of it while it stays on screen. Once unmarked, without the mark, or from a client that
 # never binds the global, the drawer is captured. The picture of one window has all its pixels on
-# a scaled display. Runs CC_BIN in tools/headless.
+# a scaled display, whether an app takes it, the window's own command does, or it stands for a
+# recording. Runs CC_BIN in tools/headless.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 hl=$here/../headless/headless.sh
@@ -81,3 +82,40 @@ for scale in 1 1.5 2; do
 	picture "$scale" --cursor
 done
 echo "window pictures: ok"
+
+# from_command WORDS FOLDER: runs the window's command WORDS finds, and checks the picture it leaves in
+# FOLDER against the pixels the window drew.
+from_command() {
+	local png="" size
+	"$hl" key super+k
+	sleep 1
+	"$hl" type "$1"
+	sleep 0.5
+	"$hl" key Return
+	for _ in $(seq 100); do
+		png=$(find "$2" -name '*.png' -newer "$log" -size +0 2>/dev/null | head -n1)
+		[ -z "$png" ] || break
+		sleep 0.1
+	done
+	[ -n "$png" ] || { echo "at $scale: FAILED ($1 left no picture)" >&2; exit 1; }
+	# A PNG's width and height are the two big-endian numbers from byte 16 on.
+	size=$(od -An -tu1 -j16 -N8 "$png" | awk '{ print $3 * 256 + $4 "x" $7 * 256 + $8 }')
+	echo "at $scale: $1 $size, window $want"
+	[ "$size" = "$want" ] || { echo "at $scale: FAILED ($1)" >&2; exit 1; }
+}
+
+for scale in 1 1.5 2; do
+	"$hl" scale "$scale"
+	sleep 1
+	"$hl" run "$bin" picture --stay >/dev/null
+	log=$(ls -t "$CC_STATE"/client-capture-check-*.log | head -n1)
+	for _ in $(seq 100); do grep -q "^window" "$log" && break; sleep 0.1; done
+	want=$(sed -n 's/^window //p' "$log")
+	[ -n "$want" ] || { echo "at $scale: the window never drew" >&2; exit 1; }
+	sleep 1
+	from_command "screenshot window" "$CC_STATE/home"
+	from_command "record window" "$(cat "$CC_STATE/runtime")/cosmic-comp-posters"
+	pkill -f "$bin picture --stay" || true
+	sleep 0.3
+done
+echo "window commands: ok"
