@@ -6768,7 +6768,7 @@ checksum = "ba467056f1b547ed52077911161fc86985becbc60e8e1857c8a144dab0def891"
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/playtron-os/smithay.git?rev=48927cf4d2bdb61e40aa14f09ce3de5e730a4acd#48927cf4d2bdb61e40aa14f09ce3de5e730a4acd"
+source = "git+https://github.com/playtron-os/smithay.git?rev=38dfdaa8de4338c1540b86604fa2004426b7dce9#38dfdaa8de4338c1540b86604fa2004426b7dce9"
 dependencies = [
  "aliasable",
  "appendlist",

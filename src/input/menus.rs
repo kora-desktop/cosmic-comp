@@ -243,6 +243,7 @@ mod tests {
         conn: Connection,
         queue: EventQueue<Globals>,
         globals: Globals,
+        menu: Option<(XdgPopup, XdgSurface, CSurface)>,
     }
 
     impl App {
@@ -251,22 +252,51 @@ mod tests {
             compositor.create_surface(&self.queue.handle(), ())
         }
 
-        /// Opens a menu on a window of its own. It has the keyboard and the pointer.
-        fn open_menu(&self) {
+        fn open_window(&self) -> XdgSurface {
             let (shell, qh) = (self.globals.shell.as_ref().unwrap(), self.queue.handle());
             let window = self.surface();
             let role = shell.get_xdg_surface(&window, &qh, ());
             role.get_toplevel(&qh, ());
             window.commit();
+            role
+        }
 
+        /// Opens a menu on `window`, for the same press each time. It has the keyboard and the
+        /// pointer.
+        fn open_menu(&mut self, window: &XdgSurface) {
+            let (shell, qh) = (self.globals.shell.as_ref().unwrap(), self.queue.handle());
             let place = shell.create_positioner(&qh, ());
             place.set_size(10, 10);
             place.set_anchor_rect(0, 0, 10, 10);
             let menu = self.surface();
-            let popup = shell.get_xdg_surface(&menu, &qh, ());
-            let popup = popup.get_popup(Some(&role), &place, &qh, ());
+            let role = shell.get_xdg_surface(&menu, &qh, ());
+            let popup = role.get_popup(Some(window), &place, &qh, ());
             popup.grab(self.globals.seat.as_ref().unwrap(), 1);
             menu.commit();
+            self.menu = Some((popup, role, menu));
+        }
+
+        fn close_menu(&mut self) {
+            let (popup, role, menu) = self.menu.take().unwrap();
+            popup.destroy();
+            role.destroy();
+            menu.destroy();
+        }
+    }
+
+    fn pump(display: &mut Display<Server>, server: &mut Server, apps: &mut [App]) {
+        for _ in 0..5 {
+            for app in apps.iter() {
+                let _ = app.conn.flush();
+            }
+            display.dispatch_clients(server).unwrap();
+            display.flush_clients().unwrap();
+            for app in apps.iter_mut() {
+                if let Some(guard) = app.queue.prepare_read() {
+                    let _ = guard.read();
+                }
+                app.queue.dispatch_pending(&mut app.globals).unwrap();
+            }
         }
     }
 
@@ -275,6 +305,8 @@ mod tests {
         server: Server,
         seat: Seat<Server>,
         apps: [App; 2],
+        /// The first program's.
+        window: XdgSurface,
     }
 
     impl Rig {
@@ -287,7 +319,7 @@ mod tests {
             seat.add_pointer();
             seat.add_touch();
             seat.add_keyboard(XkbConfig::default(), 600, 25).unwrap();
-            let server = Server {
+            let mut server = Server {
                 compositor: CompositorState::new::<Server>(&dh),
                 xdg: XdgShellState::new::<Server>(&dh),
                 seats,
@@ -308,36 +340,27 @@ mod tests {
                     conn,
                     queue,
                     globals: Globals::default(),
+                    menu: None,
                 }
             };
-            let apps = [connect(), connect()];
+            let (mut display, mut apps) = (display, [connect(), connect()]);
+            pump(&mut display, &mut server, &mut apps);
+            let window = apps[0].open_window();
+            apps[0].open_menu(&window);
             let mut rig = Rig {
                 display,
                 server,
                 seat,
                 apps,
+                window,
             };
-            rig.pump();
-            rig.apps[0].open_menu();
             rig.pump();
             assert!(rig.holds(), "no menu opened");
             rig
         }
 
         fn pump(&mut self) {
-            for _ in 0..5 {
-                for app in &self.apps {
-                    let _ = app.conn.flush();
-                }
-                self.display.dispatch_clients(&mut self.server).unwrap();
-                self.display.flush_clients().unwrap();
-                for app in &mut self.apps {
-                    if let Some(guard) = app.queue.prepare_read() {
-                        let _ = guard.read();
-                    }
-                    app.queue.dispatch_pending(&mut app.globals).unwrap();
-                }
-            }
+            pump(&mut self.display, &mut self.server, &mut self.apps);
         }
 
         /// Whether a menu holds the keyboard and the pointer.
@@ -384,6 +407,28 @@ mod tests {
             assert!(rig.tap(on_another.then_some(&other)));
             let keyboard = rig.seat.get_keyboard().unwrap();
             assert_eq!(keyboard.current_focus(), Some(window));
+        }
+    }
+
+    /// After a click, fingers opened every menu for that click. The pointer still had the menu
+    /// before, whose end took the keyboard from the new one.
+    #[test]
+    fn a_second_menu_for_the_same_press_keeps_the_keyboard() {
+        for on_the_first in [false, true] {
+            let mut rig = Rig::new();
+            let parent = if on_the_first {
+                rig.apps[0].menu.as_ref().unwrap().1.clone()
+            } else {
+                rig.apps[0].close_menu();
+                rig.pump();
+                rig.window.clone()
+            };
+            rig.apps[0].open_menu(&parent);
+            rig.pump();
+            assert!(rig.holds());
+            let keyboard = rig.seat.get_keyboard().unwrap();
+            let menu = rig.server.surfaces.last().unwrap();
+            assert_eq!(keyboard.current_focus().as_ref(), Some(menu));
         }
     }
 
