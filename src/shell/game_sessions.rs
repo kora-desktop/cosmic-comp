@@ -201,6 +201,12 @@ pub fn may_be_game(game: Option<u32>, candidate: Option<u32>) -> bool {
     candidate.is_none() || same_game(game, candidate)
 }
 
+/// Whether the game that is shown, registered as `shown`, is the one a request waits for. One for
+/// `pending` waits for that game's own first window.
+pub fn is_waited_for(pending: Option<u32>, shown: Option<u32>) -> bool {
+    pending.is_none() || pending == shown
+}
+
 /// Whether a caller in `caller` becomes the controller of a session run from `session`. One in
 /// no workspace never does: the session would then claim every workspace's windows.
 pub fn takes_controller(caller: Option<&str>, session: Option<&str>) -> bool {
@@ -506,6 +512,17 @@ mod tests {
         assert!(!may_be_game(Some(10), Some(20)), "another one's window");
         assert!(may_be_game(Some(10), None), "one that names no process");
         assert!(may_be_game(None, Some(20)));
+    }
+
+    #[test]
+    fn a_request_for_a_loading_game_outlives_the_shown_one() {
+        // B (pid 20) loads behind A, whose window is still there though its process (pid 10) ended.
+        assert!(!is_waited_for(Some(20), None));
+        assert!(!is_waited_for(Some(20), Some(10)));
+        assert!(is_waited_for(Some(20), Some(20)));
+        // Without a process named, the one shown answers it.
+        assert!(is_waited_for(None, Some(10)));
+        assert!(is_waited_for(None, None));
     }
 
     #[test]

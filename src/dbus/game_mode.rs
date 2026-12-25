@@ -3283,12 +3283,15 @@ impl State {
                 && find_game_surface_where(&shell, app_id, is_wanted)
                     .is_none_or(|(best, ..)| &best == current)
             {
+                let shown = registered_game_pid(current);
                 drop(shell);
                 debug!(target: GAMING_TARGET, app_id, "enter no-op: already active on the best-ranked surface for this app id");
                 {
                     let gm = &mut self.common.shell.write().game_mode;
-                    gm.pending_app_id = None;
-                    gm.pending_game = None;
+                    if crate::shell::game_sessions::is_waited_for(gm.pending_game, shown) {
+                        gm.pending_app_id = None;
+                        gm.pending_game = None;
+                    }
                 }
                 // Entering the active app again brings it back from the desktop.
                 self.show_game_mode_workspace();
@@ -3612,9 +3615,17 @@ impl State {
             }
             let found = {
                 let shell = self.common.shell.read();
+                let gm = &shell.game_mode;
                 let game = wanted_game(&shell, app_id, Entry::Asked);
                 find_game_surface_where(&shell, app_id, |surface| {
-                    crate::shell::game_sessions::may_be_game(game, registered_game_pid(surface))
+                    let candidate = registered_game_pid(surface);
+                    let is_shown = gm.active && gm.game_surface.as_ref() == Some(surface);
+                    crate::shell::game_sessions::may_be_game(game, candidate)
+                        && (!is_shown
+                            || crate::shell::game_sessions::is_waited_for(
+                                gm.pending_game,
+                                candidate,
+                            ))
                 })
                 .is_some()
             };
