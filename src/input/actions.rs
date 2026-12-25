@@ -1252,7 +1252,7 @@ impl State {
                 if let Some(command) = self.common.config.system_actions.get(&system) {
                     let command = command.clone();
                     if moves_on(&system) {
-                        self.common.shell.write().close_asks.person_moved_on();
+                        self.common.shell.write().close_asks.person_moved_on(None);
                     }
                     // The Chat shortcut asks about the selection only when the focused window set it.
                     let selection = system == shortcuts::action::System::ChatPanel
@@ -1373,7 +1373,7 @@ impl State {
     }
 
     pub fn spawn_command(&mut self, command: String) {
-        self.common.shell.write().close_asks.person_moved_on();
+        self.common.shell.write().close_asks.person_moved_on(None);
         self.spawn_command_with_env(command, None);
     }
 

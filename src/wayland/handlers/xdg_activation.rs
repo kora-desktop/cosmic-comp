@@ -139,7 +139,7 @@ impl XdgActivationHandler for State {
             .is_some_and(|surface| self.is_shell_surface(surface))
         {
             data.user_data.insert_if_missing(|| FromShell);
-            self.common.shell.write().close_asks.person_moved_on();
+            self.common.shell.write().close_asks.person_moved_on(None);
         }
         if let Some(from) = data.surface.as_ref().and_then(|s| self.desktop_widget(s)) {
             data.user_data.insert_if_missing(move || SummonFrom(from));
