@@ -1,3 +1,10 @@
+## [2.21.1](https://github.com/kora-desktop/cosmic-comp/compare/v2.21.0...v2.21.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **kms:** ask Adreno for the priority that takes effect ([2a6bb8c](https://github.com/kora-desktop/cosmic-comp/commit/2a6bb8c06a8c85dee49ff24ce23807fb098645d2))
+
 # [2.21.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.20.0...v2.21.0) (2026-12-25)
 
 

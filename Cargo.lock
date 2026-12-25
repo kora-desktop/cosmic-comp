@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "cosmic-comp"
-version = "2.21.0"
+version = "2.21.1"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
