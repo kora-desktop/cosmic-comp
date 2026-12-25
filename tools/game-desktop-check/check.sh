@@ -651,6 +651,8 @@ for kind in x11 wayland; do
 		touch "$(cat "$CC_STATE/runtime")/leave-first"
 		sleep 1
 		mode_is true true || FAIL "the second game loses game mode"
+		# As Maximize on its title bar does: the person took nothing out of full screen.
+		start "asked to leave full screen" unfullscreen first
 		start "asked to show" show-game "$first"
 		saw "$log" "shown true" || FAIL "the answer is not that the first game is shown"
 		shows $red 700000 || FAIL "the first game does not fill the screen again"
@@ -659,7 +661,8 @@ for kind in x11 wayland; do
 	fi
 
 	# A person's own way out of full screen ends game mode, and the game stays a window when it is
-	# asked for. One that leaves full screen by itself is put back.
+	# asked for, or when its launcher asks for game mode as the game opens a window. Full screen
+	# again, it has game mode again. One that leaves full screen by itself is put back.
 	for way in keys overview taskbar itself; do
 		wanted "$kind-out-by-$way" || continue
 		begin "$kind-out-by-$way"
@@ -671,6 +674,7 @@ for kind in x11 wayland; do
 		start "game mode" play "$kind" 2:first
 		saw "$log" "game mapped" || FAIL "the game never started"
 		game=$(game_process)
+		gamelog=$log
 		mode_is true true || FAIL "the game does not get game mode"
 		shows $red 700000 || FAIL "the game does not fill the screen"
 		case $way in
@@ -698,8 +702,40 @@ for kind in x11 wayland; do
 		sleep 1
 		mode_is false false || FAIL "the game is in game mode again when it is asked for"
 		on_screen "$game" || FAIL "the game does not come when it is asked for"
+		touch "$(cat "$CC_STATE/runtime")/game-window"
+		saw "$gamelog" "asked for the game" || FAIL "the launcher never asked for game mode"
+		sleep 1
+		mode_is false false || FAIL "the game is in game mode again when it opens a window"
+		start activated activate first
+		sleep 0.5
+		"$hl" key super+F11
+		mode_is true true || FAIL "the game does not get game mode back with the screen"
+		shows $red 700000 || FAIL "the game does not fill the screen again"
 		end
 	done
+
+	# The game is made a window, smaller than another one it has: that one does not take its place.
+	if wanted "$kind-out-with-larger"; then
+		begin "$kind-out-with-larger"
+		start "keyboard enter" window start.app grey
+		start "mode false false" mode
+		mode=$log
+		start "game mode" play "$kind" 2:small
+		saw "$log" "game mapped" || FAIL "the game never started"
+		gamelog=$log
+		mode_is true true || FAIL "the game does not get game mode"
+		shows $red 700000 || FAIL "the game does not fill the screen"
+		touch "$(cat "$CC_STATE/runtime")/game-window"
+		saw "$gamelog" "game window" || FAIL "the game never opened its window"
+		sleep 1
+		"$hl" click 100 100
+		sleep 0.3
+		"$hl" key super+F11
+		sleep 2
+		mode_is false false || FAIL "game mode goes on with the other window"
+		[ "$(pixels $red)" -lt 700000 ] || FAIL "the other window fills the screen"
+		end
+	fi
 
 	# With a game behind and none in game mode, one that ends before it has a window brings the other
 	# neither in front nor to game mode.

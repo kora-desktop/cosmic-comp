@@ -105,6 +105,11 @@ pub fn note_windowed(surface: &CosmicSurface) {
     }
 }
 
+/// Notes that `surface` fills the screen. Whether its game was an ordinary window until now.
+pub fn note_filled(surface: &CosmicSurface) -> bool {
+    registered_game(surface).is_some_and(|process| process.windowed.swap(false, Ordering::Relaxed))
+}
+
 /// Whether the game of `surface` was made an ordinary window since game mode last showed it.
 fn is_windowed(surface: &CosmicSurface) -> bool {
     registered_game(surface).is_some_and(|process| process.windowed.load(Ordering::Relaxed))
@@ -2167,7 +2172,9 @@ impl State {
                             Entry::Game(pid)
                         }
                     };
-                    self.enter_game_mode_by(app_id, entry);
+                    if entry != Entry::Asked || self.windowed_game(app_id).is_none() {
+                        self.enter_game_mode_by(app_id, entry);
+                    }
                     self.refresh_game_mode_state();
                 }
             }
@@ -2272,6 +2279,12 @@ impl State {
             }
             GameModeCommand::Enter { app_id } => {
                 debug!(target: GAMING_TARGET, app_id, launcher = app_id == LAUNCHER_APP_ID, "cmd: enter game mode");
+                if let Some((game, is_in_front)) = self.windowed_game(app_id) {
+                    if !is_in_front {
+                        self.show_game(game);
+                    }
+                    return;
+                }
                 self.enter_game_mode(app_id);
                 self.refresh_game_mode_state();
             }
@@ -2556,18 +2569,7 @@ impl State {
 
         // Focused app id: the `STEAM_GAME` app id of the focused window (0 if it
         // is untagged — e.g. a native Wayland toplevel; see `LAUNCHER_APP_ID`).
-        let focused = shell
-            .seats
-            .last_active()
-            .get_keyboard()
-            .and_then(|kbd| kbd.current_focus())
-            .and_then(|target| match target {
-                // A fullscreen game's focus target is `Fullscreen`, which
-                // `focused_element` can't resolve — read the app id directly.
-                KeyboardFocusTarget::Fullscreen(surface) => Some(surface),
-                KeyboardFocusTarget::Element(mapped) => Some(mapped.active_window()),
-                _ => None,
-            });
+        let focused = focused_window(&shell);
         let focused_app_id = focused.as_ref().map_or(0, app_id_of);
         let last_game_process = last_game(
             focused.as_ref().and_then(registered_game_pid),
@@ -3236,6 +3238,52 @@ impl State {
     }
 
     fn enter_game_mode_by(&mut self, app_id: u32, entry: Entry) {
+        self.enter_game_mode_with(app_id, entry, None);
+    }
+
+    /// The game with `app_id` that a request for the app alone means, if it was made an ordinary
+    /// window: it stays one. With whether one of its windows has the keyboard already.
+    fn windowed_game(&self, app_id: u32) -> Option<(u32, bool)> {
+        let shell = self.common.shell.read();
+        let game = wanted_game(&shell, app_id, Entry::Asked);
+        let (window, ..) = find_game_surface_where(&shell, app_id, |surface| {
+            crate::shell::game_sessions::may_be_game(game, registered_game_pid(surface))
+        })?;
+        if !is_windowed(&window) || window.is_fullscreen(false) {
+            return None;
+        }
+        let game = registered_game_pid(&window)?;
+        let focused = focused_window(&shell);
+        let in_front = focused.as_ref().and_then(registered_game_pid) == Some(game);
+        Some((game, in_front))
+    }
+
+    /// The game of `window`, an ordinary one until now, fills the screen with it again.
+    pub fn game_fills_again(&mut self, window: &CosmicSurface) {
+        let Some(process) = registered_game_pid(window) else {
+            return;
+        };
+        let app_id = app_id_of(window);
+        let workspace = {
+            let shell = self.common.shell.read();
+            (shell.game_processes.iter())
+                .find(|game| game.pid == process)
+                .and_then(|game| game.workspace.clone())
+                .or_else(|| shell.client_workspace(window))
+        };
+        info!(target: GAMING_TARGET, app_id, process, "the game fills the screen again, with game mode");
+        self.with_game_session(
+            |shell, focused| shell.route_game_session(workspace, focused, true, Some(app_id)),
+            |state| {
+                state.enter_game_mode_with(app_id, Entry::Game(process), Some(window));
+                state.refresh_game_mode_state();
+            },
+        );
+    }
+
+    /// Enters game mode with `chosen` if the person filled the screen with that window, else
+    /// with the app's most likely one.
+    fn enter_game_mode_with(&mut self, app_id: u32, entry: Entry, chosen: Option<&CosmicSurface>) {
         if !crate::shell::game_sessions::starts_session(app_id) {
             if !matches!(entry, Entry::Shown(_)) {
                 self.show_launcher();
@@ -3290,7 +3338,8 @@ impl State {
         // upgrades to the real window; once it IS the best, this early-returns again.
         let game = wanted_game(&self.common.shell.read(), app_id, entry);
         let is_wanted = |surface: &CosmicSurface| {
-            crate::shell::game_sessions::may_be_game(game, registered_game_pid(surface))
+            chosen.is_none_or(|chosen| chosen == surface)
+                && crate::shell::game_sessions::may_be_game(game, registered_game_pid(surface))
         };
         {
             let shell = self.common.shell.read();
@@ -3308,6 +3357,7 @@ impl State {
                 debug!(target: GAMING_TARGET, app_id, "enter no-op: already active on the best-ranked surface for this app id");
                 {
                     let gm = &mut self.common.shell.write().game_mode;
+                    gm.is_chosen |= chosen.is_some();
                     if crate::shell::game_sessions::is_waited_for(gm.pending_game, shown) {
                         gm.pending_app_id = None;
                         gm.pending_game = None;
@@ -3568,6 +3618,7 @@ impl State {
                 app_id: Some(app_id),
                 game_client: game.wl_surface().and_then(|s| s.client()).map(|c| c.id()),
                 game_surface: Some(game),
+                is_chosen: chosen.is_some(),
                 output: Some(output),
                 home_workspace,
                 came_from: shell.game_mode.came_from,
@@ -3670,6 +3721,13 @@ impl State {
             if shown_game_lost_its_window(&shell)
                 && gm.game_surface.as_ref().and_then(registered_game_running) == Some(false)
             {
+                return;
+            }
+            // The window a person chose, or took out of full screen, gives way to none.
+            let stays = (gm.game_surface.as_ref())
+                .filter(|game| game.alive() && shell.is_surface_mapped(*game))
+                .is_some_and(|game| gm.is_chosen || is_windowed(game));
+            if stays {
                 return;
             }
             // Another game with the same app id maps its own window, not this one's.
@@ -4626,6 +4684,17 @@ fn followed_app(
         .find(|&(app_id, _)| crate::shell::game_sessions::starts_session(app_id) && app_id != 0)
         .filter(|&(app_id, other)| other || Some(app_id) != shown_app_id)
         .map(|(app_id, _)| app_id)
+}
+
+/// The window with the keyboard.
+fn focused_window(shell: &Shell) -> Option<CosmicSurface> {
+    let keyboard = shell.seats.last_active().get_keyboard()?;
+    match keyboard.current_focus()? {
+        // A fullscreen game's focus target is `Fullscreen`, which `focused_element` can't resolve.
+        KeyboardFocusTarget::Fullscreen(surface) => Some(surface),
+        KeyboardFocusTarget::Element(mapped) => Some(mapped.active_window()),
+        _ => None,
+    }
 }
 
 /// Which registered game with `app_id` is asked for: several can share the id.

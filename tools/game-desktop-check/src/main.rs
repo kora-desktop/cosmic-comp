@@ -5,7 +5,8 @@
 //! when the game opens a window while game mode does not say it shows the game. The game opens one
 //! once a file `$XDG_RUNTIME_DIR/game-window` is there. Prints game mode's `state ACTIVE APP_ID`.
 //! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`. A game named
-//! `violet` has that colour. It opens no window while a file `$XDG_RUNTIME_DIR/hold-NAME` is there.
+//! `violet` has that colour, and one named `small` opens a small window that it does not fill the
+//! screen with itself. It opens no window while a file `$XDG_RUNTIME_DIR/hold-NAME` is there.
 //! With a file `$XDG_RUNTIME_DIR/register-late` it fills the screen before game mode knows of it.
 //! Without CMD a Wayland game prints `keyboard enter|leave`. Once a file `$XDG_RUNTIME_DIR/leave-NAME`
 //! is there it leaves full screen.
@@ -345,6 +346,11 @@ fn colour_of(name: &str) -> [u8; 3] {
     if name == "violet" { VIOLET } else { RED }
 }
 
+/// The size of a game's window that does not ask for the whole screen.
+fn small(name: &str) -> Option<(u32, u32)> {
+    (name == "small").then_some((500, 300))
+}
+
 fn register(proxy: &zbus::blocking::Proxy<'_>, app_id: u32, pid: rustix::process::Pid) {
     let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
         .expect("the game's pidfd");
@@ -505,12 +511,11 @@ fn x11_game((app_id, name): (u32, &str)) {
         .expect("pid");
         id
     };
-    let game = window(
-        colour_of(name),
-        screen.width_in_pixels,
-        screen.height_in_pixels,
-        &class(""),
+    let (w, h) = small(name).map_or(
+        (screen.width_in_pixels, screen.height_in_pixels),
+        |(w, h)| (w as u16, h as u16),
     );
+    let game = window(colour_of(name), w, h, &class(""));
     conn.change_property32(
         PropMode::REPLACE,
         game,
@@ -519,14 +524,16 @@ fn x11_game((app_id, name): (u32, &str)) {
         &[app_id],
     )
     .expect("game id");
-    conn.change_property32(
-        PropMode::REPLACE,
-        game,
-        state,
-        AtomEnum::ATOM,
-        &[fullscreen],
-    )
-    .expect("fullscreen");
+    if small(name).is_none() {
+        conn.change_property32(
+            PropMode::REPLACE,
+            game,
+            state,
+            AtomEnum::ATOM,
+            &[fullscreen],
+        )
+        .expect("fullscreen");
+    }
     conn.map_window(game).expect("map");
     conn.flush().expect("flush");
     std::thread::sleep(Duration::from_secs(2));
@@ -677,8 +684,11 @@ impl Client {
     fn game(mut self, name: &str) {
         self.app.talks = std::env::var_os(GAME_TALKS).is_some();
         load(name);
-        let (surface_of_game, game) = self.toplevel(colour_of(name), (1280, 720), name, None);
-        game.set_fullscreen(None);
+        let size = small(name).unwrap_or((1280, 720));
+        let (surface_of_game, game) = self.toplevel(colour_of(name), size, name, None);
+        if small(name).is_none() {
+            game.set_fullscreen(None);
+        }
         surface_of_game.commit();
         for _ in 0..60 {
             self.turn();
