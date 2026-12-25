@@ -349,13 +349,18 @@ fn register(proxy: &zbus::blocking::Proxy<'_>, app_id: u32, pid: rustix::process
         .expect("register the game");
 }
 
+/// Set for a game whose output no app of its launcher shares.
+const GAME_TALKS: &str = "GAME_TALKS";
+
 fn play(kind: &str, name: &str, cmd: &[&str]) {
     let app_id = named(name).0;
     let me = std::env::current_exe().expect("own path");
-    let mut game = Command::new(me)
-        .args(["game", kind, name])
-        .spawn()
-        .expect("the game");
+    let mut game = Command::new(me);
+    game.args(["game", kind, name]);
+    if cmd.is_empty() {
+        game.env(GAME_TALKS, "1");
+    }
+    let mut game = game.spawn().expect("the game");
     say(&format!("game process {}", game.id()));
     let proxy = game_mode();
     register(&proxy, app_id, rustix::process::Pid::from_child(&game));
@@ -649,6 +654,7 @@ impl Client {
     }
 
     fn game(mut self, name: &str) {
+        self.app.talks = std::env::var_os(GAME_TALKS).is_some();
         load(name);
         let (surface, game) = self.toplevel(colour_of(name), (1280, 720), name, None);
         game.set_fullscreen(None);

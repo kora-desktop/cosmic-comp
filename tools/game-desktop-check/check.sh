@@ -630,7 +630,7 @@ for kind in x11 wayland; do
 		mode=$log
 		start "game mode" play "$kind" 2:first
 		saw "$log" "game mapped" || FAIL "the first game never started"
-		first=$(game_process)
+		first=$(game_process) played=$log
 		touch "$(cat "$CC_STATE/runtime")/hold-violet"
 		start "game mode" play "$kind" 2:violet
 		late=$log second=$(game_process)
@@ -638,10 +638,14 @@ for kind in x11 wayland; do
 		start "asked to show" show-game "$first"
 		on_screen "$first" || FAIL "the first game does not come back while the second loads"
 		sleep 1
+		left=$(grep -c "keyboard leave" "$played" || true)
 		rm "$(cat "$CC_STATE/runtime")/hold-violet"
 		saw "$late" "game mapped" || FAIL "the second game never opened its window"
 		sleep 1
 		shows $red 700000 || FAIL "the second game takes the screen from the first"
+		# Only a Wayland game says where the keyboard is.
+		[ "$(grep -c "keyboard leave" "$played" || true)" = "$left" ] || FAIL "the second game takes the keyboard from the first"
+		[ "$kind" = x11 ] || has_keyboard "$played" || FAIL "the first game does not have the keyboard"
 		on_screen "$first" || FAIL "a game that nobody sees counts as on screen"
 		"$hl" run "$bin" together first violet >/dev/null
 		sleep 1.5

@@ -11423,7 +11423,9 @@ impl Shell {
                 workspace_state.add_workspace_state(&workspace_handle, WState::Urgent);
             }
 
-            return on_screen.then_some(KeyboardFocusTarget::Fullscreen(window));
+            // One that game mode does not draw takes no keyboard either.
+            return (on_screen && !self.game_mode_hides(&window))
+                .then_some(KeyboardFocusTarget::Fullscreen(window));
         }
 
         let maybe_focused = workspace.focus_stack.get(&seat).iter().next().cloned();
