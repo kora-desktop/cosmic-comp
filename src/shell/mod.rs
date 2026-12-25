@@ -12910,7 +12910,14 @@ impl Shell {
         evlh: &LoopHandle<'static, State>,
         client_initiated: bool,
     ) -> Option<(MoveGrab, Focus)> {
-        if self.overview_mode().0.is_active() {
+        // No desktop holds a window while it moves, only the seat, which has room for one.
+        let moving = |state: &SeatMoveGrabState| state.lock().unwrap().is_some();
+        if self.overview_mode().0.is_active()
+            || seat
+                .user_data()
+                .get::<SeatMoveGrabState>()
+                .is_some_and(moving)
+        {
             return None;
         }
 
