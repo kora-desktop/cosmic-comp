@@ -1,3 +1,28 @@
+# [2.20.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.19.1...v2.20.0) (2026-12-25)
+
+
+### Bug Fixes
+
+* **focus:** move on from a layer that gives the keyboard up ([c316da4](https://github.com/kora-desktop/cosmic-comp/commit/c316da4f00325b2a167eb3e796249b899966beb4))
+* **game:** ask about a game kept on every desktop ([c9242b7](https://github.com/kora-desktop/cosmic-comp/commit/c9242b7dd048b3a1f14b2647666f6c85ae12992a))
+* **game:** ask the launcher before once the newest one left ([5e720f0](https://github.com/kora-desktop/cosmic-comp/commit/5e720f0b6ac4249fd41a57e69893d7c75fa0f84a))
+* **game:** await the launcher no longer than it asks ([24a06a5](https://github.com/kora-desktop/cosmic-comp/commit/24a06a5ad8d603a5fbc20eec4d38c808fe2c5964))
+* **game:** bring the launcher forward once it opens its window to ask ([03a142b](https://github.com/kora-desktop/cosmic-comp/commit/03a142b870518b129444f0100e1bbeac61a0bcb7))
+* **game:** find the window in front on its own screen ([ad5fa28](https://github.com/kora-desktop/cosmic-comp/commit/ad5fa28f74a3bb75b701c7278b7640b56cd89b8f))
+* **game:** follow to the game last used on a desktop ([14f372b](https://github.com/kora-desktop/cosmic-comp/commit/14f372b1950f940f8ea0cccb82b092bb043d3af5))
+* **game:** give a slow launcher time to say that it asks ([44341d9](https://github.com/kora-desktop/cosmic-comp/commit/44341d928cb28a0fdc2cf126805a440392991fba))
+* **game:** leave the keyboard with an open prompt ([ebb3bb8](https://github.com/kora-desktop/cosmic-comp/commit/ebb3bb8cec63316cc622282bdb1e5f1f267b473c))
+* **game:** let the launcher ask after a volume key ([fa92af0](https://github.com/kora-desktop/cosmic-comp/commit/fa92af05039b815e50c52a5cf6c8c2aafcc2427c))
+* **game:** mark no desktop that is on screen ([57bafd1](https://github.com/kora-desktop/cosmic-comp/commit/57bafd1a8fee2137bb7868a421e29776d3a2372d))
+* **game:** take the nearest registered process as a window's game ([4fbcb82](https://github.com/kora-desktop/cosmic-comp/commit/4fbcb826d90290f07671d5971ddc775ad053ddda))
+* **game:** tell two games with one app id apart when closing ([5ce9dba](https://github.com/kora-desktop/cosmic-comp/commit/5ce9dbab5f30f38a00b67877af76dd417976acd4))
+
+
+### Features
+
+* **game:** ask the game's launcher before closing its window ([ac9926c](https://github.com/kora-desktop/cosmic-comp/commit/ac9926ce549aa74d63d5eeced8f2d97803ee2904))
+* **game:** publish the process of the game that last had the keyboard ([35fc1dd](https://github.com/kora-desktop/cosmic-comp/commit/35fc1dd5b2fb7c33786115e27b07e7b1a76cd1a1))
+
 ## [2.19.1](https://github.com/kora-desktop/cosmic-comp/compare/v2.19.0...v2.19.1) (2026-12-24)
 
 
