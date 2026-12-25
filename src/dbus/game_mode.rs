@@ -2691,12 +2691,8 @@ impl State {
         let missing_app = {
             let shell = self.common.shell.read();
             let gm = &shell.game_mode;
-            (gm.active
-                && gm.game_surface.as_ref().is_some_and(|surface| {
-                    !surface.alive()
-                        || !(shell.is_surface_mapped(surface) || parked_in_realm(&shell, surface))
-                }))
-            .then_some((gm.app_id, gm.pending_app_id))
+            (gm.active && shown_game_lost_its_window(&shell))
+                .then_some((gm.app_id, gm.pending_app_id))
         };
         if let Some((Some(app_id), pending)) = missing_app
             && pending.is_none_or(|pending| pending == app_id)
@@ -3644,6 +3640,12 @@ impl State {
             let shell = self.common.shell.read();
             let gm = &shell.game_mode;
             if !gm.active || gm.pending_app_id.is_some() {
+                return;
+            }
+            // With its process gone too no window of it comes: the next refresh ends the session.
+            if shown_game_lost_its_window(&shell)
+                && gm.game_surface.as_ref().and_then(registered_game_running) == Some(false)
+            {
                 return;
             }
             // Another game with the same app id maps its own window, not this one's.
@@ -4622,6 +4624,18 @@ fn wanted_game(shell: &Shell, app_id: u32, entry: Entry) -> Option<u32> {
         }
         Entry::Asked => None,
     }
+}
+
+/// Whether the window that game mode showed last is closed.
+fn shown_game_lost_its_window(shell: &Shell) -> bool {
+    shell
+        .game_mode
+        .game_surface
+        .as_ref()
+        .is_some_and(|surface| {
+            !surface.alive()
+                || !(shell.is_surface_mapped(surface) || parked_in_realm(shell, surface))
+        })
 }
 
 /// The game with `app_id` started last that has a window and that game mode has not shown.

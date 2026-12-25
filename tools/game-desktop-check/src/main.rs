@@ -6,9 +6,11 @@
 //! once a file `$XDG_RUNTIME_DIR/game-window` is there. Prints game mode's `state ACTIVE APP_ID`.
 //! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`. A game named
 //! `violet` has that colour. It opens no window while a file `$XDG_RUNTIME_DIR/hold-NAME` is there.
+//! With a file `$XDG_RUNTIME_DIR/enter-late` it fills the screen before game mode is asked for.
+//! Without CMD a Wayland game prints `keyboard enter|leave`.
 //!
-//! `game-desktop-check window APP_ID [fullscreen|grey|header|game|wide]`: a blue window, red when fullscreen, that prints `keyboard
-//! enter|leave`. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
+//! `game-desktop-check window APP_ID [fullscreen|grey|header|game|wide|busy]`: a blue window, red when fullscreen, that prints `keyboard
+//! enter|leave`. A `busy` one draws all the time. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
 //! and activates itself, as an app does when the shell starts it again. `quit-APP_ID` closes it.
 //! `rename-APP_ID` gives it another app id, renamed.APP_ID, and an icon by name. With `header` the
 //! compositor draws its header. With `game` its process is a registered game's, so game mode takes the window.
@@ -709,8 +711,15 @@ impl Client {
         let ask = runtime_file(&format!("ask-{app_id}"));
         let quit = runtime_file(&format!("quit-{app_id}"));
         let rename = runtime_file(&format!("rename-{app_id}"));
+        let is_busy = how.contains(&"busy");
         loop {
             self.turn();
+            for _ in 0..if is_busy { 20 } else { 0 } {
+                surface.damage_buffer(0, 0, 1, 1);
+                surface.commit();
+                self.queue.flush().expect("flush");
+                std::thread::sleep(Duration::from_millis(2));
+            }
             if std::fs::remove_file(&rename).is_ok() {
                 toplevel.set_app_id(format!("renamed.{app_id}"));
                 let icons: xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1 = self

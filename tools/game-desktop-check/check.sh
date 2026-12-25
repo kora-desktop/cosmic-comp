@@ -673,6 +673,28 @@ for kind in x11 wayland; do
 		end
 	fi
 
+	# Its process ends too, while another window draws: the other game does not come even then.
+	if [ "$kind" = x11 ] && wanted x11-window-then-game-gone; then
+		begin x11-window-then-game-gone
+		start "keyboard enter" window start.app grey busy
+		start "mode false false" mode
+		mode=$log
+		start "game mode" play x11 2:first
+		saw "$log" "game mapped" || FAIL "the first game never started"
+		start "asked to close" close dialog
+		start "game mode" play x11 2:violet
+		saw "$log" "game mapped" || FAIL "the second game never started"
+		ended=$(game_process)
+		start "asked to close" close dialog
+		shows $violet 700000 || FAIL "the second game does not fill the screen"
+		start "asked to close" close violet
+		sleep 1
+		kill "$ended"
+		mode_is false false || FAIL "game mode goes on without the game it showed"
+		hidden $red || FAIL "the first game comes instead of the second"
+		end
+	fi
+
 	# A small window the game opened later closes directly, the game itself still asks.
 	if wanted "$kind-close-two-windows"; then
 		begin "$kind-close-two-windows"
