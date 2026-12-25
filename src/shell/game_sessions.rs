@@ -195,6 +195,12 @@ pub fn same_game(current: Option<u32>, candidate: Option<u32>) -> bool {
     current.is_none_or(|current| candidate == Some(current))
 }
 
+/// Whether a window of registered game process `candidate` may be `game`'s: one that belongs to
+/// no registered process is told by its app id alone.
+pub fn may_be_game(game: Option<u32>, candidate: Option<u32>) -> bool {
+    candidate.is_none() || same_game(game, candidate)
+}
+
 /// Whether a caller in `caller` becomes the controller of a session run from `session`. One in
 /// no workspace never does: the session would then claim every workspace's windows.
 pub fn takes_controller(caller: Option<&str>, session: Option<&str>) -> bool {
@@ -492,6 +498,14 @@ mod tests {
         // An unregistered game (Steam's own) keeps following its windows.
         assert!(same_game(None, Some(20)));
         assert!(same_game(None, None));
+    }
+
+    #[test]
+    fn a_game_asked_for_is_found_by_its_process_or_by_its_id_alone() {
+        assert!(may_be_game(Some(10), Some(10)));
+        assert!(!may_be_game(Some(10), Some(20)), "another one's window");
+        assert!(may_be_game(Some(10), None), "one that names no process");
+        assert!(may_be_game(None, Some(20)));
     }
 
     #[test]

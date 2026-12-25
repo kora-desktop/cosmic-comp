@@ -57,6 +57,8 @@ pub struct RegisteredGameProcess {
     pidfd: Arc<std::os::fd::OwnedFd>,
     /// The Kora workspace the game runs in, read from its cgroup at registration.
     pub workspace: Option<String>,
+    /// Game mode has shown it.
+    shown: AtomicBool,
 }
 
 struct RegisteredGameTag(Mutex<std::sync::Weak<RegisteredGameProcess>>);
@@ -80,11 +82,28 @@ impl RegisteredGameProcess {
     }
 }
 
+/// Notes that game mode shows the game of `surface`.
+fn note_shown(surface: &CosmicSurface) {
+    if let Some(tag) = surface.user_data().get::<RegisteredGameTag>()
+        && let Some(process) = tag.0.lock().unwrap().upgrade()
+    {
+        process.shown.store(true, Ordering::Relaxed);
+    }
+}
+
 /// The process id of the registered game `surface` belongs to, while it runs.
 pub fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
     let tag = surface.user_data().get::<RegisteredGameTag>()?;
     let process = tag.0.lock().unwrap().upgrade()?;
     process.alive().then_some(process.pid)
+}
+
+/// Whether the windows are two registered games'. Every game from outside Steam has the same id.
+fn are_two_games(a: &CosmicSurface, b: &CosmicSurface) -> bool {
+    matches!(
+        (registered_game_pid(a), registered_game_pid(b)),
+        (Some(a), Some(b)) if a != b
+    )
 }
 
 /// The game that last had the keyboard: `focused` now, else the one `before` while it `runs`.
@@ -2088,8 +2107,12 @@ impl State {
         match cmd {
             GameModeCommand::RegisterGameProcess { app_id, pidfd } => {
                 if let Some(pid) = pid_of_pidfd(&pidfd) {
-                    {
+                    let entry = {
                         let mut shell = self.common.shell.write();
+                        // One that registers again, as after its controller's restart, is up.
+                        let known = (shell.game_processes.iter())
+                            .find(|entry| entry.pid == pid && entry.alive())
+                            .map(|entry| entry.shown.load(Ordering::Relaxed));
                         shell
                             .game_processes
                             .retain(|entry| entry.pid != pid && entry.alive());
@@ -2098,10 +2121,16 @@ impl State {
                             pid,
                             pidfd,
                             workspace: crate::workspace_tag::of_pid(pid),
+                            shown: AtomicBool::new(known.unwrap_or_default()),
                         }));
                         shell.refresh_game_processes();
-                    }
-                    self.enter_game_mode(app_id);
+                        if known.is_some() {
+                            Entry::Asked
+                        } else {
+                            Entry::Started(pid)
+                        }
+                    };
+                    self.enter_game_mode_by(app_id, entry);
                     self.refresh_game_mode_state();
                 }
             }
@@ -2653,6 +2682,7 @@ impl State {
         };
         if let Some((Some(app_id), pending)) = missing_app
             && pending.is_none_or(|pending| pending == app_id)
+            && self.common.shell.read().game_mode.pending_game.is_none()
         {
             let gone = {
                 let shell = self.common.shell.read();
@@ -3169,7 +3199,7 @@ impl State {
 
     fn enter_game_mode_by(&mut self, app_id: u32, entry: Entry) {
         if !crate::shell::game_sessions::starts_session(app_id) {
-            if entry == Entry::Asked {
+            if !matches!(entry, Entry::Shown(_)) {
                 self.show_launcher();
             }
             return;
@@ -3220,24 +3250,27 @@ impl State {
         // session (the real window maps later and would never be adopted, since the
         // banner stays alive and correctly tagged). Falling through re-resolves and
         // upgrades to the real window; once it IS the best, this early-returns again.
+        let game = wanted_game(&self.common.shell.read(), app_id, entry);
+        let is_wanted = |surface: &CosmicSurface| {
+            crate::shell::game_sessions::may_be_game(game, registered_game_pid(surface))
+        };
         {
             let shell = self.common.shell.read();
-            let current = shell
-                .game_mode
-                .game_surface
-                .as_ref()
-                .filter(|s| s.alive() && shell.is_surface_mapped(*s) && app_id_of(s) == app_id);
+            let current = shell.game_mode.game_surface.as_ref().filter(|s| {
+                s.alive() && shell.is_surface_mapped(*s) && app_id_of(s) == app_id && is_wanted(s)
+            });
             if shell.game_mode.active
                 && shell.game_mode.app_id == Some(app_id)
                 && let Some(current) = current
-                && find_game_surface(&shell, app_id).is_none_or(|(best, ..)| &best == current)
+                && find_game_surface_where(&shell, app_id, is_wanted)
+                    .is_none_or(|(best, ..)| &best == current)
             {
                 drop(shell);
                 debug!(target: GAMING_TARGET, app_id, "enter no-op: already active on the best-ranked surface for this app id");
                 self.common.shell.write().game_mode.pending_app_id = None;
                 // Entering the active app again brings it back from the desktop.
                 self.show_game_mode_workspace();
-                if entry == Entry::Asked {
+                if !matches!(entry, Entry::Shown(_)) {
                     self.show_game_after_realm_switch();
                 }
                 return;
@@ -3247,28 +3280,23 @@ impl State {
         // Resolve the app's window anywhere: already fullscreen on its own
         // game-mode workspace, or a normal window on the desktop. Defer if it
         // isn't mapped yet (resolved later from the refresh tick / property hook).
-        let resolved = {
-            let shell = self.common.shell.read();
-            // Two games on the desktop they switched to can share the id.
-            let game = match entry {
-                Entry::Shown(desktop) => last_used_game(&shell, desktop, app_id),
-                Entry::Asked => None,
-            };
-            find_game_surface_where(&shell, app_id, |surface| {
-                crate::shell::game_sessions::same_game(game, registered_game_pid(surface))
-            })
-        };
+        let resolved = find_game_surface_where(&self.common.shell.read(), app_id, is_wanted);
         let Some((game, source_ws, output, is_fullscreen)) = resolved else {
-            if entry != Entry::Asked {
+            if matches!(entry, Entry::Shown(_)) {
                 return;
             }
             {
                 let mut shell = self.common.shell.write();
+                let gm = &mut shell.game_mode;
                 // Asking again for a game that does not run never extends the wait.
-                if shell.game_mode.pending_app_id != Some(app_id) {
-                    shell.game_mode.asked_at = Some(Instant::now());
+                if gm.pending_app_id != Some(app_id) {
+                    gm.asked_at = Some(Instant::now());
+                    gm.pending_game = None;
                 }
-                shell.game_mode.pending_app_id = Some(app_id);
+                gm.pending_app_id = Some(app_id);
+                if let Entry::Started(process) = entry {
+                    gm.pending_game = Some(process);
+                }
             }
             info!(target: GAMING_TARGET, app_id, "game mode deferred: no window with this app id yet");
             // Look again once the wait is over, even if nothing else wakes the loop.
@@ -3286,6 +3314,7 @@ impl State {
         {
             return;
         }
+        note_shown(&game);
         // Remember client intent before compositor-owned fullscreen changes the X11 state.
         if let Some(window) = game.x11_surface() {
             client_fullscreen(window);
@@ -3328,6 +3357,13 @@ impl State {
         // like a windowed game does.
         let shared = is_fullscreen && app_id != LAUNCHER_APP_ID && {
             let shell = self.common.shell.read();
+            let id_of = |window: &CosmicSurface| {
+                if are_two_games(&game, window) {
+                    0
+                } else {
+                    app_id_of(window)
+                }
+            };
             shell
                 .workspaces()
                 .space_for_handle(&source_ws)
@@ -3335,15 +3371,15 @@ impl State {
                     desktop_is_shared(
                         app_id,
                         ws.get_fullscreen_surfaces()
-                            .map(|f| app_id_of(&f.surface))
+                            .map(|f| id_of(&f.surface))
                             .chain(
                                 ws.mapped()
-                                    .flat_map(|m| m.windows().map(|(w, _)| app_id_of(&w))),
+                                    .flat_map(|m| m.windows().map(|(w, _)| id_of(&w))),
                             )
                             .chain(
                                 (ws.minimized_windows.iter())
                                     .flat_map(|m| m.windows())
-                                    .map(|w| app_id_of(&w)),
+                                    .map(|w| id_of(&w)),
                             ),
                     )
                 })
@@ -3441,9 +3477,8 @@ impl State {
 
             let workspace = shell.active_space(&output).map(|ws| ws.handle);
             // Already on screen when the user switched to it themselves.
-            if entry == Entry::Asked
-                && let Some(ws) = shell.active_space_mut(&output)
-            {
+            let asked = !matches!(entry, Entry::Shown(_));
+            if asked && let Some(ws) = shell.active_space_mut(&output) {
                 for fullscreen in &mut ws.fullscreen_surfaces {
                     if fullscreen.surface == game {
                         fullscreen.animate_game_mode_entry(true);
@@ -3455,7 +3490,7 @@ impl State {
                 shell.close_asks.add_game(game.clone(), workspace, app_id);
             }
             let presentation = shell.game_mode.presentation.clone();
-            if entry == Entry::Asked {
+            if asked {
                 presentation.begin(shell.theme().motion.game_crossfade);
             }
             shell.game_mode = GameMode {
@@ -3517,11 +3552,31 @@ impl State {
     /// tick — the latter is what resolves a native-Wayland target like the launcher
     /// (which hits neither X11 hook), driven by its own map/commit activity.
     pub fn try_resolve_pending_game_mode(&mut self) {
-        let pending = self.common.shell.read().game_mode.pending_app_id;
-        if let Some(app_id) = pending {
+        let pending = {
+            let shell = self.common.shell.read();
+            let gm = &shell.game_mode;
+            let ended = gm.pending_game.is_some_and(|game| {
+                !(shell.game_processes.iter()).any(|process| process.pid == game && process.alive())
+            });
+            gm.pending_app_id.map(|app_id| (app_id, ended))
+        };
+        if let Some((app_id, ended)) = pending {
+            if ended {
+                let gm = &mut self.common.shell.write().game_mode;
+                gm.pending_game = None;
+                // The game shown goes on; without one, the wait for the request ends by itself.
+                if gm.active {
+                    gm.pending_app_id = None;
+                    return;
+                }
+            }
             let found = {
                 let shell = self.common.shell.read();
-                find_game_surface(&shell, app_id).is_some()
+                let game = shell.game_mode.pending_game;
+                find_game_surface_where(&shell, app_id, |surface| {
+                    crate::shell::game_sessions::may_be_game(game, registered_game_pid(surface))
+                })
+                .is_some()
             };
             if found {
                 self.enter_game_mode(app_id);
@@ -3567,6 +3622,7 @@ impl State {
         let mut shell = self.common.shell.write();
         if !shell.game_mode.active {
             shell.game_mode.pending_app_id = None;
+            shell.game_mode.pending_game = None;
             return;
         }
 
@@ -3783,8 +3839,9 @@ impl State {
         let (seat, launcher) = {
             let mut shell = self.common.shell.write();
             let gm = &mut shell.game_mode;
-            if gm.pending_app_id != gm.app_id {
+            if gm.pending_app_id != gm.app_id || gm.pending_game.take().is_some() {
                 gm.pending_app_id = None;
+                gm.pending_game = None;
             }
             let (Some(output), Some(game_ws)) = (gm.output.clone(), gm.workspace) else {
                 return;
@@ -4414,6 +4471,8 @@ fn desktop_is_shared(app_id: u32, windows: impl IntoIterator<Item = u32>) -> boo
 enum Entry {
     /// The controller asked for it.
     Asked,
+    /// The controller started a game: this process.
+    Started(u32),
     /// The user already switched to its desktop, this one.
     Shown(WorkspaceHandle),
 }
@@ -4436,21 +4495,59 @@ fn shown_desktop_app(shell: &Shell) -> Option<(u32, WorkspaceHandle)> {
         shown
             .get_fullscreen_surfaces()
             .filter(|f| f.surface.alive())
-            .map(|f| app_id_of(&f.surface)),
+            .map(|f| {
+                let other =
+                    (gm.game_surface.as_ref()).is_some_and(|game| are_two_games(game, &f.surface));
+                (app_id_of(&f.surface), other)
+            }),
     )?;
     Some((app_id, shown.handle))
 }
 
 /// Which of a desktop's fullscreen apps game mode should follow to: the first
 /// game, unless it is already the one shown. The launcher's desktop is any desktop.
+/// Each app comes with whether it is another game than the one shown, whatever its id.
 fn followed_app(
     shown_app_id: Option<u32>,
-    fullscreen: impl IntoIterator<Item = u32>,
+    fullscreen: impl IntoIterator<Item = (u32, bool)>,
 ) -> Option<u32> {
     fullscreen
         .into_iter()
-        .find(|&app_id| crate::shell::game_sessions::starts_session(app_id) && app_id != 0)
-        .filter(|&app_id| Some(app_id) != shown_app_id)
+        .find(|&(app_id, _)| crate::shell::game_sessions::starts_session(app_id) && app_id != 0)
+        .filter(|&(app_id, other)| other || Some(app_id) != shown_app_id)
+        .map(|(app_id, _)| app_id)
+}
+
+/// Which registered game with `app_id` is asked for: several can share the id.
+fn wanted_game(shell: &Shell, app_id: u32, entry: Entry) -> Option<u32> {
+    let gm = &shell.game_mode;
+    match entry {
+        Entry::Started(process) => Some(process),
+        Entry::Shown(desktop) => last_used_game(shell, desktop, app_id),
+        Entry::Asked if gm.pending_app_id == Some(app_id) && gm.pending_game.is_some() => {
+            gm.pending_game
+        }
+        // One that has just started goes first. Else the one shown stays: a request for another
+        // names its process.
+        Entry::Asked if gm.active && gm.app_id == Some(app_id) => {
+            let current = gm.game_surface.as_ref().and_then(registered_game_pid);
+            unseen_game(shell, app_id).or(current)
+        }
+        Entry::Asked => None,
+    }
+}
+
+/// The game with `app_id` started last that has a window and that game mode has not shown.
+fn unseen_game(shell: &Shell, app_id: u32) -> Option<u32> {
+    (shell.game_processes.iter().rev())
+        .filter(|process| process.app_id == app_id && !process.shown.load(Ordering::Relaxed))
+        .map(|process| process.pid)
+        .find(|&pid| {
+            find_game_surface_where(shell, app_id, |surface| {
+                registered_game_pid(surface) == Some(pid)
+            })
+            .is_some()
+        })
 }
 
 /// The registered process of the game with `app_id` the person was in last on `desktop`.
@@ -4585,7 +4682,7 @@ pub fn is_game_child(base: &CosmicSurface, app_id: u32, surface: &CosmicSurface)
     }
     let base_pid = base.pid();
     let base_window = base.x11_key();
-    app_id_of(surface) == app_id
+    (app_id_of(surface) == app_id && !are_two_games(base, surface))
         || (base_pid.is_some() && surface.pid() == base_pid)
         || (base_window.is_some() && surface.transient_for() == base_window)
 }
@@ -4742,6 +4839,7 @@ mod tests {
                 pid,
                 pidfd: Arc::new(rustix::process::pidfd_open(process, flags).unwrap()),
                 workspace: None,
+                shown: AtomicBool::default(),
             })
         };
         let found = |processes: &[_], pid| nearest_registered(processes, pid).map(|p| p.pid);
@@ -5238,24 +5336,32 @@ mod tests {
 
     #[test]
     fn game_mode_follows_to_another_app_s_desktop_only() {
+        let follows = |shown, desktop: &[u32]| {
+            followed_app(Some(shown), desktop.iter().map(|&app_id| (app_id, false)))
+        };
         assert_eq!(
-            followed_app(Some(105_600), [LAUNCHER_APP_ID]),
+            follows(105_600, &[LAUNCHER_APP_ID]),
             None,
             "the launcher's, from a game"
         );
         assert_eq!(
-            followed_app(Some(LAUNCHER_APP_ID), [105_600]),
+            follows(LAUNCHER_APP_ID, &[105_600]),
             Some(105_600),
             "a game's, from the launcher"
         );
         assert_eq!(
-            followed_app(Some(105_600), [0, LAUNCHER_APP_ID, 2_000]),
+            follows(105_600, &[0, LAUNCHER_APP_ID, 2_000]),
             Some(2_000),
             "past an untagged window and the launcher"
         );
-        assert_eq!(followed_app(Some(105_600), [105_600]), None, "the same app");
-        assert_eq!(followed_app(Some(105_600), [0]), None, "a desktop app's");
-        assert_eq!(followed_app(Some(105_600), []), None, "an empty desktop");
+        assert_eq!(follows(105_600, &[105_600]), None, "the same app");
+        assert_eq!(follows(105_600, &[0]), None, "a desktop app's");
+        assert_eq!(follows(105_600, &[]), None, "an empty desktop");
+        assert_eq!(
+            followed_app(Some(2), [(0, false), (2, true)]),
+            Some(2),
+            "another game with the same id"
+        );
     }
 
     #[test]

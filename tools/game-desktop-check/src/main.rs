@@ -4,7 +4,8 @@
 //! launcher that pauses games does, it asks for the game again each time its desktop is shown, and
 //! when the game opens a window while game mode does not say it shows the game. The game opens one
 //! once a file `$XDG_RUNTIME_DIR/game-window` is there. Prints game mode's `state ACTIVE APP_ID`.
-//! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`.
+//! `APP_ID:NAME` names the game's windows NAME and NAME-tool instead of `game`. A game named
+//! `violet` has that colour.
 //!
 //! `game-desktop-check window APP_ID [fullscreen|grey|header|game|wide]`: a blue window, red when fullscreen, that prints `keyboard
 //! enter|leave`. Once a file `$XDG_RUNTIME_DIR/ask-APP_ID` is there it asks for an activation token
@@ -306,6 +307,10 @@ fn named(game: &str) -> (u32, &str) {
     (app_id.parse().expect("app id"), name)
 }
 
+fn colour_of(name: &str) -> [u8; 3] {
+    if name == "violet" { VIOLET } else { RED }
+}
+
 fn register(proxy: &zbus::blocking::Proxy<'_>, app_id: u32, pid: rustix::process::Pid) {
     let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
         .expect("the game's pidfd");
@@ -444,7 +449,7 @@ fn x11_game((app_id, name): (u32, &str)) {
         id
     };
     let game = window(
-        RED,
+        colour_of(name),
         screen.width_in_pixels,
         screen.height_in_pixels,
         &class(""),
@@ -603,7 +608,7 @@ impl Client {
     }
 
     fn game(mut self, name: &str) {
-        let (surface, game) = self.toplevel(RED, (1280, 720), name, None);
+        let (surface, game) = self.toplevel(colour_of(name), (1280, 720), name, None);
         game.set_fullscreen(None);
         surface.commit();
         for _ in 0..60 {

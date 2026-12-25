@@ -50,7 +50,7 @@ FAIL() {
 	fail=$((fail + 1)) ok=0
 	[ ! -e "$CC_STATE/shot.ppm" ] || cp "$CC_STATE/shot.ppm" "$CC_STATE/fail-$fail.ppm"
 }
-blue=2050e0 red=e02020 green=20c040
+blue=2050e0 red=e02020 green=20c040 violet=9030d0
 
 # apart: the window and the game are on two desktops.
 apart() {
@@ -185,7 +185,6 @@ for kind in x11 wayland; do
 	# screen behind it, and not over the game itself.
 	if wanted "$kind-taskbar-edge"; then
 		begin "$kind-taskbar-edge"
-		violet=9030d0
 		start "keyboard enter" window start.app grey
 		start "bar up" bar
 		shows $violet 10000 || FAIL "the bar does not show on a desktop"
@@ -465,6 +464,64 @@ for kind in x11 wayland; do
 		kill "$first" 2>/dev/null || true
 		sleep 1
 		! last_is "$first" || FAIL "a game that ended is still the last one"
+		end
+	fi
+
+	# Two games with one id that both fill the screen: the one started last comes in front, and each
+	# comes back when it is asked for.
+	if wanted "$kind-second-game"; then
+		begin "$kind-second-game"
+		start "keyboard enter" window start.app grey
+		start "last game 0" last-game
+		last=$log
+		start "game mode" play "$kind" 2:first
+		saw "$log" "game mapped" || FAIL "the first game never started"
+		first=$(game_process)
+		shows $red 700000 || FAIL "the first game does not fill the screen"
+		start "game mode" play "$([ "$kind" = x11 ] && echo wayland || echo x11)" 2:violet
+		saw "$log" "game mapped" || FAIL "the second game never started"
+		second=$(game_process)
+		shows $violet 700000 || FAIL "the second game stays behind the first"
+		last_is "$second" || FAIL "the second game does not have the keyboard"
+		for how in activate:first activate:violet switcher:first switcher:violet; do
+			"$hl" run "$bin" "${how%:*}" "${how#*:}" >/dev/null
+			case $how in
+			*:first) colour=$red game=$first ;;
+			*) colour=$violet game=$second ;;
+			esac
+			shows "$colour" 700000 || FAIL "the ${how#*:} game does not come with ${how%:*}"
+			last_is "$game" || FAIL "the ${how#*:} game does not have the keyboard after ${how%:*}"
+		done
+		start activated activate start.app
+		hidden $violet || FAIL "the game stays over the window that was asked for"
+		start "asked to show" show-game "$first"
+		shows $red 700000 || FAIL "the first game does not come by its process"
+		kill "$first" 2>/dev/null || true
+		sleep 1
+		! last_is "$first" || FAIL "a game that ended is still the last one"
+		start activated activate violet
+		shows $violet 700000 || FAIL "the second game does not come back after the first one ended"
+		end
+	fi
+
+	# One that opens an ordinary window gets the screen as well, and gives it back.
+	if wanted "$kind-second-window"; then
+		begin "$kind-second-window"
+		start "keyboard enter" window start.app grey
+		start "last game 0" last-game
+		last=$log
+		start "game mode" play "$kind" 77:first
+		saw "$log" "game mapped" || FAIL "the first game never started"
+		first=$(game_process)
+		shows $red 700000 || FAIL "the first game does not fill the screen"
+		start "keyboard enter" window second.app game
+		shows $blue 200000 || FAIL "the second game does not show"
+		hidden $red || FAIL "the first game shows beside the second"
+		last_is "$(game_process)" || FAIL "the second game is not the last one"
+		start activated activate first
+		shows $red 700000 || FAIL "the first game does not come back"
+		hidden $blue || FAIL "the second game stays over the first"
+		last_is "$first" || FAIL "the first game is not the last one"
 		end
 	fi
 

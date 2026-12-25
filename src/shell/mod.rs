@@ -576,6 +576,9 @@ pub struct GameMode {
     /// yet; resolved by `try_resolve_pending_game_mode` (the refresh tick and the
     /// `STEAM_GAME` property hook) once a matching window appears.
     pub pending_app_id: Option<u32>,
+    /// The process of the game entry was requested for, where that is known: another game can
+    /// have the same app id.
+    pub pending_game: Option<u32>,
     /// Since when the game's window has been gone, waiting for a replacement.
     pub missing_since: Option<Instant>,
     /// When the game still waiting for its first window was first asked for.

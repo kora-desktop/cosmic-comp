@@ -182,14 +182,13 @@ impl Shell {
             };
             // Over the launcher an app draws as soon as it is focused.
             app_id != LAUNCHER_APP_ID
-                && app_id_of(window) != app_id
                 && !window.is_overlay()
                 && mode.input_grab.as_ref() != Some(window)
                 && !crate::dbus::game_mode::is_session_quick_access(self, window)
-                && mode
-                    .game_surface
-                    .as_ref()
-                    .is_none_or(|base| base != window && !is_game_child(base, app_id, window))
+                && mode.game_surface.as_ref().map_or_else(
+                    || app_id_of(window) != app_id,
+                    |base| base != window && !is_game_child(base, app_id, window),
+                )
                 && self
                     .workspaces()
                     .space_for_handle(&desktop)
