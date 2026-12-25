@@ -5,7 +5,9 @@
 //! desktop when it is asked for, and as soon as it is found there.
 
 use super::*;
-use crate::dbus::game_mode::{LAUNCHER_APP_ID, app_id_of, are_two_games, is_game_child};
+use crate::dbus::game_mode::{
+    LAUNCHER_APP_ID, app_id_of, are_two_games, is_game_child, is_registered_game,
+};
 
 /// How far up a chain of dialogs to look, so a loop of parents ends.
 const PARENTS: usize = 8;
@@ -49,7 +51,7 @@ fn ordinary_desktop<H: Copy + PartialEq>(
         .map(|desktop| desktop.handle)
 }
 
-/// A game session's desktop, and those the session came from.
+/// A game's desktop, and those its session came from.
 pub(super) type GameDesktop<H> = (H, [Option<H>; 2]);
 
 /// The home a fullscreen window's `own` desktop gets when the one it would go back to, `home`,
@@ -155,11 +157,23 @@ impl Shell {
             .chain(self.game_sessions.parked.iter().map(|parked| &parked.mode))
     }
 
+    /// Those of the game sessions first. A game that another one took the session from still fills
+    /// its own.
     pub(super) fn game_desktops(&self) -> Vec<GameDesktop<WorkspaceHandle>> {
-        self.game_modes()
+        let sessions = self
+            .game_modes()
             .filter(|mode| mode.active)
-            .filter_map(|mode| Some((mode.workspace?, [mode.home_workspace, mode.came_from])))
-            .collect()
+            .filter_map(|mode| Some((mode.workspace?, [mode.home_workspace, mode.came_from])));
+        let live = &self.game_mode;
+        let came_from = [live.home_workspace, live.came_from];
+        let left_by_session = self
+            .every_space()
+            .filter(|desktop| {
+                let mut windows = desktop.get_fullscreen_surfaces();
+                windows.any(|fullscreen| is_registered_game(&fullscreen.surface))
+            })
+            .map(|desktop| (desktop.handle, came_from));
+        sessions.chain(left_by_session).collect()
     }
 
     /// The empty desktop of `output` a game takes, if one is free.
