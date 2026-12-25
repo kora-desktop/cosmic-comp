@@ -1618,6 +1618,12 @@ mod tests {
         physical_rect_snapped, rect_strength, surface_local,
     };
     use smithay::utils::{Buffer, Logical, Rectangle, Size};
+    use std::time::{Duration, Instant};
+
+    /// Its fade stands at the beginning, however busy the computer is.
+    fn not_yet() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
 
     fn note(
         state: &mut super::BlurRectState,
@@ -1681,7 +1687,6 @@ mod tests {
             "moved rect redraws"
         );
     }
-    use std::time::Instant;
 
     /// The far edge is rounded as an edge, not as an independently rounded size
     /// added to an independently rounded origin.
@@ -1725,7 +1730,7 @@ mod tests {
 
         // Two settled cards, then a third appears BEFORE them in the region.
         let previously_seen = [(card(400.), long_ago), (card(800.), long_ago)];
-        let now = Instant::now();
+        let now = not_yet();
 
         let resolved: Vec<_> = [card(0.), card(400.), card(800.)]
             .into_iter()
@@ -1733,8 +1738,7 @@ mod tests {
             .map(fade_alpha)
             .collect();
 
-        // Not exactly 0: a few ns elapse between taking `now` and reading it.
-        assert!(resolved[0] < 0.01, "the new rect starts transparent");
+        assert_eq!(resolved[0], 0., "the new rect starts transparent");
         assert_eq!(resolved[1], 1., "an existing rect keeps full alpha");
         assert_eq!(resolved[2], 1., "and so does the one after it");
     }
@@ -1780,10 +1784,10 @@ mod tests {
     #[test]
     fn a_rect_added_to_a_surface_not_opening_still_fades() {
         let card = Rectangle::<f64, Logical>::new((0., 60.).into(), (300., 200.).into());
-        let now = Instant::now();
+        let now = not_yet();
         let (first_seen, needs_redraws) =
             first_seen_for(&[], card, arrives_with_surface(false, false), now);
-        assert!(fade_alpha(first_seen) < 0.01);
+        assert_eq!(fade_alpha(first_seen), 0.);
         assert!(needs_redraws);
     }
 
@@ -1827,11 +1831,11 @@ mod tests {
     #[test]
     fn a_rect_on_an_existing_surface_still_fades_in() {
         let card = Rectangle::<f64, Logical>::new((0., 0.).into(), (300., 200.).into());
-        let now = Instant::now();
+        let now = not_yet();
 
         let (first_seen, needs_redraws) = first_seen_for(&[], card, false, now);
 
-        assert!(fade_alpha(first_seen) < 0.01, "starts transparent");
+        assert_eq!(fade_alpha(first_seen), 0., "starts transparent");
         assert!(needs_redraws, "the fade needs frames to advance it");
     }
 
@@ -1893,7 +1897,7 @@ mod tests {
     /// The fade runs from nothing to fully opaque, and settles.
     #[test]
     fn fade_spans_zero_to_one_and_stops() {
-        assert!(fade_alpha(Instant::now()) < 0.01);
+        assert_eq!(fade_alpha(not_yet()), 0.);
         assert_eq!(fade_alpha(Instant::now() - BLUR_FADE_IN), 1.);
         assert_eq!(fade_alpha(Instant::now() - BLUR_FADE_IN * 10), 1.);
     }
