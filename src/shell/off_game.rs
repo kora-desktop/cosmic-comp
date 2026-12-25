@@ -5,7 +5,7 @@
 //! desktop when it is asked for, and as soon as it is found there.
 
 use super::*;
-use crate::dbus::game_mode::{LAUNCHER_APP_ID, app_id_of, is_game_child};
+use crate::dbus::game_mode::{LAUNCHER_APP_ID, app_id_of, are_two_games, is_game_child};
 
 /// How far up a chain of dialogs to look, so a loop of parents ends.
 const PARENTS: usize = 8;
@@ -174,7 +174,7 @@ impl Shell {
     }
 
     /// The game session on whose desktop `window` is without being drawn there.
-    fn game_mode_covering(&self, window: &CosmicSurface) -> Option<&GameMode> {
+    pub fn game_mode_covering(&self, window: &CosmicSurface) -> Option<&GameMode> {
         self.game_modes().find(|mode| {
             let (true, Some(app_id), Some(desktop)) = (mode.active, mode.app_id, mode.workspace)
             else {
@@ -238,8 +238,9 @@ impl Shell {
         self.leave_game_desktop(&family, desktop, wanted, state, evlh)
     }
 
-    /// The ordinary windows on the live session's desktop, however they came there: folded in
-    /// with another desktop, dragged, or there before the game.
+    /// The windows game mode does not draw on the live session's desktop, however they came there:
+    /// folded in with another desktop, dragged, there before the game, or opened by another game
+    /// that nobody waits for any more.
     pub fn strays_on_game_desktop(&self) -> Vec<CosmicSurface> {
         let mode = &self.game_mode;
         // A launching game's window can still be untagged.
@@ -256,9 +257,15 @@ impl Shell {
         };
         let here: Vec<_> = windows_on(workspace).collect();
         here.iter()
-            .filter(|window| self.opened_over_game_mode(&root_among(window, &here)))
+            .filter(|window| self.is_stray(&root_among(window, &here)))
             .cloned()
             .collect()
+    }
+
+    fn is_stray(&self, window: &CosmicSurface) -> bool {
+        self.opened_over_game_mode(window)
+            || (self.game_mode.game_surface.as_ref())
+                .is_some_and(|game| !window.is_useless() && are_two_games(game, window))
     }
 
     /// Sends `strays` to an ordinary desktop. The screen stays on the game.
@@ -280,7 +287,7 @@ impl Shell {
     pub fn game_desktop_refuses(&self, window: &CosmicSurface, to: &WorkspaceHandle) -> bool {
         self.game_mode_shows_game()
             && self.game_mode.workspace == Some(*to)
-            && self.opened_over_game_mode(window)
+            && self.is_stray(window)
     }
 
     fn leave_game_desktop(

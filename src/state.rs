@@ -1267,8 +1267,12 @@ impl State {
         if let Some(surface) = arrival.window {
             self.activate_surface(&surface, None);
         }
-        if let Some(session) = arrival.game_session {
-            self.show_game_session(session);
+        match arrival.game {
+            Some(crate::shell::AwaitedGame::Session(id)) => self.show_game_session(id),
+            Some(crate::shell::AwaitedGame::Process(process)) => {
+                self.show_game(process);
+            }
+            None => {}
         }
     }
 

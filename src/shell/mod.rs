@@ -742,8 +742,7 @@ pub struct Shell {
     pub pending_layers: Vec<PendingLayer>,
     pub pending_activations: HashMap<ActivationKey, ActivationContext>,
     pub realm_activation: RealmActivation<WlSurface>,
-    /// A game session a person asked to see before the switch to its workspace landed.
-    pub game_realm_activation: RealmActivation<u32>,
+    pub game_realm_activation: RealmActivation<AwaitedGame>,
     pub override_redirect_windows: Vec<X11Surface>,
     pub pip: pip::PictureInPicture,
     /// The stream outputs whose stream clients claimed a game's windows.
@@ -2561,8 +2560,16 @@ impl WorkspaceSet {
 #[derive(Debug, Default)]
 pub struct RealmArrival {
     pub window: Option<WlSurface>,
-    /// A game session whose desktop comes on screen.
-    pub game_session: Option<u32>,
+    pub game: Option<AwaitedGame>,
+}
+
+/// A game asked for before the switch to its workspace landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AwaitedGame {
+    /// The game session whose desktop comes on screen.
+    Session(u32),
+    /// The registered process of a game no session is on.
+    Process(u32),
 }
 
 /// The realm holding desktop `ws` when it is not the one on screen. A bound stream output's
@@ -4598,17 +4605,17 @@ impl Shell {
         tracing::info!(from = previous, to = id, "realm switched");
         RealmArrival {
             window: self.realm_activation.switched(id),
-            game_session: self.game_realm_activation.switched(id),
+            game: self.game_realm_activation.switched(id),
         }
     }
 
-    /// Show game session `id` on desktop `ws` once its realm comes on screen, when it is off
-    /// screen now. False when there is nothing to wait for.
-    pub fn show_game_after_realm_switch(&mut self, id: u32, ws: &WorkspaceHandle) -> bool {
+    /// Show `game` on desktop `ws` once its realm comes on screen, when it is off screen now.
+    /// False when there is nothing to wait for.
+    pub fn show_after_realm_switch(&mut self, game: AwaitedGame, ws: &WorkspaceHandle) -> bool {
         let Some(realm) = realm_waited_for(&self.realms, &self.active_realm, ws) else {
             return false;
         };
-        self.game_realm_activation.ask(id, realm);
+        self.game_realm_activation.ask(game, realm);
         true
     }
 

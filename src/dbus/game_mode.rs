@@ -40,7 +40,7 @@ use zbus::{interface, object_server::SignalEmitter};
 use crate::logger::GAMING_TARGET;
 use crate::shell::focus::FocusTarget;
 use crate::shell::focus::target::KeyboardFocusTarget;
-use crate::shell::{CosmicSurface, GameMode, SeatExt, Shell, WorkspaceDelta};
+use crate::shell::{AwaitedGame, CosmicSurface, GameMode, SeatExt, Shell, WorkspaceDelta};
 use crate::state::State;
 use crate::utils::prelude::{Local, OutputExt};
 use crate::wayland::protocols::{
@@ -99,7 +99,7 @@ pub fn registered_game_pid(surface: &CosmicSurface) -> Option<u32> {
 }
 
 /// Whether the windows are two registered games'. Every game from outside Steam has the same id.
-fn are_two_games(a: &CosmicSurface, b: &CosmicSurface) -> bool {
+pub fn are_two_games(a: &CosmicSurface, b: &CosmicSurface) -> bool {
     matches!(
         (registered_game_pid(a), registered_game_pid(b)),
         (Some(a), Some(b)) if a != b
@@ -109,6 +109,10 @@ fn are_two_games(a: &CosmicSurface, b: &CosmicSurface) -> bool {
 /// The game that last had the keyboard: `focused` now, else the one `before` while it `runs`.
 fn last_game(focused: Option<u32>, before: u32, runs: impl Fn(u32) -> bool) -> u32 {
     focused.unwrap_or(if runs(before) { before } else { 0 })
+}
+
+fn runs(processes: &[Arc<RegisteredGameProcess>], pid: u32) -> bool {
+    processes.iter().any(|game| game.pid == pid && game.alive())
 }
 
 /// The registered process that is `pid` or its nearest ancestor and still runs.
@@ -623,7 +627,8 @@ fn running_game_rows(shell: &Shell) -> Vec<RunningGameRow> {
                 .or_else(|| shell.client_workspace(&window))
                 .unwrap_or_default(),
             output.name(),
-            seen.active_workspace && !seen.minimized,
+            // Another game's window can be on a game's desktop, where nobody sees it.
+            seen.active_workspace && !seen.minimized && shell.game_mode_covering(&window).is_none(),
         ))
     }))
 }
@@ -1109,26 +1114,28 @@ pub enum GameModeCommand {
     /// Bring the game of this registered process to the front.
     ShowGame {
         process: u32,
+        reply: Reply<bool>,
     },
     /// No launcher runs that hears the launcher key.
     LauncherKeyUnheard,
 }
 
-/// Where a recording request is answered; `Err` carries a failure code.
+/// Where a request is answered.
 #[derive(Debug, Clone)]
-pub struct RecordingReply(
-    Arc<std::sync::Mutex<Option<futures_channel::oneshot::Sender<Result<(), String>>>>>,
-);
+pub struct Reply<T>(Arc<std::sync::Mutex<Option<futures_channel::oneshot::Sender<T>>>>);
 
-impl RecordingReply {
-    fn new() -> (Self, futures_channel::oneshot::Receiver<Result<(), String>>) {
+/// `Err` carries a failure code.
+pub type RecordingReply = Reply<Result<(), String>>;
+
+impl<T> Reply<T> {
+    fn new() -> (Self, futures_channel::oneshot::Receiver<T>) {
         let (tx, rx) = futures_channel::oneshot::channel();
         (Self(Arc::new(std::sync::Mutex::new(Some(tx)))), rx)
     }
 
-    fn send(&self, result: Result<(), String>) {
+    fn send(&self, answer: T) {
         if let Some(reply) = self.0.lock().unwrap().take() {
-            let _ = reply.send(result);
+            let _ = reply.send(answer);
         }
     }
 }
@@ -1566,13 +1573,21 @@ impl GameModeInterface {
         self.io.with_shared(|s| s.running_games.clone())
     }
 
-    /// Bring the game registered with `process` to the front, where its window is. `EnterGameMode`
-    /// cannot tell games apart that share an app id. Without a window of it nothing happens.
-    async fn show_game(&self, process: u32, #[zbus(header)] header: zbus::message::Header<'_>) {
+    /// Bring the game registered with `process` to the front: game mode shows it, unless it was
+    /// made an ordinary window, which then gets the keyboard. A game in a workspace off screen
+    /// comes once the switch there lands. `EnterGameMode` cannot tell games apart that share an
+    /// app id. Whether the game has a window; without one nothing happens.
+    async fn show_game(
+        &self,
+        process: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> bool {
         let sender = header.sender().map(|name| name.to_string());
+        let (reply, answer) = Reply::new();
         self.io
-            .send_from(GameModeCommand::ShowGame { process }, sender)
+            .send_from(GameModeCommand::ShowGame { process, reply }, sender)
             .await;
+        answer.await.unwrap_or(false)
     }
 
     /// `LauncherKeyPressed` reached no launcher: the tap opens over the game what it opens on the
@@ -2127,7 +2142,7 @@ impl State {
                         if known.is_some() {
                             Entry::Asked
                         } else {
-                            Entry::Started(pid)
+                            Entry::Game(pid)
                         }
                     };
                     self.enter_game_mode_by(app_id, entry);
@@ -2224,7 +2239,7 @@ impl State {
                 taken,
             } => self.answer_app_close(&name, request, taken),
             GameModeCommand::CloseAskerGone(name) => self.drop_close_asker(&name),
-            GameModeCommand::ShowGame { process } => self.show_game(process),
+            GameModeCommand::ShowGame { process, reply } => reply.send(self.show_game(process)),
             GameModeCommand::LauncherKeyUnheard => {
                 if self.common.launcher_key.unheard() {
                     self.tap_super_on_desktop();
@@ -2484,13 +2499,16 @@ impl State {
             let gm = &mut shell.game_mode;
             match gm.pending_app_id {
                 Some(app_id) if !gm.active => {
-                    let running = crate::shell::game_sessions::requested_game_runs(
-                        (shell.game_processes.iter())
-                            .filter(|process| process.alive())
-                            .map(|process| (process.app_id, process.workspace.as_deref())),
-                        app_id,
-                        gm.controller_workspace.as_deref(),
-                    );
+                    let running = match gm.pending_game {
+                        Some(game) => runs(&shell.game_processes, game),
+                        None => crate::shell::game_sessions::requested_game_runs(
+                            (shell.game_processes.iter())
+                                .filter(|process| process.alive())
+                                .map(|process| (process.app_id, process.workspace.as_deref())),
+                            app_id,
+                            gm.controller_workspace.as_deref(),
+                        ),
+                    };
                     let waited = gm.asked_at.get_or_insert_with(Instant::now).elapsed();
                     (!crate::shell::game_sessions::keeps_waiting(
                         running,
@@ -3267,7 +3285,11 @@ impl State {
             {
                 drop(shell);
                 debug!(target: GAMING_TARGET, app_id, "enter no-op: already active on the best-ranked surface for this app id");
-                self.common.shell.write().game_mode.pending_app_id = None;
+                {
+                    let gm = &mut self.common.shell.write().game_mode;
+                    gm.pending_app_id = None;
+                    gm.pending_game = None;
+                }
                 // Entering the active app again brings it back from the desktop.
                 self.show_game_mode_workspace();
                 if !matches!(entry, Entry::Shown(_)) {
@@ -3285,18 +3307,23 @@ impl State {
             if matches!(entry, Entry::Shown(_)) {
                 return;
             }
-            {
+            let waits_already = {
                 let mut shell = self.common.shell.write();
                 let gm = &mut shell.game_mode;
+                let before = (gm.pending_app_id, gm.pending_game);
                 // Asking again for a game that does not run never extends the wait.
                 if gm.pending_app_id != Some(app_id) {
                     gm.asked_at = Some(Instant::now());
                     gm.pending_game = None;
                 }
                 gm.pending_app_id = Some(app_id);
-                if let Entry::Started(process) = entry {
+                if let Entry::Game(process) = entry {
                     gm.pending_game = Some(process);
                 }
+                (gm.pending_app_id, gm.pending_game) == before
+            };
+            if waits_already {
+                return;
             }
             info!(target: GAMING_TARGET, app_id, "game mode deferred: no window with this app id yet");
             // Look again once the wait is over, even if nothing else wakes the loop.
@@ -3555,24 +3582,31 @@ impl State {
         let pending = {
             let shell = self.common.shell.read();
             let gm = &shell.game_mode;
-            let ended = gm.pending_game.is_some_and(|game| {
-                !(shell.game_processes.iter()).any(|process| process.pid == game && process.alive())
-            });
+            let ended = match gm.pending_game {
+                Some(game) => !runs(&shell.game_processes, game),
+                // The one shown, whose next window is waited for.
+                None => {
+                    gm.missing_since.is_some()
+                        && gm.pending_app_id == gm.app_id
+                        && gm.game_surface.as_ref().and_then(registered_game_running) == Some(false)
+                }
+            };
             gm.pending_app_id.map(|app_id| (app_id, ended))
         };
         if let Some((app_id, ended)) = pending {
             if ended {
                 let gm = &mut self.common.shell.write().game_mode;
-                gm.pending_game = None;
-                // The game shown goes on; without one, the wait for the request ends by itself.
+                // The game shown goes on, or ends if it is the one. Without one, what the game
+                // left running can still open its window until the wait is over.
                 if gm.active {
                     gm.pending_app_id = None;
+                    gm.pending_game = None;
                     return;
                 }
             }
             let found = {
                 let shell = self.common.shell.read();
-                let game = shell.game_mode.pending_game;
+                let game = wanted_game(&shell, app_id, Entry::Asked);
                 find_game_surface_where(&shell, app_id, |surface| {
                     crate::shell::game_sessions::may_be_game(game, registered_game_pid(surface))
                 })
@@ -3925,27 +3959,33 @@ impl State {
         let (id, Some(ws)) = (shell.game_mode.session_id, shell.game_mode.workspace) else {
             return;
         };
-        if shell.game_mode.active && shell.show_game_after_realm_switch(id, &ws) {
+        if shell.game_mode.active && shell.show_after_realm_switch(AwaitedGame::Session(id), &ws) {
             info!(target: GAMING_TARGET, id, "game shown once its workspace is on screen");
         }
     }
 
-    /// Bring the game registered with `process` to the front: its session's desktop, or its window
-    /// as a press in the taskbar does. Game mode follows there.
-    fn show_game(&mut self, process: u32) {
-        let (window, session) = {
+    /// Bring the game registered with `process` to the front, in game mode when it fills the
+    /// screen or game mode has not shown it yet. One the person made an ordinary window stays one,
+    /// and comes as with a press in the taskbar. Whether it has a window.
+    pub fn show_game(&mut self, process: u32) -> bool {
+        let (window, session, workspace, shown) = {
             let shell = self.common.shell.read();
             let windows = (shell.every_window().map(|(window, _)| window))
                 .filter(|window| registered_game_pid(window) == Some(process))
                 .filter(|window| !window.has_parent());
             let Some(window) = windows.max_by_key(base_candidate_rank) else {
                 debug!(target: GAMING_TARGET, process, "no window of the game to show");
-                return;
+                return false;
             };
-            let game = running_game_rows(&shell)
+            let session = running_game_rows(&shell)
                 .into_iter()
-                .find(|(game, ..)| *game == process);
-            (window, game.map_or(0, |(_, _, session, ..)| session))
+                .find(|(game, ..)| *game == process)
+                .map_or(0, |(_, _, session, ..)| session);
+            let game = (shell.game_processes.iter()).find(|game| game.pid == process);
+            let shown = game.is_some_and(|game| game.shown.load(Ordering::Relaxed));
+            let workspace = (game.and_then(|game| game.workspace.clone()))
+                .or_else(|| shell.client_workspace(&window));
+            (window, session, workspace, shown)
         };
         info!(target: GAMING_TARGET, process, session, "showing the game asked for");
         if session != 0 {
@@ -3956,10 +3996,34 @@ impl State {
                     state.show_game_after_realm_switch();
                 },
             );
-            return;
+            return true;
+        }
+        let comes_later = {
+            let mut shell = self.common.shell.write();
+            let desktop = shell.desktop_of(&window);
+            desktop.is_some_and(|desktop| {
+                shell.show_after_realm_switch(AwaitedGame::Process(process), &desktop)
+            })
+        };
+        if comes_later {
+            info!(target: GAMING_TARGET, process, "game shown once its workspace is on screen");
+            return true;
         }
         let dh = self.common.display_handle.clone();
-        ToplevelManagementHandler::activate(self, &dh, &window, None);
+        ToplevelManagementHandler::unminimize(self, &dh, &window);
+        if shown && !window.is_fullscreen(false) {
+            ToplevelManagementHandler::activate(self, &dh, &window, None);
+            return true;
+        }
+        let app_id = app_id_of(&window);
+        self.with_game_session(
+            move |shell, focused| shell.route_game_session(workspace, focused, true, Some(app_id)),
+            move |state| {
+                state.enter_game_mode_by(app_id, Entry::Game(process));
+                state.refresh_game_mode_state();
+            },
+        );
+        true
     }
 
     /// Bring game session `id`'s desktop on screen, now that its workspace is.
@@ -4471,8 +4535,8 @@ fn desktop_is_shared(app_id: u32, windows: impl IntoIterator<Item = u32>) -> boo
 enum Entry {
     /// The controller asked for it.
     Asked,
-    /// The controller started a game: this process.
-    Started(u32),
+    /// This registered process, which just started or is asked for.
+    Game(u32),
     /// The user already switched to its desktop, this one.
     Shown(WorkspaceHandle),
 }
@@ -4522,7 +4586,7 @@ fn followed_app(
 fn wanted_game(shell: &Shell, app_id: u32, entry: Entry) -> Option<u32> {
     let gm = &shell.game_mode;
     match entry {
-        Entry::Started(process) => Some(process),
+        Entry::Game(process) => Some(process),
         Entry::Shown(desktop) => last_used_game(shell, desktop, app_id),
         Entry::Asked if gm.pending_app_id == Some(app_id) && gm.pending_game.is_some() => {
             gm.pending_game
