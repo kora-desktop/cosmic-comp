@@ -5,7 +5,7 @@
 //! With `--auto-hide` the bar reserves nothing and asks the compositor to hide it off EDGE, as the
 //! Kora panel does, printing `visible 0|1`. With `--hide-while FILE` it does so once FILE appears,
 //! and stays and reserves again once FILE is gone. With `--drags` the window asks to be moved each
-//! time the pointer presses it.
+//! time the pointer or a finger presses it.
 //!
 //! `maximize-check rect SHOT [bar]`: `x y w h` of the window's (or bar's) colour in a capture (PPM).
 
@@ -22,7 +22,8 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
-        wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+        wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+        wl_surface, wl_touch,
     },
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -60,6 +61,14 @@ struct App {
 }
 
 impl App {
+    fn pressed(&self, serial: u32) {
+        if let Some((seat, window)) = &self.drags {
+            window._move(seat, serial);
+            println!("asked to be moved");
+            std::io::stdout().flush().ok();
+        }
+    }
+
     fn draw(&mut self, surface: &wl_surface::WlSurface, (w, h): (u32, u32), rgb: [u8; 3]) {
         let dir = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
         let path = format!(
@@ -239,6 +248,7 @@ fn show(
     let drags = drags.then(|| {
         let seat: wl_seat::WlSeat = globals.bind(&qh, 5..=9, ()).expect("wl_seat");
         seat.get_pointer(&qh, ());
+        seat.get_touch(&qh, ());
         (seat, toplevel)
     });
 
@@ -379,11 +389,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
     ) {
         if let wl_pointer::Event::Button { serial, state, .. } = event
             && state == WEnum::Value(wl_pointer::ButtonState::Pressed)
-            && let Some((seat, window)) = &app.drags
         {
-            window._move(seat, serial);
-            println!("asked to be moved");
-            std::io::stdout().flush().ok();
+            app.pressed(serial);
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_touch::Event::Down { serial, .. } = event {
+            app.pressed(serial);
         }
     }
 }

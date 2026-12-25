@@ -199,6 +199,11 @@ a maximized window, and a tiled one, must take the bar's room and give it back e
 Kora workspace it serves a stand-in registry from `tools/grants-check` (`GRANTS_CHECK` names a
 prebuilt one) so the window's realm is on screen.
 
+`tools/maximize-check/check-press.sh` presses, drags and flicks a window on its title bar, at its
+edge, with Super and where it asks to be moved itself. The press that closes a menu must drag the
+window it lands on; a flick that is over before the compositor acts, which the check stops for a
+moment, must leave the window where it was.
+
 ## The command palette
 
 `tools/palette-check/check.sh` opens a window that lists 60 commands of its own through
