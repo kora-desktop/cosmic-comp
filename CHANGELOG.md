@@ -1,3 +1,10 @@
+## [2.22.1](https://github.com/kora-desktop/cosmic-comp/compare/v2.22.0...v2.22.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **kms:** keep the text console from reading the keyboard ([0e7cf64](https://github.com/kora-desktop/cosmic-comp/commit/0e7cf64e12ad6f54b4d6e2d38385b9bdafc19822))
+
 # [2.22.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.21.4...v2.22.0) (2026-12-26)
 
 
