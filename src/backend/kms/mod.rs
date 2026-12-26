@@ -67,6 +67,7 @@ use std::{
 };
 
 mod backdrop;
+mod console;
 mod device;
 mod drm_helpers;
 mod later;
@@ -225,6 +226,7 @@ pub fn init_backend(
     }
 
     later::add(later, &event_loop.handle())?;
+    console::watch_start(&event_loop.handle());
 
     if state.common.with_xwayland {
         // start x11
@@ -631,6 +633,7 @@ impl State {
         loop_handle: LoopHandle<'static, State>,
         loop_signal: LoopSignal,
     ) {
+        console::keep_keyboard_off();
         let backend = self.backend.kms();
 
         // No context rebuild here: a session pause doesn't invalidate EGL (the DRM fd and
