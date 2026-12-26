@@ -1,3 +1,10 @@
+# [2.22.0](https://github.com/kora-desktop/cosmic-comp/compare/v2.21.4...v2.22.0) (2026-12-26)
+
+
+### Features
+
+* **capture:** offer a title bar's buttons to the capture app first ([25e84ce](https://github.com/kora-desktop/cosmic-comp/commit/25e84ce5698bff7c500014731d1d0a42266d6d17))
+
 ## [2.21.4](https://github.com/kora-desktop/cosmic-comp/compare/v2.21.3...v2.21.4) (2026-12-25)
 
 
