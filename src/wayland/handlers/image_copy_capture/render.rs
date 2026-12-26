@@ -32,7 +32,7 @@ use smithay::{
         shm::{shm_format_to_fourcc, with_buffer_contents, with_buffer_contents_mut},
     },
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
 use crate::{
@@ -867,6 +867,7 @@ pub fn render_window_to_buffer(
         let pointer = seat.get_pointer().unwrap();
         let pointer_loc = pointer.current_location().to_i32_round().as_global();
         let outputs = shell.outputs().map(|o| o.geometry()).collect::<Vec<_>>();
+        let motion = shell.theme().motion;
         let location = pointed_window_geometry(&shell, toplevel, &pointer)
             .filter(|global_geo| global_geo.contains(pointer_loc))
             .map(|global_geo| (pointer_loc - global_geo.loc).as_logical().to_f64());
@@ -903,7 +904,12 @@ pub fn render_window_to_buffer(
                     &dnd_icon.surface,
                     (location
                         + dnd_icon
-                            .placed_offset(pointer.current_location().as_global(), &outputs)
+                            .placed_offset(
+                                pointer.current_location().as_global(),
+                                &outputs,
+                                &motion,
+                                Instant::now(),
+                            )
                             .to_f64())
                     .to_i32_round(),
                     scale,

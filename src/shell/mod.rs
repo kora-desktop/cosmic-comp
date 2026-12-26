@@ -7135,6 +7135,15 @@ impl Shell {
         if self.grounds.is_animating() {
             return true;
         }
+        let motion = &self.theme().motion;
+        if self
+            .seats
+            .iter()
+            .filter_map(get_dnd_icon)
+            .any(|icon| icon.is_gliding(motion, Instant::now()))
+        {
+            return true;
+        }
         let workspace_sets = self.workspaces().sets.values().any(|set| {
             set.previously_active
                 .as_ref()

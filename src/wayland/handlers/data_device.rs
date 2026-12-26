@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{
+    backend::render::animations::motion::Motion,
     state::State,
     utils::prelude::{Global, PointExt, PointGlobalExt, RectGlobalExt, SeatExt},
 };
@@ -27,42 +28,141 @@ use smithay::{
         },
     },
 };
-use std::sync::Mutex;
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 #[derive(Debug, Clone)]
 pub struct DnDIcon {
     pub surface: WlSurface,
     pub offset: Point<i32, Logical>,
+    /// Shared by the copies [`get_dnd_icon`] hands out.
+    glide: Arc<Mutex<Glide>>,
 }
 
 impl DnDIcon {
+    fn new(surface: WlSurface, offset: Point<i32, Logical>) -> Self {
+        Self {
+            surface,
+            offset,
+            glide: Default::default(),
+        }
+    }
+
     /// The icon's offset from the pointer, kept on screen (see [`keep_on_screen`]).
     pub fn placed_offset(
         &self,
         pointer: Point<f64, Global>,
         outputs: &[Rectangle<i32, Global>],
+        motion: &Motion,
+        now: Instant,
     ) -> Point<i32, Logical> {
         let bbox = bbox_from_surface_tree(&self.surface, self.offset);
         let outputs = outputs.iter().map(|o| o.as_logical()).collect::<Vec<_>>();
-        let at = keep_on_screen(pointer.to_i32_round().as_logical(), bbox, &outputs);
+        let pointer = pointer.to_i32_round().as_logical();
+        let mut glide = self.glide.lock().unwrap();
+        let at = glide.place(pointer, bbox, &outputs, motion, now);
         self.offset + (at - bbox.loc)
     }
+
+    /// Whether the icon is changing sides, which takes frames of its own.
+    pub fn is_gliding(&self, motion: &Motion, now: Instant) -> bool {
+        self.glide.lock().unwrap().is_going(motion, now)
+    }
 }
+
+/// Which side of the pointer an icon is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// Where its client put it, or mirrored across the pointer on either axis.
+    Beside { left: bool, above: bool },
+    /// Pushed inside the pointer's output.
+    Pushed,
+}
+
+/// An icon's way from one side of the pointer to the other. Only the way across takes time:
+/// the icon follows the pointer at once all along.
+#[derive(Debug, Default)]
+struct Glide {
+    side: Option<Side>,
+    /// Where the icon was last shown, relative to the pointer.
+    shown: Point<f64, Logical>,
+    /// What was left to go when it began, and when that was.
+    left: Option<(Point<f64, Logical>, Instant)>,
+}
+
+impl Glide {
+    fn place(
+        &mut self,
+        pointer: Point<i32, Logical>,
+        icon: Rectangle<i32, Logical>,
+        outputs: &[Rectangle<i32, Logical>],
+        motion: &Motion,
+        now: Instant,
+    ) -> Point<i32, Logical> {
+        let (side, at) = keep_on_screen(pointer, icon, outputs, self.side);
+        let at = at.to_f64();
+        if let Some(was) = self.side.replace(side)
+            && was != side
+        {
+            // Pushing starts and ends where the client put the icon, so nothing jumps there.
+            let put = Side::Beside {
+                left: false,
+                above: false,
+            };
+            let jumps = ![[put, Side::Pushed], [Side::Pushed, put]].contains(&[was, side]);
+            self.left = jumps.then(|| (self.shown - at, now));
+        }
+        if motion.reduced {
+            self.left = None;
+        }
+        self.shown = match self.left {
+            Some((way, since)) => {
+                let t = now.saturating_duration_since(since).as_secs_f32()
+                    / motion.drag_icon.as_secs_f32().max(f32::EPSILON);
+                let left = 1.0 - f64::from(motion.ease_out(t.min(1.0)));
+                at + way.upscale(left)
+            }
+            None => at,
+        };
+        self.shown.to_i32_round()
+    }
+
+    fn is_going(&self, motion: &Motion, now: Instant) -> bool {
+        // A little longer than the way itself, so every output draws its end.
+        const LAST_FRAMES: Duration = Duration::from_millis(50);
+        self.left.is_some_and(|(_, since)| {
+            now.saturating_duration_since(since) < motion.drag_icon + LAST_FRAMES
+        })
+    }
+}
+
+/// How much further than needed the pointer goes before an icon returns to a side it left,
+/// so that it doesn't flip back and forth at the limit.
+const ROOM_TO_RETURN: i32 = 24;
 
 /// Where an icon at `icon` (relative to the pointer) goes so the person can see it: where its
 /// client put it, else mirrored across the pointer (above, left, or both), else pushed inside
 /// the pointer's output. Mirroring, unlike pushing, keeps it off what is under the pointer.
+/// An icon that `was` on a side stays there until another it prefers has some room.
 pub fn keep_on_screen(
     pointer: Point<i32, Logical>,
     icon: Rectangle<i32, Logical>,
     outputs: &[Rectangle<i32, Logical>],
-) -> Point<i32, Logical> {
+    was: Option<Side>,
+) -> (Side, Point<i32, Logical>) {
     let Rectangle { loc, size } = icon;
+    let beside = |left: bool, above: bool| {
+        let x = if left { -loc.x - size.w } else { loc.x };
+        let y = if above { -loc.y - size.h } else { loc.y };
+        (Side::Beside { left, above }, Point::from((x, y)))
+    };
+    let put = beside(false, false);
     if size.w <= 0 || size.h <= 0 || outputs.is_empty() {
-        return loc;
+        return put;
     }
-    let mirrored = Point::from((-loc.x - size.w, -loc.y - size.h));
-    let visible = |at: Point<i32, Logical>| {
+    let visible_from = |pointer: Point<i32, Logical>, at: Point<i32, Logical>| {
         let (x, y) = (pointer.x + at.x, pointer.y + at.y);
         let corners = [
             (x, y),
@@ -75,13 +175,25 @@ pub fn keep_on_screen(
             .all(|c| outputs.iter().any(|o| o.contains(Point::from(c))))
     };
     let candidates = [
-        loc,
-        Point::from((loc.x, mirrored.y)),
-        Point::from((mirrored.x, loc.y)),
-        mirrored,
+        put,
+        beside(false, true),
+        beside(true, false),
+        beside(true, true),
     ];
-    if let Some(at) = candidates.into_iter().find(|at| visible(*at)) {
-        return at;
+    let current = candidates
+        .into_iter()
+        .find(|(side, at)| Some(*side) == was && visible_from(pointer, *at));
+    let found = candidates.into_iter().find(|candidate| {
+        let (_, at) = *candidate;
+        let roomy = current.is_none_or(|(_, from)| {
+            let towards = |to: i32, from: i32| (to - from).signum() * ROOM_TO_RETURN;
+            let further = Point::from((towards(at.x, from.x), towards(at.y, from.y)));
+            visible_from(pointer + further, at)
+        });
+        Some(*candidate) == current || (visible_from(pointer, at) && roomy)
+    });
+    if let Some(found) = found {
+        return found;
     }
     let output = outputs
         .iter()
@@ -93,7 +205,7 @@ pub fn keep_on_screen(
     let y = (pointer.y + loc.y)
         .min(output.loc.y + output.size.h - size.h)
         .max(output.loc.y);
-    Point::from((x - pointer.x, y - pointer.y))
+    (Side::Pushed, Point::from((x - pointer.x, y - pointer.y)))
 }
 
 pub fn get_dnd_icon(seat: &Seat<State>) -> Option<DnDIcon> {
@@ -165,7 +277,7 @@ impl WaylandDndGrabHandler for State {
             .get::<Mutex<Option<DnDIcon>>>()
             .unwrap()
             .lock()
-            .unwrap() = icon.map(|surface| DnDIcon { surface, offset });
+            .unwrap() = icon.map(|surface| DnDIcon::new(surface, offset));
 
         match type_ {
             GrabType::Pointer => {
@@ -319,7 +431,9 @@ pub fn choose_action(
 
 #[cfg(test)]
 mod tests {
-    use super::{WlDndAction, choose_action, keep_on_screen};
+    use super::{Glide, ROOM_TO_RETURN, Side, WlDndAction, choose_action, keep_on_screen};
+    use crate::{backend::render::animations::motion::Motion, comp_theme::CompTheme};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn ctrl_copies_and_shift_moves_when_both_are_allowed() {
@@ -359,7 +473,7 @@ mod tests {
     }
 
     fn place(x: i32, y: i32, icon: Rectangle<i32, Logical>) -> (i32, i32) {
-        let at = keep_on_screen((x, y).into(), icon, &[screen()]);
+        let (_, at) = keep_on_screen((x, y).into(), icon, &[screen()], None);
         (at.x, at.y)
     }
 
@@ -396,8 +510,111 @@ mod tests {
     #[test]
     fn an_icon_may_cross_onto_the_next_output() {
         let right = Rectangle::new((1440, 0).into(), (1440, 1000).into());
-        let at = keep_on_screen((1400, 500).into(), ghost(), &[screen(), right]);
+        let (_, at) = keep_on_screen((1400, 500).into(), ghost(), &[screen(), right], None);
         assert_eq!((at.x, at.y), (0, 0));
+    }
+
+    fn motion(reduced: bool) -> Motion {
+        Motion {
+            reduced,
+            ..CompTheme::default().motion
+        }
+    }
+
+    /// The height of the ghost over the pointer at `y`, `ms` after `start`.
+    fn height(glide: &mut Glide, y: i32, start: Instant, ms: u64, motion: &Motion) -> i32 {
+        let now = start + Duration::from_millis(ms);
+        glide
+            .place((700, y).into(), ghost(), &[screen()], motion, now)
+            .y
+    }
+
+    /// The lowest pointer the ghost fits below of.
+    const LIMIT: i32 = 850;
+
+    #[test]
+    fn an_icon_glides_to_the_other_side_of_the_pointer() {
+        let motion = motion(false);
+        assert_eq!(motion.drag_icon, Duration::from_millis(120));
+        let (mut glide, start) = (Glide::default(), Instant::now());
+        assert_eq!(height(&mut glide, LIMIT, start, 0, &motion), 0);
+        assert!(!glide.is_going(&motion, start), "it is where it belongs");
+        // The pointer goes on down all the while; only the way across takes time.
+        let way: Vec<_> = (0..=16)
+            .map(|i| height(&mut glide, LIMIT + 1 + i as i32, start, 8 + i * 8, &motion))
+            .collect();
+        assert_eq!(way[0], 0, "it leaves from where it was");
+        assert!(way.is_sorted_by(|a, b| a >= b), "never back: {way:?}");
+        assert!(
+            way.iter().filter(|y| (-149..0).contains(*y)).count() > 5,
+            "through the places between: {way:?}"
+        );
+        assert_eq!(way[15], -150, "there after 120 ms");
+        assert!(glide.is_going(&motion, start + Duration::from_millis(100)));
+        assert!(!glide.is_going(&motion, start + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn a_first_place_past_the_limit_is_taken_at_once() {
+        let motion = motion(false);
+        let (mut glide, start) = (Glide::default(), Instant::now());
+        assert_eq!(height(&mut glide, 967, start, 0, &motion), -150);
+        assert!(!glide.is_going(&motion, start));
+    }
+
+    #[test]
+    fn with_reduce_motion_an_icon_changes_sides_at_once() {
+        let motion = motion(true);
+        let (mut glide, start) = (Glide::default(), Instant::now());
+        assert_eq!(height(&mut glide, LIMIT, start, 0, &motion), 0);
+        assert_eq!(height(&mut glide, LIMIT + 1, start, 8, &motion), -150);
+        assert!(!glide.is_going(&motion, start + Duration::from_millis(8)));
+    }
+
+    #[test]
+    fn an_icon_turned_back_half_way_goes_on_from_there() {
+        let motion = motion(false);
+        let (mut glide, start) = (Glide::default(), Instant::now());
+        height(&mut glide, LIMIT, start, 0, &motion);
+        height(&mut glide, LIMIT + 1, start, 8, &motion);
+        let half = height(&mut glide, LIMIT + 1, start, 40, &motion);
+        assert!((-149..0).contains(&half));
+        let back = LIMIT - ROOM_TO_RETURN;
+        assert_eq!(height(&mut glide, back, start, 40, &motion), half);
+        assert_eq!(height(&mut glide, back, start, 160, &motion), 0);
+    }
+
+    #[test]
+    fn an_icon_at_the_limit_stays_on_its_side() {
+        let at = |y: i32, was| keep_on_screen((700, y).into(), ghost(), &[screen()], was).0;
+        let below = Side::Beside {
+            left: false,
+            above: false,
+        };
+        let above = Side::Beside {
+            left: false,
+            above: true,
+        };
+        assert_eq!(at(LIMIT, Some(below)), below);
+        assert_eq!(at(LIMIT + 1, Some(below)), above);
+        assert_eq!(at(LIMIT, Some(above)), above, "a pixel back is not enough");
+        assert_eq!(at(LIMIT - ROOM_TO_RETURN + 1, Some(above)), above);
+        assert_eq!(at(LIMIT - ROOM_TO_RETURN, Some(above)), below);
+        assert_eq!(at(100, Some(above)), below, "above would leave the screen");
+    }
+
+    #[test]
+    fn a_pushed_icon_follows_the_edge_without_a_glide() {
+        let motion = motion(false);
+        let icon = Rectangle::new((-20, -20).into(), (40, 40).into());
+        let (mut glide, start) = (Glide::default(), Instant::now());
+        let mut place = |x: i32| {
+            let at = glide.place((x, 500).into(), icon, &[screen()], &motion, start);
+            (at.x, glide.is_going(&motion, start))
+        };
+        assert_eq!(place(1420), (-20, false));
+        assert_eq!(place(1430), (-30, false));
+        assert_eq!(place(1420), (-20, false));
     }
 }
 

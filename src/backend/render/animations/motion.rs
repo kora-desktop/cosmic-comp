@@ -117,6 +117,8 @@ pub struct Motion {
     pub arrival_hold: Duration,
     /// The arrival cue's fade once its hold ends (`--duration-fast`).
     pub arrival_fade: Duration,
+    /// A drag's icon crossing to the other side of the pointer (`--duration-fast`).
+    pub drag_icon: Duration,
     /// `--ease-out` control points.
     pub ease_out_cp: [f32; 4],
     pub surfaces: SurfaceMotions,
@@ -179,6 +181,7 @@ impl Motion {
             ease_standard_cp: theme.ease_default(),
             arrival_hold: ms(theme.durations().slower),
             arrival_fade: ms(theme.duration_fast()),
+            drag_icon: ms(theme.duration_fast()),
             ease_out_cp: theme.ease_out(),
             window_spring: spring_params(theme.spring_window()),
             summon_spring: spring_params(theme.spring_summon()),

@@ -1001,10 +1001,11 @@ pub fn cursor_elements<'a, 'frame, R>(
         }
 
         if !exclude_dnd_icon && let Some(dnd_icon) = get_dnd_icon(seat) {
+            let offset = dnd_icon.placed_offset(global, outputs, &theme.motion, Instant::now());
             cursor::draw_dnd_icon(
                 renderer,
                 &dnd_icon.surface,
-                (location + dnd_icon.placed_offset(global, outputs).to_f64()).to_i32_round(),
+                (location + offset.to_f64()).to_i32_round(),
                 scale,
                 blur_strength,
                 &mut |elem| push(CosmicElement::Dnd(elem)),
