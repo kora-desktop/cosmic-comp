@@ -1,11 +1,17 @@
 //! The recorder behind the halo's Record: `inc.kora.CaptureEngine1`, served by
 //! kora-capture-engine and started on demand by the bus, through its client crate.
+//! The capture app, when there is one, gets a title bar's buttons first.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, pin::pin, time::Duration};
 
 use anyhow::{Context, Result};
-use calloop::{InsertError, stream::StreamSource};
-use futures_util::{StreamExt, stream::select};
+use calloop::{InsertError, stream::StreamSource, timer::TimeoutFuture};
+use futures_util::{
+    StreamExt,
+    future::{self, Either},
+    stream::select,
+};
+use kora_capture_client::app::{KoraCapture1Proxy, serves_title_bars};
 use kora_capture_client::engine::{BUS_NAME, CaptureEngine1Proxy, Codec, RecordOptions, Source};
 use tracing::debug;
 use zbus::fdo::DBusProxy;
@@ -48,7 +54,50 @@ impl From<zbus::Error> for StopFailure {
     }
 }
 
+/// A title bar's button the capture app can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    Record,
+    Screenshot,
+}
+
+/// What the capture app made of a [`Button`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Taken {
+    /// It captures by the person's choices, and tells them how it went.
+    Yes,
+    /// It does not and will not: missing, too old, busy or slow.
+    No,
+    /// It was told to and never said; it may capture yet.
+    Unknown(String),
+}
+
+/// How long a press waits for the capture app, which may have to start first.
+const READY_WITHIN: Duration = Duration::from_secs(3);
+/// The app gives up on a start after 30 s and says so.
+const TAKEN_WITHIN: Duration = Duration::from_secs(35);
+
 impl DBusState {
+    /// Let the capture app answer `button` for the toplevel `identifier`.
+    pub fn offer(
+        &self,
+        button: Button,
+        identifier: String,
+        app_id: String,
+        done: impl FnOnce(&mut State, Taken) + 'static,
+    ) {
+        let state = self.clone();
+        let evlh = self.0.evlh.clone();
+        self.spawn(async move {
+            let after = |limit| TimeoutFuture::from_duration(&evlh, limit);
+            let taken = match state.session_conn().await {
+                Ok(conn) => offer(conn, button, &identifier, &app_id, after).await,
+                Err(_) => Taken::No,
+            };
+            evlh.insert_idle(move |state| done(state, taken));
+        });
+    }
+
     /// Record the toplevel `identifier` into `path`, with sound from the engine's audio
     /// id `audio`. `done` gets the recording id.
     pub fn start_recording(
@@ -86,6 +135,43 @@ impl DBusState {
         if let Some(forget) = &*self.0.forget_recording.borrow() {
             let _ = forget.unbounded_send(id);
         }
+    }
+}
+
+/// Asked whether it can before it is told to: only the second captures, so an app
+/// that answers late never makes a second capture beside ours.
+async fn offer<T: Future<Output = ()>>(
+    conn: &zbus::Connection,
+    button: Button,
+    identifier: &str,
+    app_id: &str,
+    after: impl Fn(Duration) -> T,
+) -> Taken {
+    let ready = within(after(READY_WITHIN), serves_title_bars(conn)).await;
+    if !matches!(ready, Some(Ok(true))) {
+        debug!(?ready, "no capture app for the title bar");
+        return Taken::No;
+    }
+    let told = async {
+        let proxy = KoraCapture1Proxy::new(conn).await?;
+        match button {
+            Button::Record => proxy.record_window(identifier, app_id).await,
+            Button::Screenshot => proxy.screenshot_window(identifier, app_id).await,
+        }
+    };
+    match within(after(TAKEN_WITHIN), told).await {
+        Some(Ok(true)) => Taken::Yes,
+        Some(Ok(false)) => Taken::No,
+        Some(Err(err)) => Taken::Unknown(err.to_string()),
+        None => Taken::Unknown("the capture app did not answer".into()),
+    }
+}
+
+/// What `work` gives, or `None` once `limit` is over.
+async fn within<T>(limit: impl Future<Output = ()>, work: impl Future<Output = T>) -> Option<T> {
+    match future::select(pin!(work), pin!(limit)).await {
+        Either::Left((done, _)) => Some(done),
+        Either::Right(_) => None,
     }
 }
 

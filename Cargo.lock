@@ -3824,7 +3824,7 @@ dependencies = [
 [[package]]
 name = "kora-capture-client"
 version = "0.1.0"
-source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d#751dcc7e0b06153c1f4969dbfc41ffc7e6ee077d"
+source = "git+ssh://git@github.com/playtron-os/kora-sdk.git?rev=016886cc24f1cf00ce64c9b3408d8b37ce8b5910#016886cc24f1cf00ce64c9b3408d8b37ce8b5910"
 dependencies = [
  "futures-util",
  "rustix 1.1.4",

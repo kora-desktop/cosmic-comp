@@ -4,6 +4,8 @@
 //! `inc.kora.CaptureEngine1` to start and stop, keeps the recording id on the
 //! window so the halo can show it, and hears every ending through
 //! `RecordingStopped` — the halo's own stop and a window that closed alike.
+//!
+//! The capture app, when there is one, starts it instead, by the person's choices.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,11 +15,12 @@ use calloop::{
     RegistrationToken,
     timer::{TimeoutAction, Timer},
 };
+use smithay::utils::IsAlive;
 use tracing::{info, warn};
 
 use crate::{
     dbus::{
-        capture::{StopFailure, StopReply},
+        capture::{Button, StopFailure, StopReply, Taken},
         notifications::{Notification, Target, Tone},
     },
     fl,
@@ -52,7 +55,7 @@ fn press(
     now: Instant,
 ) -> Press {
     match recording {
-        Recording::Starting => Press::Nothing,
+        Recording::Asked | Recording::Starting => Press::Nothing,
         Recording::Idle
             if stop_pressed.is_some_and(|at| {
                 now.saturating_duration_since(at) < crate::input::DOUBLE_CLICK
@@ -73,7 +76,7 @@ pub fn toggle(state: &mut State, surface: &CosmicSurface) {
         Recording::Watched { id } | Recording::Active { id, .. } => {
             state.common.recording_stops.contains(id)
         }
-        Recording::Idle | Recording::Starting => false,
+        Recording::Idle | Recording::Asked | Recording::Starting => false,
     };
     let now = Instant::now();
     match press(&recording, stop_on_bus, surface.halo_stop_pressed(), now) {
@@ -82,7 +85,7 @@ pub fn toggle(state: &mut State, surface: &CosmicSurface) {
         Press::Stop => surface.set_halo_stop_pressed(now),
     }
     match recording {
-        Recording::Idle | Recording::Starting => {}
+        Recording::Idle | Recording::Asked | Recording::Starting => {}
         // The app that started it hears RecordingStopped and files the result.
         Recording::Watched { id } => {
             let surface = surface.clone();
@@ -257,7 +260,40 @@ impl Caller {
     }
 }
 
+/// Offer it to the capture app, and record it here when nobody takes it.
 fn start(state: &mut State, surface: &CosmicSurface) {
+    let Some(identifier) = foreign_toplevel_identifier(surface) else {
+        return start_here(state, surface);
+    };
+    surface.set_recording(Recording::Asked);
+    refresh_halo(state, surface);
+    let app_id = surface.app_id();
+    let surface = surface.clone();
+    let done = move |state: &mut State, taken| {
+        // The recorder said that it started, or the window closed.
+        if surface.recording() != Recording::Asked || !surface.alive() {
+            return;
+        }
+        surface.set_recording(Recording::Idle);
+        refresh_halo(state, &surface);
+        match taken {
+            Taken::Yes => {}
+            Taken::No => start_here(state, &surface),
+            Taken::Unknown(error) => {
+                warn!(%error, "The capture app was told to record and did not say");
+                let folder =
+                    captures::Destination::for_surface(state, &surface, CaptureKind::Recording);
+                fail(state, error, folder);
+            }
+        }
+    };
+    state
+        .common
+        .dbus_state
+        .offer(Button::Record, identifier, app_id, done);
+}
+
+fn start_here(state: &mut State, surface: &CosmicSurface) {
     let folder = captures::Destination::for_surface(state, surface, CaptureKind::Recording);
     begin(state, surface, Caller::Halo, |state, result| {
         if let Err(error) = result {
@@ -449,7 +485,7 @@ pub fn stopped(state: &mut State, id: &str, path: &str, error: &str) {
             refresh_halo(state, &surface);
             return;
         }
-        Recording::Idle | Recording::Starting => return,
+        Recording::Idle | Recording::Asked | Recording::Starting => return,
     };
     if error.is_empty() {
         finished(state, &surface, path, since);
@@ -596,7 +632,7 @@ pub fn started_elsewhere(state: &mut State, id: &str, identifier: &str) {
         return;
     };
     // The halo's own request hears the same signal; its answer decides.
-    if surface.recording() != Recording::Idle {
+    if !matches!(surface.recording(), Recording::Idle | Recording::Asked) {
         return;
     }
     surface.set_recording(Recording::Watched { id: id.to_owned() });
@@ -607,7 +643,7 @@ pub fn started_elsewhere(state: &mut State, id: &str, identifier: &str) {
 fn carries(surface: &CosmicSurface, id: &str) -> bool {
     match surface.recording() {
         Recording::Active { id: active, .. } | Recording::Watched { id: active } => active == id,
-        Recording::Idle | Recording::Starting => false,
+        Recording::Idle | Recording::Asked | Recording::Starting => false,
     }
 }
 

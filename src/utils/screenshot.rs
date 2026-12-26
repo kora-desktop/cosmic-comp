@@ -35,12 +35,18 @@ use tracing::warn;
 
 use crate::{
     backend::render::{RendererRef, capture_exclusion::CapturePass, element::AsGlowRenderer},
-    dbus::notifications::{Notification, Tone},
+    dbus::{
+        capture::{Button, Taken},
+        notifications::{Notification, Tone},
+    },
     fl,
     shell::element::CosmicSurface,
     state::{State, advertised_node_for_surface},
     utils::captures::{self, CaptureKind},
-    wayland::handlers::image_copy_capture::WindowCapture,
+    wayland::{
+        handlers::image_copy_capture::WindowCapture,
+        protocols::toplevel_info::foreign_toplevel_identifier,
+    },
 };
 
 /// Icon name shared with `cosmic-screenshot`, so both notifications look the same.
@@ -116,7 +122,28 @@ pub fn captured_elsewhere(state: &mut State, identifier: &str) {
     state.schedule_all_outputs();
 }
 
+/// Offer it to the capture app, which goes by the person's choices, and take it here
+/// when nobody does.
 pub fn screenshot_window(state: &mut State, surface: &CosmicSurface) {
+    let Some(identifier) = foreign_toplevel_identifier(surface) else {
+        return screenshot_here(state, surface);
+    };
+    let app_id = surface.app_id();
+    let surface = surface.clone();
+    let done = move |state: &mut State, taken| match taken {
+        Taken::Yes => {}
+        Taken::No => screenshot_here(state, &surface),
+        Taken::Unknown(error) => {
+            warn!(%error, "The capture app was told to take a screenshot and did not say");
+        }
+    };
+    state
+        .common
+        .dbus_state
+        .offer(Button::Screenshot, identifier, app_id, done);
+}
+
+fn screenshot_here(state: &mut State, surface: &CosmicSurface) {
     // As sharp as on its display: at 1 the picture was soft on a scaled one.
     let scale = WindowCapture::of(surface, None).scale;
     let mut capture = match capture(state, surface, scale) {
